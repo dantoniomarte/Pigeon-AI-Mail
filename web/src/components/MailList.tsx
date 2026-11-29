@@ -200,7 +200,7 @@ export default function MailList({
         (item.preview ?? '').toLowerCase().includes(needle)
       );
     });
-  }, [items, query, filter]);
+  }, [items, query, filter, effectiveFrom]);
 
   /* Selection ------------------------------------------------------ */
   const visibleIds = useMemo(() => visible.map((item) => item.id), [visible]);
@@ -567,64 +567,65 @@ export default function MailList({
           />
         ) : (
           <>
-            {view === 'inbox' &&
-            deliveredOptions !== undefined &&
-            (deliveredOptions.length > 0 || (deliveredFilter ?? null) !== null) ? (
-              <label className="mail-list__delivered">
-                <span className="segmented__label">{t('mail.deliveredTo')}</span>
-                <select
-                  className="input input--small"
-                  value={deliveredFilter ?? ''}
-                  onChange={(event) =>
-                    onDeliveredFilter?.(event.target.value.length > 0 ? event.target.value : null)
-                  }
-                >
-                  <option value="">{t('mail.deliveredAll')}</option>
-                  {deliveredOptions.map((option) => (
-                    <option key={option.address} value={option.address}>
-                      {t('mail.deliveredOption', { address: option.address, count: option.count })}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
-            {onFromFilterChange !== undefined && fromOptions.length > 0 ? (
-              <label className="mail-list__delivered">
-                <span className="segmented__label">{t('mail.fromFilter')}</span>
-                <select
-                  className="segmented__select"
-                  value={effectiveFrom ?? ''}
-                  onChange={(event) => {
-                    onFromFilterChange(event.target.value === '' ? null : event.target.value);
-                  }}
-                >
-                  <option value="">{t('mail.fromAll')}</option>
-                  {fromOptions.map((option) => (
-                    <option key={option.address} value={option.address}>
-                      {t('mail.fromOption', { address: option.address, count: option.count })}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : null}
             {view === 'inbox' ? (
-              <div className="segmented" role="group" aria-label={t('mail.all')}>
-                <button
-                  type="button"
-                  aria-pressed={filter === 'all'}
-                  className={`segmented__item${filter === 'all' ? ' is-active' : ''}`}
-                  onClick={() => setFilter('all')}
-                >
-                  {t('mail.all')}
-                </button>
-                <button
-                  type="button"
-                  aria-pressed={filter === 'unread'}
-                  className={`segmented__item${filter === 'unread' ? ' is-active' : ''}`}
-                  onClick={() => setFilter('unread')}
-                >
-                  {t('mail.unread')}
-                </button>
+              <div className="mail-list__filters">
+                <div className="segmented" role="group" aria-label={t('mail.all')}>
+                  <button
+                    type="button"
+                    aria-pressed={filter === 'all'}
+                    className={`segmented__item${filter === 'all' ? ' is-active' : ''}`}
+                    onClick={() => setFilter('all')}
+                  >
+                    {t('mail.all')}
+                  </button>
+                  <button
+                    type="button"
+                    aria-pressed={filter === 'unread'}
+                    className={`segmented__item${filter === 'unread' ? ' is-active' : ''}`}
+                    onClick={() => setFilter('unread')}
+                  >
+                    {t('mail.unread')}
+                  </button>
+                </div>
+                {deliveredOptions !== undefined &&
+                (deliveredOptions.length > 0 || (deliveredFilter ?? null) !== null) ? (
+                  <label className="mail-list__delivered">
+                    <span className="segmented__label">{t('mail.deliveredTo')}</span>
+                    <select
+                      className="input input--small"
+                      value={deliveredFilter ?? ''}
+                      onChange={(event) =>
+                        onDeliveredFilter?.(event.target.value.length > 0 ? event.target.value : null)
+                      }
+                    >
+                      <option value="">{t('mail.deliveredAll')}</option>
+                      {deliveredOptions.map((option) => (
+                        <option key={option.address} value={option.address}>
+                          {t('mail.deliveredOption', { address: option.address, count: option.count })}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
+                {onFromFilterChange !== undefined && fromOptions.length > 0 ? (
+                  <label className="mail-list__delivered">
+                    <span className="segmented__label">{t('mail.fromFilter')}</span>
+                    <select
+                      className="input input--small"
+                      value={effectiveFrom ?? ''}
+                      onChange={(event) => {
+                        onFromFilterChange(event.target.value === '' ? null : event.target.value);
+                      }}
+                    >
+                      <option value="">{t('mail.fromAll')}</option>
+                      {fromOptions.map((option) => (
+                        <option key={option.address} value={option.address}>
+                          {t('mail.fromOption', { address: option.address, count: option.count })}
+                        </option>
+                      ))}
+                    </select>
+                  </label>
+                ) : null}
               </div>
             ) : null}
           </>

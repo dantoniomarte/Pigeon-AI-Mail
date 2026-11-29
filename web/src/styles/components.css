@@ -654,7 +654,6 @@ body {
 }
 
 .segmented {
-  grid-area: filter;
   display: inline-flex;
   gap: 2px;
   justify-self: start;
@@ -4039,11 +4038,20 @@ body[data-motion="on"] .landing__hero > *:nth-child(4) { animation-delay: 0.24s;
   font-size: 12px;
 }
 
+.mail-list__filters {
+  grid-area: filter;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+  justify-self: start;
+}
+
 .mail-list__delivered {
   display: inline-flex;
   gap: 6px;
   align-items: center;
-  padding: 0 4px;
+  padding: 0;
 }
 
 .mail-list__delivered .input {

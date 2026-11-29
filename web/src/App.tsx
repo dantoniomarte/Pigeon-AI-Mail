@@ -671,6 +671,7 @@ export default function App(): JSX.Element {
     setLoginOpen(false);
     setSidebarOpen(false);
     setDeliveredFilter(null);
+    setFromFilter(null);
     setComposeOpen(false);
     setComposeSeed(emptySeed(''));
     notify('info', t('toast.signedOut'));
@@ -683,6 +684,7 @@ export default function App(): JSX.Element {
     // A "Delivered to" filter belongs to the inbox: leaving it must not hide the
     // sent or trash folders behind somebody else's address.
     setDeliveredFilter(null);
+    setFromFilter(null);
   }, []);
 
   /* The off-canvas sidebar closes on Escape, like any other overlay. */
@@ -899,8 +901,8 @@ export default function App(): JSX.Element {
               demo={demo}
               counts={counts}
               deliveredOptions={view === 'inbox' ? deliveredOptions : undefined}
-              fromFilter={fromFilter}
-              onFromFilterChange={setFromFilter}
+              fromFilter={view === 'inbox' ? fromFilter : null}
+              onFromFilterChange={view === 'inbox' ? setFromFilter : undefined}
               deliveredFilter={deliveredFilter}
               onDeliveredFilter={(address) => {
                 setDeliveredFilter(address);
