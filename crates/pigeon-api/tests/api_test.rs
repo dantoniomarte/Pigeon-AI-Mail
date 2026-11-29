@@ -2854,6 +2854,16 @@ async fn totp_enroll_activate_and_login_with_a_code_rejects_replay() {
     let without_code = app.login(json!({"email": "owner@example.com"})).await;
     without_code.assert_problem(StatusCode::FORBIDDEN, "mfa-required");
 
+    // Deterministic window: wait for a fresh TOTP window (30s boundaries) so the
+    // code has the full window ahead of it. Without this, a code generated near
+    // the end of a window plus slow CI steps can land the replay in the NEXT
+    // window, where drift tolerance accepts it (not a "replay") — flaky.
+    let now = pigeon_api::time::now_unix().max(0) as u64;
+    let secs_into_window = now % 30;
+    let wait = 30 - secs_into_window + 1;
+    if wait < 30 {
+        tokio::time::sleep(std::time::Duration::from_secs(wait)).await;
+    }
     let code = code_now(&secret);
     let activate = app
         .post_with_session("/v1/account/2fa/activate", &cookie, json!({"code": code}))
