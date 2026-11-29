@@ -172,7 +172,8 @@
     "movedNotSpam": "Movido para a Caixa de Entrada",
     "fromFilter": "De",
     "fromAll": "Todos os remetentes",
-    "fromOption": "{{address}} ({{count}})"
+    "fromOption": "{{address}} ({{count}})",
+    "filters": "Filtros"
   },
   "drafts": {
     "title": "Rascunhos",

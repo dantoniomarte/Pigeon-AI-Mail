@@ -11,6 +11,7 @@ import {
   ShieldAlert,
   Trash2,
   X,
+  SlidersHorizontal,
 } from 'lucide-react';
 
 import { avatarHue, decodeMimeWords, displayName, initials, type FolderCounts, type SentStatus } from '../api';
@@ -152,6 +153,29 @@ export default function MailList({
   const { t, i18n } = useTranslation();
   const [query, setQuery] = useState('');
   const [filter, setFilter] = useState<MailFilter>('all');
+  const [filterOpen, setFilterOpen] = useState(false);
+  const filterRef = useRef<HTMLDivElement>(null);
+
+  // Close the filter popover on outside click or Escape (issue #143).
+  useEffect(() => {
+    if (!filterOpen) return;
+    const onPointerDown = (event: PointerEvent) => {
+      if (filterRef.current && !filterRef.current.contains(event.target as Node)) {
+        setFilterOpen(false);
+      }
+    };
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') {
+        setFilterOpen(false);
+      }
+    };
+    document.addEventListener('pointerdown', onPointerDown);
+    document.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown);
+      document.removeEventListener('keydown', onKeyDown);
+    };
+  }, [filterOpen]);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(() => new Set<string>());
   const [bulkBusy, setBulkBusy] = useState(false);
   // Two-step confirm, like the drafts list: a bulk delete is irreversible.
@@ -182,6 +206,26 @@ export default function MailList({
 
   const effectiveFrom = fromFilter ?? null;
 
+  /* Sender filter (issue #143) — distinct senders in the current items. */
+  const fromOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      const sender = item.from.toLowerCase();
+      counts.set(sender, (counts.get(sender) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([address, count]) => ({ address, count }));
+  }, [items]);
+
+  const hasAddressFilters =
+    (deliveredOptions !== undefined &&
+      (deliveredOptions.length > 0 || (deliveredFilter ?? null) !== null)) ||
+    (onFromFilterChange !== undefined && fromOptions.length > 0);
+  const activeFilterCount =
+    (deliveredFilter !== null && deliveredFilter !== undefined ? 1 : 0) +
+    (effectiveFrom !== null ? 1 : 0);
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return items.filter((item) => {
@@ -204,18 +248,6 @@ export default function MailList({
 
   /* Selection ------------------------------------------------------ */
   const visibleIds = useMemo(() => visible.map((item) => item.id), [visible]);
-
-  /* Sender filter (issue #143) — distinct senders in the current items. */
-  const fromOptions = useMemo(() => {
-    const counts = new Map<string, number>();
-    for (const item of items) {
-      const sender = item.from.toLowerCase();
-      counts.set(sender, (counts.get(sender) ?? 0) + 1);
-    }
-    return [...counts.entries()]
-      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
-      .map(([address, count]) => ({ address, count }));
-  }, [items]);
   // Only ids that are still on screen count: a row hidden by the unread filter
   // or the search box must not be modified behind the user's back.
   const activeIds = useMemo(() => deriveActiveIds(visibleIds, selectedIds), [visibleIds, selectedIds]);
@@ -587,44 +619,108 @@ export default function MailList({
                     {t('mail.unread')}
                   </button>
                 </div>
-                {deliveredOptions !== undefined &&
-                (deliveredOptions.length > 0 || (deliveredFilter ?? null) !== null) ? (
-                  <label className="mail-list__delivered">
-                    <span className="segmented__label">{t('mail.deliveredTo')}</span>
-                    <select
-                      className="input input--small"
-                      value={deliveredFilter ?? ''}
-                      onChange={(event) =>
-                        onDeliveredFilter?.(event.target.value.length > 0 ? event.target.value : null)
-                      }
+                {hasAddressFilters ? (
+                  <div className="mail-list__filter" ref={filterRef}>
+                    <button
+                      type="button"
+                      className={`btn btn--ghost btn--small mail-list__filter-btn${
+                        activeFilterCount > 0 ? ' is-active' : ''
+                      }`}
+                      aria-expanded={filterOpen}
+                      aria-controls="mail-filter-panel"
+                      onClick={() => setFilterOpen((open) => !open)}
                     >
-                      <option value="">{t('mail.deliveredAll')}</option>
-                      {deliveredOptions.map((option) => (
-                        <option key={option.address} value={option.address}>
-                          {t('mail.deliveredOption', { address: option.address, count: option.count })}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                      <SlidersHorizontal size={14} aria-hidden="true" />
+                      {t('mail.filters')}
+                      {activeFilterCount > 0 ? (
+                        <span className="mail-list__filter-count">{activeFilterCount}</span>
+                      ) : null}
+                    </button>
+                    {filterOpen ? (
+                      <div
+                        id="mail-filter-panel"
+                        className="mail-list__filter-panel"
+                        role="dialog"
+                        aria-label={t('mail.filters')}
+                      >
+                        {deliveredOptions !== undefined &&
+                        (deliveredOptions.length > 0 || (deliveredFilter ?? null) !== null) ? (
+                          <label className="mail-list__delivered">
+                            <span className="segmented__label">{t('mail.deliveredTo')}</span>
+                            <select
+                              className="input input--small"
+                              value={deliveredFilter ?? ''}
+                              onChange={(event) =>
+                                onDeliveredFilter?.(
+                                  event.target.value.length > 0 ? event.target.value : null,
+                                )
+                              }
+                            >
+                              <option value="">{t('mail.deliveredAll')}</option>
+                              {deliveredOptions.map((option) => (
+                                <option key={option.address} value={option.address}>
+                                  {t('mail.deliveredOption', {
+                                    address: option.address,
+                                    count: option.count,
+                                  })}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                        {onFromFilterChange !== undefined && fromOptions.length > 0 ? (
+                          <label className="mail-list__delivered">
+                            <span className="segmented__label">{t('mail.fromFilter')}</span>
+                            <select
+                              className="input input--small"
+                              value={effectiveFrom ?? ''}
+                              onChange={(event) => {
+                                onFromFilterChange(
+                                  event.target.value === '' ? null : event.target.value,
+                                );
+                              }}
+                            >
+                              <option value="">{t('mail.fromAll')}</option>
+                              {fromOptions.map((option) => (
+                                <option key={option.address} value={option.address}>
+                                  {t('mail.fromOption', {
+                                    address: option.address,
+                                    count: option.count,
+                                  })}
+                                </option>
+                              ))}
+                            </select>
+                          </label>
+                        ) : null}
+                      </div>
+                    ) : null}
+                  </div>
                 ) : null}
-                {onFromFilterChange !== undefined && fromOptions.length > 0 ? (
-                  <label className="mail-list__delivered">
-                    <span className="segmented__label">{t('mail.fromFilter')}</span>
-                    <select
-                      className="input input--small"
-                      value={effectiveFrom ?? ''}
-                      onChange={(event) => {
-                        onFromFilterChange(event.target.value === '' ? null : event.target.value);
-                      }}
-                    >
-                      <option value="">{t('mail.fromAll')}</option>
-                      {fromOptions.map((option) => (
-                        <option key={option.address} value={option.address}>
-                          {t('mail.fromOption', { address: option.address, count: option.count })}
-                        </option>
-                      ))}
-                    </select>
-                  </label>
+                {activeFilterCount > 0 ? (
+                  <div className="mail-list__chips">
+                    {deliveredFilter !== null && deliveredFilter !== undefined ? (
+                      <button
+                        type="button"
+                        className="chip is-active"
+                        onClick={() => onDeliveredFilter?.(null)}
+                      >
+                        {t('mail.deliveredForShort', { address: deliveredFilter })}
+                        <X size={12} aria-hidden="true" />
+                        <span className="sr-only">{t('common.close')}</span>
+                      </button>
+                    ) : null}
+                    {effectiveFrom !== null ? (
+                      <button
+                        type="button"
+                        className="chip is-active"
+                        onClick={() => onFromFilterChange?.(null)}
+                      >
+                        {t('mail.fromFilter')}: {effectiveFrom}
+                        <X size={12} aria-hidden="true" />
+                        <span className="sr-only">{t('common.close')}</span>
+                      </button>
+                    ) : null}
+                  </div>
                 ) : null}
               </div>
             ) : null}

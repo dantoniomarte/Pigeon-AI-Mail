@@ -172,7 +172,8 @@
     "movedNotSpam": "Déplacé vers la boîte de réception",
     "fromFilter": "De",
     "fromAll": "Tous les expéditeurs",
-    "fromOption": "{{address}} ({{count}})"
+    "fromOption": "{{address}} ({{count}})",
+    "filters": "Filtres"
   },
   "drafts": {
     "title": "Brouillons",

@@ -172,7 +172,8 @@
     "movedNotSpam": "Movido a Recibidos",
     "fromFilter": "De",
     "fromAll": "Todos los remitentes",
-    "fromOption": "{{address}} ({{count}})"
+    "fromOption": "{{address}} ({{count}})",
+    "filters": "Filtros"
   },
   "drafts": {
     "title": "Borradores",

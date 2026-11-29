@@ -2787,8 +2787,10 @@ body[data-motion="on"] .overview__stat:nth-child(4) {
 }
 
 .input--small {
-  height: 30px;
+  min-height: 30px;
+  padding: 5px 8px;
   font-size: 12.5px;
+  line-height: 1.35;
   width: 200px;
 }
 
@@ -4048,16 +4050,66 @@ body[data-motion="on"] .landing__hero > *:nth-child(4) { animation-delay: 0.24s;
 }
 
 .mail-list__delivered {
-  display: inline-flex;
-  gap: 6px;
-  align-items: center;
-  padding: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 4px;
 }
 
 .mail-list__delivered .input {
-  width: auto;
-  min-width: 180px;
+  width: 100%;
+  min-width: 0;
   max-width: 100%;
+}
+
+/* Filter trigger + popover + active chips (issue #143 redesign). */
+.mail-list__filter {
+  position: relative;
+  display: inline-flex;
+  min-width: 0;
+}
+
+.mail-list__filter-btn.is-active {
+  border-color: color-mix(in srgb, var(--accent) 34%, transparent);
+  background: var(--accent-soft);
+  color: var(--accent);
+}
+
+.mail-list__filter-count {
+  display: grid;
+  place-items: center;
+  min-width: 17px;
+  height: 17px;
+  padding: 0 4px;
+  border-radius: var(--radius-pill);
+  background: var(--accent-grad-b);
+  color: var(--accent-contrast);
+  font-size: 10.5px;
+  font-weight: 680;
+  font-variant-numeric: tabular-nums;
+}
+
+.mail-list__filter-panel {
+  position: absolute;
+  top: calc(100% + 6px);
+  left: 0;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  width: min(272px, calc(100vw - 44px));
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+
+.mail-list__chips {
+  flex-basis: 100%;
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
 }
 
 

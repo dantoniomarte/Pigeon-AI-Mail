@@ -172,7 +172,8 @@
     "movedNotSpam": "Moved to inbox",
     "fromFilter": "From",
     "fromAll": "All senders",
-    "fromOption": "{{address}} ({{count}})"
+    "fromOption": "{{address}} ({{count}})",
+    "filters": "Filters"
   },
   "drafts": {
     "title": "Drafts",

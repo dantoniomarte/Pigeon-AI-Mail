@@ -172,7 +172,8 @@
     "movedNotSpam": "In den Posteingang verschoben",
     "fromFilter": "Von",
     "fromAll": "Alle Absender",
-    "fromOption": "{{address}} ({{count}})"
+    "fromOption": "{{address}} ({{count}})",
+    "filters": "Filter"
   },
   "drafts": {
     "title": "Entwürfe",
