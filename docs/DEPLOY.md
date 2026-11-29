@@ -63,6 +63,30 @@ Build the image first — `docker build -t pigeon-mail:local .` — and add
 bundle. The default target never pulls a Node image, so the off-switch really is
 off.
 
+> **Build DNS on a host whose resolver is local (AdGuard, dnsmasq, systemd-resolved
+> on 127.0.0.1).** Docker cannot put a `127.0.0.1` nameserver inside a build
+> container — the container's loopback is not the host's — so it substitutes
+> external resolvers, and when those fail every network step inside the build
+> dies with symptoms that look like the tool's own bug: cargo prints
+> `Could not resolve host: index.crates.io` (with retries) and `npm ci` fails
+> with `npm error Exit handler never called!` (a fetch that never completed).
+> The build is deterministic here: it fails at the same step every time.
+> Fix it per build with `--network host` (build steps use the host's own
+> resolver, which works) — verified on a 12 GB VPS after two identical
+> failures:
+>
+> ```bash
+> docker build --network host --target pigeon-webmail \
+>   --build-arg WITH_WEBMAIL=1 -t pigeon-mail:local .
+> ```
+>
+> An equivalent durable fix is `"dns": ["8.8.8.8", "1.1.1.1"]` in
+> `/etc/docker/daemon.json`, but applying it restarts the Docker daemon and
+> takes every container down with it (`live-restore` is `false` by default),
+> so on a box that already serves other tenants, the per-build flag is the
+> safer default. The same host usually needs `--dns 8.8.8.8 --dns 1.1.1.1`
+> on the `docker run` side too — the container of this deployment carries it.
+
 ### Inbound STARTTLS (optional, default plaintext)
 
 Set `PIGEON_SMTP_TLS_CERT` and `PIGEON_SMTP_TLS_KEY` to PEM file paths and
