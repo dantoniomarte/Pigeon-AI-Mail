@@ -845,8 +845,9 @@ fn list_folder_uses_the_folder_index() {
         .collect::<rusqlite::Result<Vec<_>>>()
         .unwrap();
     assert!(
-        plan.iter().any(|step| step.contains("idx_messages_folder")),
-        "the listing must use idx_messages_folder: {plan:?}"
+        plan.iter()
+            .any(|step| step.contains("idx_messages_folder_created")),
+        "the listing must use idx_messages_folder_created (created_at DESC, issue #140): {plan:?}"
     );
     assert!(
         !plan.iter().any(|step| step.contains("SCAN messages")),
@@ -1012,6 +1013,27 @@ fn list_folder_filters_and_pages_per_folder() {
         .unwrap();
     assert_eq!(page.len(), 1);
     assert_eq!(page[0].id, inbox_first);
+
+    // Issue #140: the listing orders by created_at DESC, not by id DESC —
+    // a message whose row id is older but whose created_at is newer (the
+    // quarantine-then-move pattern) must list first.
+    {
+        let conn = fixture.storage.raw_conn();
+        conn.execute(
+            "UPDATE messages SET created_at = '2999-12-31 23:59:59' WHERE id = ?1",
+            rusqlite::params![inbox_first],
+        )
+        .expect("update created_at");
+    }
+    let reordered = fixture
+        .storage
+        .list_folder(account_id, MessageFolder::Inbox, 10, 0)
+        .unwrap();
+    assert_eq!(
+        reordered.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![inbox_first, inbox_second],
+        "created_at DESC wins over id DESC (issue #140)"
+    );
 
     // The other account's message is invisible in both folders of this one.
     assert!(fixture

@@ -1705,12 +1705,13 @@ SELECT id, account_id, direction, from_addr, to_addrs, subject, \
 /// exact SQL production runs.
 ///
 /// Parameters: `?1` account, `?2` folder, `?3` limit, `?4` offset.
-/// `idx_messages_folder (account_id, folder, id DESC)` is built for this query:
-/// equality on the two leading columns, ordering taken from the third.
+/// `idx_messages_folder_created (account_id, folder, created_at DESC, id DESC)`
+/// is built for this query: equality on the two leading columns, ordering
+/// taken from the third and fourth (issue #140).
 pub(crate) fn list_folder_sql() -> String {
     format!(
         "{LISTED_COLUMNS} WHERE account_id = ?1 AND folder = ?2 \
-         ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+         ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4"
     )
 }
 
@@ -1976,7 +1977,7 @@ impl Storage for SqliteStorage {
         let conn = self.lock();
         listed_rows(
             &conn,
-            &format!("{LISTED_COLUMNS} WHERE account_id = ?1 ORDER BY id DESC LIMIT ?2 OFFSET ?3"),
+            &format!("{LISTED_COLUMNS} WHERE account_id = ?1 ORDER BY created_at DESC, id DESC LIMIT ?2 OFFSET ?3"),
             params![account_id, limit, offset],
         )
     }
@@ -2094,7 +2095,7 @@ impl Storage for SqliteStorage {
             &conn,
             &format!(
                 "{LISTED_COLUMNS} WHERE account_id = ?1 AND folder = 'inbox' \
-                 AND delivered_for = ?2 ORDER BY id DESC LIMIT ?3 OFFSET ?4"
+                 AND delivered_for = ?2 ORDER BY created_at DESC, id DESC LIMIT ?3 OFFSET ?4"
             ),
             params![account_id, marker, limit, offset],
         )

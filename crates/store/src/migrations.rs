@@ -328,6 +328,12 @@ ALTER TABLE messages ADD COLUMN read_at TEXT NULL;
 -- serves both: equality on (account_id, folder), then id DESC for the page.
 CREATE INDEX IF NOT EXISTS idx_messages_folder
     ON messages (account_id, folder, id DESC);
+
+-- The folder listing orders by created_at DESC (issue #140): a message
+-- moved between folders keeps its original id, so id DESC is not
+-- chronological. This index serves the ORDER BY created_at clause.
+CREATE INDEX IF NOT EXISTS idx_messages_folder_created
+    ON messages (account_id, folder, created_at DESC, id DESC);
 "#,
     // ---------------------------------------------------------------- 0005
     r#"
