@@ -13,6 +13,7 @@ import {
   demoEnrichment,
   isDemoSentId,
   isMessageUnread,
+  reconcileReadOverrides,
   emailAddress,
   fetchDrafts,
   fetchFolder,
@@ -178,13 +179,15 @@ export default function App(): JSX.Element {
   // this list for older/newer instead of refetching anything.
   const [visibleIds, setVisibleIds] = useState<string[]>([]);
 
-  // Reconciliation: a fresh server listing is authoritative again. Optimistic
-  // overrides served the gap between the user's action and the refresh; they
-  // clear so the server's `read` field takes over. A failed PATCH never
-  // refreshes, so its override survives until the next successful one — the
-  // row shows the user's intent, then snaps back if the server disagrees.
+  // Reconciliation: the fresh server listing is authoritative for the ids it
+  // actually carries. An override is dropped only when the listing confirms
+  // its value — the PATCH's own refresh landed. A listing that contradicts an
+  // override (PATCH still in flight) or does not mention the id (narrower
+  // filter, different folder) keeps it: no snap-back, no flicker (review
+  // R3/R4). A failed PATCH never refreshes, so its override survives until
+  // the next successful one.
   useEffect(() => {
-    setReadOverrides(new Map());
+    setReadOverrides((current) => reconcileReadOverrides(current, inbox));
   }, [inbox]);
 
   const notify = useCallback((kind: ToastKind, message: string) => {
@@ -389,12 +392,27 @@ export default function App(): JSX.Element {
         return next;
       });
     };
+    // Drop the override entirely: the failed PATCH leaves the server value
+    // authoritative again, so the row shows the server's truth (review
+    // R4-001: keeping a contradicting override on a failed PATCH would mask
+    // the failure forever — the refresh that follows confirms nothing).
+    const clearReadOverride = (): void => {
+      setReadOverrides((current) => {
+        if (!current.has(id)) {
+          return current;
+        }
+        const next = new Map(current);
+        next.delete(id);
+        return next;
+      });
+    };
     applyRead(read);
     void patchMessage(key, id, { read })
       .then(refresh)
       .catch(() => {
-        // The server rejected the change: put the row back where it was.
-        applyRead(!read);
+        // The server rejected the change: the row falls back to the server's
+        // read state and the toast names the failure.
+        clearReadOverride();
         notify('error', t('common.error'));
       });
   }, [key, notify, refresh, t]);

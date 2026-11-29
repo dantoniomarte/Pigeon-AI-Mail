@@ -88,6 +88,39 @@ export function isMessageUnread(
   return !message.read;
 }
 
+/**
+ * Per-id reconciliation of the optimistic override overlay against a fresh
+ * server listing (native review R3/R4: the previous wholesale clear on any
+ * listing change lost in-flight overrides on unrelated refreshes — folder
+ * switches, badge refreshes — and the row flickered back to the stale server
+ * value).
+ *
+ * An override is dropped only when the listing *confirms* its value (the
+ * PATCH's own refresh landed). A listing that still contradicts the override
+ * means the PATCH is in flight: the override stays. A listing that does not
+ * mention the id at all (narrower filter, different folder) says nothing
+ * about it: the override stays too. Returns the same reference when nothing
+ * changes so React can bail out of the state update.
+ */
+export function reconcileReadOverrides(
+  overrides: Map<string, boolean>,
+  page: ReadonlyArray<Pick<InboxMessage, 'id' | 'read'>>,
+): Map<string, boolean> {
+  if (overrides.size === 0) {
+    return overrides;
+  }
+  const serverRead = new Map(page.map((message) => [message.id, message.read]));
+  let changed = false;
+  const next = new Map(overrides);
+  for (const [id, value] of overrides) {
+    if (serverRead.get(id) === value) {
+      next.delete(id);
+      changed = true;
+    }
+  }
+  return changed ? next : overrides;
+}
+
 export interface MessageDetail {
   id: string;
   from_addr: string;
