@@ -296,7 +296,12 @@ export default function MailList({
       { key: 'earlier', label: t('mail.earlier'), items: [] },
     ];
     for (const item of visible) {
-      const parsed = item.createdAt === null ? null : new Date(item.createdAt);
+      // Parse as UTC: SQLite stores datetime('now') as "YYYY-MM-DD HH:MM:SS"
+      // without a timezone marker. new Date() parses that as local time,
+      // which mis-buckets messages across UTC midnight (issue #140).
+      const parsed = item.createdAt === null
+        ? null
+        : new Date(item.createdAt.replace(' ', 'T') + 'Z');
       const stamp = parsed !== null && !Number.isNaN(parsed.getTime()) ? startOfDay(parsed) : null;
       const bucket = stamp === null ? buckets[2] : stamp === today ? buckets[0] : stamp === yesterday ? buckets[1] : buckets[2];
       bucket?.items.push(item);
@@ -339,7 +344,7 @@ export default function MailList({
     if (createdAt === null) {
       return '';
     }
-    const parsed = new Date(createdAt);
+    const parsed = new Date(createdAt.replace(' ', 'T') + 'Z');
     if (Number.isNaN(parsed.getTime())) {
       return '';
     }
@@ -352,7 +357,7 @@ export default function MailList({
     if (createdAt === null) {
       return '';
     }
-    const parsed = new Date(createdAt);
+    const parsed = new Date(createdAt.replace(' ', 'T') + 'Z');
     return Number.isNaN(parsed.getTime()) ? '' : fullFormat.format(parsed);
   };
 
