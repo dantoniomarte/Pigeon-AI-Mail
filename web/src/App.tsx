@@ -12,6 +12,7 @@ import {
   deleteDraft,
   demoEnrichment,
   isDemoSentId,
+  isMessageUnread,
   emailAddress,
   fetchDrafts,
   fetchFolder,
@@ -67,7 +68,6 @@ export interface ComposeSeed {
 
 const THEME_STORAGE = 'pigeon_theme';
 const MOTION_STORAGE = 'pigeon_motion';
-const READ_STORAGE = 'pigeon_read';
 
 function readTheme(): Theme {
   try {
@@ -86,30 +86,6 @@ function readMotion(): boolean {
     return localStorage.getItem(MOTION_STORAGE) !== 'off';
   } catch {
     return true;
-  }
-}
-
-function readReadIds(): Set<string> {
-  try {
-    const raw = localStorage.getItem(READ_STORAGE);
-    if (raw === null) {
-      return new Set<string>();
-    }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      return new Set<string>();
-    }
-    return new Set(parsed.filter((value): value is string => typeof value === 'string'));
-  } catch {
-    return new Set<string>();
-  }
-}
-
-function persistReadIds(ids: Set<string>): void {
-  try {
-    localStorage.setItem(READ_STORAGE, JSON.stringify([...ids].slice(-500)));
-  } catch {
-    // Storage may be unavailable; unread state simply stays in memory.
   }
 }
 
@@ -193,10 +169,23 @@ export default function App(): JSX.Element {
   // reply never marks every other message as demo content.
   const [detailDemo, setDetailDemo] = useState(false);
   const [detailToken, setDetailToken] = useState(0);
-  const [readIds, setReadIds] = useState<Set<string>>(() => readReadIds());
+  // Optimistic read overrides: id -> read state the user just set locally. The
+  // server's `read` field is authoritative; an override only carries a mutation
+  // until the next refresh reconciles it. Never persisted: the server survives
+  // reloads and other devices, per-browser localStorage does not.
+  const [readOverrides, setReadOverrides] = useState<Map<string, boolean>>(new Map());
   // The ids MailList is actually showing, in display order: the reader walks
   // this list for older/newer instead of refetching anything.
   const [visibleIds, setVisibleIds] = useState<string[]>([]);
+
+  // Reconciliation: a fresh server listing is authoritative again. Optimistic
+  // overrides served the gap between the user's action and the refresh; they
+  // clear so the server's `read` field takes over. A failed PATCH never
+  // refreshes, so its override survives until the next successful one — the
+  // row shows the user's intent, then snaps back if the server disagrees.
+  useEffect(() => {
+    setReadOverrides(new Map());
+  }, [inbox]);
 
   const notify = useCallback((kind: ToastKind, message: string) => {
     toastId.current += 1;
@@ -352,13 +341,12 @@ export default function App(): JSX.Element {
         setDetail(result.data);
         setDetailDemo(result.demo);
         setDetailState('ready');
-        setReadIds((current) => {
-          if (current.has(selectedId)) {
+        setReadOverrides((current) => {
+          if (current.get(selectedId) === true) {
             return current;
           }
-          const next = new Set(current);
-          next.add(selectedId);
-          persistReadIds(next);
+          const next = new Map(current);
+          next.set(selectedId, true);
           return next;
         });
         // The detail carries the server read state; the reader toggle uses it.
@@ -387,20 +375,17 @@ export default function App(): JSX.Element {
   }, [apiKey, selectedId, detailToken, view, sessionActive, key, refresh]);
 
   const handleMarkRead = useCallback((id: string, read: boolean) => {
-    // Move the local read set with the PATCH: the row loses its bold weight and
-    // the unread counter follows immediately, before the mailbox reloads.
+    // Record the per-id read/unread override with the PATCH: the row loses (or
+    // regains) its bold weight immediately, before the mailbox reloads. Setting
+    // an explicit value matters — deleting the id would silently fall back to
+    // the server's read field, which the PATCH has not updated yet.
     const applyRead = (value: boolean): void => {
-      setReadIds((current) => {
-        if (current.has(id) === value) {
+      setReadOverrides((current) => {
+        if (current.get(id) === value) {
           return current;
         }
-        const next = new Set(current);
-        if (value) {
-          next.add(id);
-        } else {
-          next.delete(id);
-        }
-        persistReadIds(next);
+        const next = new Map(current);
+        next.set(id, value);
         return next;
       });
     };
@@ -549,16 +534,11 @@ export default function App(): JSX.Element {
       // regain) their bold weight before the reload finishes.
       const accepted = new Set(outcome.applied);
       if (accepted.size > 0) {
-        setReadIds((current) => {
-          const next = new Set(current);
+        setReadOverrides((current) => {
+          const next = new Map(current);
           for (const id of accepted) {
-            if (read) {
-              next.add(id);
-            } else {
-              next.delete(id);
-            }
+            next.set(id, read);
           }
-          persistReadIds(next);
           return next;
         });
       }
@@ -606,12 +586,12 @@ export default function App(): JSX.Element {
         subject: message.subject ?? t('mail.noSubject'),
         createdAt: message.created_at ?? null,
         preview: enrichment?.preview ?? null,
-        unread: demo ? (enrichment?.unread ?? false) : !readIds.has(message.id),
+        unread: demo ? (enrichment?.unread ?? false) : isMessageUnread(message, readOverrides),
         encrypted: true,
         deliveredFor: message.delivered_for,
       };
     });
-  }, [view, inbox, sent, demo, readIds, t]);
+  }, [view, inbox, sent, demo, readOverrides, t]);
 
   const sentSelection = useMemo<SentMessage | null>(() => {
     if (view !== 'sent' || selectedId === null) {
@@ -645,8 +625,8 @@ export default function App(): JSX.Element {
   const unreadCount = useMemo(
     () =>
       counts?.unread_inbox ??
-      inbox.filter((message) => (demo ? (demoEnrichment(message.id)?.unread ?? false) : !readIds.has(message.id))).length,
-    [counts, inbox, demo, readIds],
+      inbox.filter((message) => (demo ? (demoEnrichment(message.id)?.unread ?? false) : isMessageUnread(message, readOverrides))).length,
+    [counts, inbox, demo, readOverrides],
   );
 
   // Same rule for Sent, which also fixes the badge's silent cap: the listing is
@@ -662,7 +642,7 @@ export default function App(): JSX.Element {
     setSent([]);
     setDrafts([]);
     setView('inbox');
-    setReadIds(new Set<string>());
+    setReadOverrides(new Map());
     setAccountEmail('');
     clearStoredAccountEmail();
     clearStoredFrom();

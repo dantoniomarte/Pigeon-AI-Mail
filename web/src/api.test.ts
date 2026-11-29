@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
 import { demoEnrichment, fetchFolder, fetchSent, isDemoSentId } from './api';
+import type { InboxMessage } from './api';
 
 /**
  * Demo mode has no server to count for it, so the offline counts are derived from
@@ -35,6 +36,26 @@ describe('demo folder counts', () => {
     expect(counts?.inbox).toBe(result.data.length);
     expect(counts?.unread_spam).toBe(0);
     expect(counts?.unread_trash).toBe(0);
+  });
+
+  it('includes the server read field on every demo inbox item', async () => {
+    goOffline();
+    const result = await fetchFolder(null, 'inbox');
+
+    // The server listing carries `read` per message; the demo fallback must
+    // too, or the webmail cannot display read state without a live server.
+    for (const message of result.data) {
+      expect(typeof message.read).toBe('boolean');
+    }
+
+    // The demo `unread` enrichment and the `read` field must agree:
+    // unread === true means read === false.
+    for (const message of result.data as InboxMessage[]) {
+      const demo = demoEnrichment(message.id);
+      if (demo) {
+        expect(message.read).toBe(!demo.unread);
+      }
+    }
   });
 
   it('never reports unread outbound mail', async () => {

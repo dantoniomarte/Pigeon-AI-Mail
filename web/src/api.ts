@@ -62,6 +62,30 @@ export interface InboxMessage {
   created_at?: string;
   /** Set when this copy arrived for a shared address (alias or catch-all), not the account itself. */
   delivered_for?: string;
+  /**
+   * Server-authoritative read state (`read_at` is set on the row). The webmail
+   * derives its unread display from this field, not from per-browser
+   * localStorage, so read state syncs across devices like IMAP `\Seen`.
+   */
+  read: boolean;
+}
+
+/**
+ * Whether a message should display as unread. The server's `read` field is
+ * authoritative; `readOverrides` carries optimistic in-memory mutations that
+ * have not yet reconciled with a fresh server listing (the user opened or
+ * toggled a row and the PATCH is in flight). An override that matches the
+ * server is harmless and cleared on the next refresh.
+ */
+export function isMessageUnread(
+  message: Pick<InboxMessage, 'id' | 'read'>,
+  readOverrides: Map<string, boolean>,
+): boolean {
+  const override = readOverrides.get(message.id);
+  if (override !== undefined) {
+    return !override;
+  }
+  return !message.read;
 }
 
 export interface MessageDetail {
@@ -634,6 +658,7 @@ export async function fetchFolder(
             from_addr: message.from_addr,
             subject: message.subject,
             created_at: message.created_at,
+            read: !message.unread,
           })),
         ),
         counts: demoCounts(),
