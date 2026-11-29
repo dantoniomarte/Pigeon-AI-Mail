@@ -46,7 +46,14 @@ run_grep() {
 if ! python3 scripts/check_private_names.py; then
   fail=1
 fi
-# 1b) Optional live regexes from the local (gitignored) patterns file.
+# 1b) The gate itself is self-tested: a fixture repo proves an email whose
+#     domain is blocked fails the check (the @-tokenization blind spot) and
+#     clean content passes. If the checker regresses, this fails closed.
+if ! bash scripts/test_private_names_gate.sh; then
+  fail=1
+fi
+
+# 1c) Optional live regexes from the local (gitignored) patterns file.
 if [ -f "$patterns_file" ]; then
   pattern_index=0
   while IFS= read -r pattern || [ -n "$pattern" ]; do

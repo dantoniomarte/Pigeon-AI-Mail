@@ -59,12 +59,20 @@ def main() -> int:
             # Hash the token AND every dot-suffix: a committed apex digest
             # (foo.example.com) then covers www.foo.example.com and every
             # other subdomain, without enumerating them.
-            suffixes = token.split(".")
-            for position in range(len(suffixes)):
-                candidate = ".".join(suffixes[position:])
-                digest = hashlib.sha256((SALT + candidate).encode()).hexdigest()
-                if digest in blocked:
-                    matched.append(digest)
+            candidates = [token]
+            if "@" in token:
+                # An email address is one token, but the blocked name is
+                # usually the bare domain: the domain part needs its own
+                # candidate set, or an address at a blocked domain would
+                # only ever test the whole address and the TLD.
+                candidates.append(token.split("@", 1)[1])
+            for candidate in candidates:
+                suffixes = candidate.split(".")
+                for position in range(len(suffixes)):
+                    name = ".".join(suffixes[position:])
+                    digest = hashlib.sha256((SALT + name).encode()).hexdigest()
+                    if digest in blocked:
+                        matched.append(digest)
 
     if matched:
         for digest in sorted(set(matched)):

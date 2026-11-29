@@ -53,14 +53,14 @@ async fn inject(address: std::net::SocketAddr, from: &str, to: &str) -> (u16, St
 // SPF; domains without DMARC records evaluate to `none`; `p=reject` and
 // `p=quarantine` need domains that publish those policies.
 //
-// For deterministic tests we rely on three stable public records:
-//   - example.org: publishes SPF, no DMARC record → dmarc=none
+// For deterministic tests we rely on stable public records:
+//   - nonexistent.invalid: RFC 2606, never resolves → no SPF, no DMARC
 //   - gmail.com: publishes SPF + DMARC p=none → dmarc=fail (no alignment)
 //     but policy none → not enforced
-//   - A p=reject domain: we need one that publishes p=reject... but relying
-//     on third-party DNS in tests is fragile. Instead the reject/quarantine
-//     rows are exercised through the unit-level matrix below, and the
-//     loopback tests pin the flag-off default and the p=none row.
+//   - example.com: IETF-reserved, publishes p=reject → refused at DATA
+//   - protonmail.com: publishes SPF (~all) + DMARC p=quarantine → spam
+// Third-party DNS can change policy without notice: if a row starts
+// failing, re-verify the published record before blaming the code.
 //
 // For the full matrix (reject/quarantine) the enforcement logic is tested
 // at the `ingest_message` level via the auth module's fake DNS in the
@@ -150,14 +150,14 @@ async fn flag_on_with_p_reject_refuses_the_message() {
 
 #[tokio::test]
 async fn flag_on_with_p_quarantine_stores_in_spam() {
-    // example.org (this deployment's domain) publishes `p=quarantine`:
+    // protonmail.com publishes `p=quarantine` (a stable public record):
     // a spoofed sender fails SPF (the loopback IP is not the authorized
     // the authorized sender IP), has no DKIM, fails DMARC alignment, and the copies
     // land in the spam folder instead of the inbox.
     let env = TestEnv::new();
     let account_id = env.account("carol@example.com");
     let address = start(&env, true).await;
-    let (code, text) = inject(address, "probe@example.org", "carol@example.com").await;
+    let (code, text) = inject(address, "probe@protonmail.com", "carol@example.com").await;
     assert_eq!(code, 250, "{text}: quarantine accepts, it does not refuse");
     let inbox = env
         .store

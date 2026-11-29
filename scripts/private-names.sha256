@@ -7,3 +7,12 @@ a14dde3648b74d85a053f6baf3fee54ec8698f372343a653d4fdb9902b93e962  # blocked name
 # NOTE: private server path fragments (e.g. under a dot-directory) are covered
 # by the owner-local regex file; token-level digests cannot capture them
 # without false positives on public client names.
+2fd4657c7029c3a0580dcfa3ec321c62df0e1a7133f2179aa605dfdff04a59ad  # blocked domain #3 (email-capable)
+8f691e142f1a8a3663e7734a62cbbb586bd2bc902a9b3361de39d8866b5211d8  # blocked bare root #3b
+f0618e162d9ddf4b56396f5c445bd4131f461e3dd538fe4dde81450a540f43cf  # blocked domain #4 (email-capable)
+cb5d055d3f1f085dd0e14fad7e07bbac1adbbb2f74e6def15f2f9bb9e0172914  # blocked bare root #4b
+e3a790240396fed3ba3e4f8ac019c4a51f7f05ec1b413563ff992453c812e14a  # blocked domain #5 (email-capable)
+4fe58134d3b93d882366b83dfd7c4293e2e6ec6eddffb6418c5fd30b1e74b6c9  # blocked bare root #5b
+0840c9ee47e3aa23afbaeb4c1f739ca11182e344557a0bdc0428c34caafa8954  # blocked infra address #6
+147654bd5fc608d422fe3854dec3fe6530e30d08348056b2fe75aad75f3481e2  # blocked infra address #7
+ad5554aa0bcf8c31090041ad48e6c88b231f7f12381d38c2a122b1aa466df170  # blocked infra address #8
