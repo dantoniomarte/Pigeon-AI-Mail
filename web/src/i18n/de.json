@@ -169,7 +169,10 @@
     "bulkConfirmDelete_one": "{{count}} Nachricht endgültig löschen?",
     "bulkConfirmDelete_other": "{{count}} Nachrichten endgültig löschen?",
     "notSpam": "Kein Spam",
-    "movedNotSpam": "In den Posteingang verschoben"
+    "movedNotSpam": "In den Posteingang verschoben",
+    "fromFilter": "Von",
+    "fromAll": "Alle Absender",
+    "fromOption": "{{address}} ({{count}})"
   },
   "drafts": {
     "title": "Entwürfe",

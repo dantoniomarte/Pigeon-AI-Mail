@@ -49,6 +49,10 @@ export interface MailListProps {
   deliveredOptions?: DeliveredOption[];
   /** Active "Delivered to" filter, `null` for the whole folder. */
   deliveredFilter?: string | null;
+  /** Active sender filter (issue #143), `null` for all senders. */
+  fromFilter?: string | null;
+  /** Callback when the sender filter changes. */
+  onFromFilterChange?: (value: string | null) => void;
   onDeliveredFilter?: (address: string | null) => void;
   onMarkRead?: (id: string, read: boolean) => void;
   onMove?: (id: string, folder: 'inbox' | 'spam' | 'trash') => void;
@@ -128,6 +132,8 @@ export default function MailList({
   counts,
   deliveredOptions,
   deliveredFilter,
+  fromFilter,
+  onFromFilterChange,
   onDeliveredFilter,
   onMarkRead,
   onMove,
@@ -174,10 +180,15 @@ export default function MailList({
     [i18n.language],
   );
 
+  const effectiveFrom = fromFilter ?? null;
+
   const visible = useMemo(() => {
     const needle = query.trim().toLowerCase();
     return items.filter((item) => {
       if (filter === 'unread' && !item.unread) {
+        return false;
+      }
+      if (effectiveFrom !== null && item.from.toLowerCase() !== effectiveFrom) {
         return false;
       }
       if (needle.length === 0) {
@@ -193,6 +204,18 @@ export default function MailList({
 
   /* Selection ------------------------------------------------------ */
   const visibleIds = useMemo(() => visible.map((item) => item.id), [visible]);
+
+  /* Sender filter (issue #143) — distinct senders in the current items. */
+  const fromOptions = useMemo(() => {
+    const counts = new Map<string, number>();
+    for (const item of items) {
+      const sender = item.from.toLowerCase();
+      counts.set(sender, (counts.get(sender) ?? 0) + 1);
+    }
+    return [...counts.entries()]
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .map(([address, count]) => ({ address, count }));
+  }, [items]);
   // Only ids that are still on screen count: a row hidden by the unread filter
   // or the search box must not be modified behind the user's back.
   const activeIds = useMemo(() => deriveActiveIds(visibleIds, selectedIds), [visibleIds, selectedIds]);
@@ -560,6 +583,25 @@ export default function MailList({
                   {deliveredOptions.map((option) => (
                     <option key={option.address} value={option.address}>
                       {t('mail.deliveredOption', { address: option.address, count: option.count })}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            ) : null}
+            {onFromFilterChange !== undefined && fromOptions.length > 0 ? (
+              <label className="mail-list__delivered">
+                <span className="segmented__label">{t('mail.fromFilter')}</span>
+                <select
+                  className="segmented__select"
+                  value={effectiveFrom ?? ''}
+                  onChange={(event) => {
+                    onFromFilterChange(event.target.value === '' ? null : event.target.value);
+                  }}
+                >
+                  <option value="">{t('mail.fromAll')}</option>
+                  {fromOptions.map((option) => (
+                    <option key={option.address} value={option.address}>
+                      {t('mail.fromOption', { address: option.address, count: option.count })}
                     </option>
                   ))}
                 </select>

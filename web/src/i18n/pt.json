@@ -169,7 +169,10 @@
     "bulkConfirmDelete_one": "Excluir {{count}} mensagem permanentemente?",
     "bulkConfirmDelete_other": "Excluir {{count}} mensagens permanentemente?",
     "notSpam": "Não é spam",
-    "movedNotSpam": "Movido para a Caixa de Entrada"
+    "movedNotSpam": "Movido para a Caixa de Entrada",
+    "fromFilter": "De",
+    "fromAll": "Todos os remetentes",
+    "fromOption": "{{address}} ({{count}})"
   },
   "drafts": {
     "title": "Rascunhos",

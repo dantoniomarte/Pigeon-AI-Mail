@@ -516,6 +516,16 @@ pub trait Storage {
         offset: i64,
     ) -> Result<Vec<MessageRow>>;
 
+    /// Like [`Storage::list_folder`] but filtered by sender (issue #143).
+    fn list_folder_from(
+        &self,
+        account_id: i64,
+        folder: MessageFolder,
+        from_addr: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MessageRow>>;
+
     /// Move a message to a folder. Returns [`StoreError::NotFound`] when no such
     /// message exists, so a caller cannot silently "move" nothing.
     fn set_message_folder(&self, message_id: i64, folder: MessageFolder) -> Result<()>;
@@ -536,6 +546,14 @@ pub trait Storage {
 
     /// Number of messages of `account_id` in `folder`, for the sidebar badges.
     fn count_folder(&self, account_id: i64, folder: MessageFolder) -> Result<i64>;
+
+    /// Like [`Storage::count_folder`] but filtered by sender (issue #143).
+    fn count_folder_from(
+        &self,
+        account_id: i64,
+        folder: MessageFolder,
+        from_addr: &str,
+    ) -> Result<i64>;
 
     /// Total and unread count of `account_id`'s `folder`, as `(total, unread)`.
     ///
@@ -1715,6 +1733,15 @@ pub(crate) fn list_folder_sql() -> String {
     )
 }
 
+/// The folder listing filtered by sender (issue #143).
+pub(crate) fn list_folder_from_sql() -> String {
+    format!(
+        "{LISTED_COLUMNS} WHERE account_id = ?1 AND folder = ?2 \
+         AND from_addr = ?3 COLLATE NOCASE \
+         ORDER BY created_at DESC, id DESC LIMIT ?4 OFFSET ?5"
+    )
+}
+
 /// Run one listing query and decode its rows.
 ///
 /// Bodies are never selected here: [`MessageRow::sealed_body`] stays empty and a
@@ -1998,6 +2025,23 @@ impl Storage for SqliteStorage {
         )
     }
 
+    fn list_folder_from(
+        &self,
+        account_id: i64,
+        folder: MessageFolder,
+        from_addr: &str,
+        limit: i64,
+        offset: i64,
+    ) -> Result<Vec<MessageRow>> {
+        let limit = limit.clamp(1, MAX_PAGE_LIMIT);
+        let conn = self.lock();
+        listed_rows(
+            &conn,
+            &list_folder_from_sql(),
+            params![account_id, folder.as_str(), from_addr, limit, offset],
+        )
+    }
+
     fn set_message_folder(&self, message_id: i64, folder: MessageFolder) -> Result<()> {
         let conn = self.lock();
         // `trashed_at` is the retention clock and it moves with the folder:
@@ -2061,6 +2105,21 @@ impl Storage for SqliteStorage {
             params![account_id, folder.as_str()],
             |row| row.get(0),
         )?)
+    }
+
+    fn count_folder_from(
+        &self,
+        account_id: i64,
+        folder: MessageFolder,
+        from_addr: &str,
+    ) -> Result<i64> {
+        let conn = self.lock();
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM messages WHERE account_id = ?1 AND folder = ?2              AND from_addr = ?3 COLLATE NOCASE",
+            params![account_id, folder.as_str(), from_addr],
+            |row| row.get(0),
+        )?;
+        Ok(count)
     }
 
     fn count_folder_with_unread(

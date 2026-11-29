@@ -73,8 +73,23 @@ pub async fn list_messages(
                 )])
             })?;
         }
-        let (rows, total) = match &delivered_for {
-            Some(marker) => (
+        // Issue #143: the sender filter — `?from=peer@example.net` narrows the
+        // listing to messages whose from_addr matches (case-insensitive).
+        let from_filter = opt_param(&params, "from").map(str::to_string);
+        if let Some(raw) = &from_filter {
+            if !raw.trim().is_empty() {
+                pigeon_core::EmailAddress::parse(raw).map_err(|error| {
+                    validation(vec![FieldError::with_code(
+                        "from",
+                        "invalid",
+                        format!("from must be an address: {error}"),
+                    )])
+                })?;
+            }
+        }
+
+        let (rows, total) = match (&delivered_for, &from_filter) {
+            (Some(marker), _) => (
                 state
                     .store
                     .list_delivered_for(context.account_id, marker, limit, offset)
@@ -84,7 +99,17 @@ pub async fn list_messages(
                     .count_delivered_for(context.account_id, marker)
                     .map_err(Problem::from)?,
             ),
-            None => (
+            (None, Some(sender)) if !sender.trim().is_empty() => (
+                state
+                    .store
+                    .list_folder_from(context.account_id, folder, sender, limit, offset)
+                    .map_err(Problem::from)?,
+                state
+                    .store
+                    .count_folder_from(context.account_id, folder, sender)
+                    .map_err(Problem::from)?,
+            ),
+            (None, _) => (
                 state
                     .store
                     .list_folder(context.account_id, folder, limit, offset)

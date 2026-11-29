@@ -169,7 +169,10 @@
     "bulkConfirmDelete_one": "Supprimer définitivement {{count}} message ?",
     "bulkConfirmDelete_other": "Supprimer définitivement {{count}} messages ?",
     "notSpam": "Pas de spam",
-    "movedNotSpam": "Déplacé vers la boîte de réception"
+    "movedNotSpam": "Déplacé vers la boîte de réception",
+    "fromFilter": "De",
+    "fromAll": "Tous les expéditeurs",
+    "fromOption": "{{address}} ({{count}})"
   },
   "drafts": {
     "title": "Brouillons",

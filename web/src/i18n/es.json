@@ -169,7 +169,10 @@
     "bulkConfirmDelete_one": "¿Eliminar {{count}} mensaje de forma permanente?",
     "bulkConfirmDelete_other": "¿Eliminar {{count}} mensajes de forma permanente?",
     "notSpam": "No es spam",
-    "movedNotSpam": "Movido a Recibidos"
+    "movedNotSpam": "Movido a Recibidos",
+    "fromFilter": "De",
+    "fromAll": "Todos los remitentes",
+    "fromOption": "{{address}} ({{count}})"
   },
   "drafts": {
     "title": "Borradores",

@@ -184,6 +184,7 @@ export default function App(): JSX.Element {
   // narrows the inbox to the copies that arrived for that shared address.
   const [deliveredFilter, setDeliveredFilter] = useState<string | null>(null);
   const [deliveredOptions, setDeliveredOptions] = useState<DeliveredOption[]>([]);
+  const [fromFilter, setFromFilter] = useState<string | null>(null);
   const activeFolder = view === 'inbox' || view === 'sent' || view === 'spam' || view === 'trash' ? view : null;
 
   const [detail, setDetail] = useState<MessageDetail | null>(null);
@@ -898,6 +899,8 @@ export default function App(): JSX.Element {
               demo={demo}
               counts={counts}
               deliveredOptions={view === 'inbox' ? deliveredOptions : undefined}
+              fromFilter={fromFilter}
+              onFromFilterChange={setFromFilter}
               deliveredFilter={deliveredFilter}
               onDeliveredFilter={(address) => {
                 setDeliveredFilter(address);

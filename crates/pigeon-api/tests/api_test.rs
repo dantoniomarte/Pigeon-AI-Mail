@@ -1344,6 +1344,98 @@ async fn empty_inbox_pages_and_decryption_requires_the_full_scope() {
 /// SMTP path stores the whole RFC822 document (trace headers, boundaries,
 /// encoded parts), and the reader extracts the text/html parts instead of
 /// exposing the raw bytes a mail client would never show.
+
+#[tokio::test]
+async fn the_from_filter_narrows_the_inbox_listing() {
+    let app = TestApp::new();
+    let key = app.key_with(&[ApiKeyScope::Full], false);
+    let account_id = app.account_id;
+
+    // Two messages from different senders in the inbox.
+    for sender in ["alice@sender.example", "bob@other.example"] {
+        let reserved = app.state.store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{account_id}:message:{reserved}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let wrapped_key = app
+            .state
+            .master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
+        let sealed =
+            pigeon_crypto::seal_content(&content_key, b"body", aad.as_bytes()).expect("seal");
+        app.state
+            .store
+            .insert_message(
+                NewMessage {
+                    account_id,
+                    direction: Direction::In,
+                    from_addr: EmailAddress::parse(sender).expect("sender"),
+                    to_addrs: vec![EmailAddress::parse("owner@example.com").expect("to")],
+                    subject: format!("from {sender}"),
+                    sealed_body: sealed,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                reserved,
+            )
+            .expect("insert");
+        app.state
+            .db
+            .insert_email(&pigeon_api::db::NewEmail {
+                account_id,
+                message_id: reserved,
+                public_id: pigeon_api::ids::derived(pigeon_api::ids::MSG, reserved),
+                status: "received".to_string(),
+                to_addrs: vec!["owner@example.com".to_string()],
+                cc_addrs: Vec::new(),
+                tags: Vec::new(),
+                sandbox: false,
+                e2e: "tls_only".to_string(),
+                wrapped_key,
+            })
+            .expect("lifecycle");
+    }
+
+    // No filter: both.
+    let response = app
+        .get("/v1/messages?folder=inbox&limit=10", Some(&key))
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body["items"].as_array().map(Vec::len), Some(2));
+
+    // From alice: only her message.
+    let response = app
+        .get(
+            "/v1/messages?folder=inbox&from=alice@sender.example",
+            Some(&key),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    let items = response.body["items"].as_array().expect("items");
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["from_addr"], "alice@sender.example");
+
+    // Case-insensitive match.
+    let response = app
+        .get(
+            "/v1/messages?folder=inbox&from=ALICE@SENDER.EXAMPLE",
+            Some(&key),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(
+        response.body["items"].as_array().map(Vec::len),
+        Some(1),
+        "the from filter is case-insensitive"
+    );
+
+    // An invalid address is a 422, not a 500.
+    let response = app
+        .get("/v1/messages?folder=inbox&from=not-an-address", Some(&key))
+        .await;
+    assert_eq!(response.status, StatusCode::UNPROCESSABLE_ENTITY);
+}
+
 #[tokio::test]
 async fn received_mime_messages_read_as_text_not_wire() {
     let app = TestApp::new();

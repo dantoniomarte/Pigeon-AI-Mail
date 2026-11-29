@@ -169,7 +169,10 @@
     "bulkConfirmDelete_one": "Delete {{count}} message permanently?",
     "bulkConfirmDelete_other": "Delete {{count}} messages permanently?",
     "notSpam": "Not spam",
-    "movedNotSpam": "Moved to inbox"
+    "movedNotSpam": "Moved to inbox",
+    "fromFilter": "From",
+    "fromAll": "All senders",
+    "fromOption": "{{address}} ({{count}})"
   },
   "drafts": {
     "title": "Drafts",
