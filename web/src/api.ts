@@ -109,7 +109,10 @@ export function reconcileReadOverrides(
   if (overrides.size === 0) {
     return overrides;
   }
-  const serverRead = new Map(page.map((message) => [message.id, message.read]));
+  // Runtime defense in depth (review R3-null-page-guard): the signature
+  // declares a non-nullable page, but a transient missing page must confirm
+  // nothing rather than throw.
+  const serverRead = new Map((page ?? []).map((message) => [message.id, message.read]));
   let changed = false;
   const next = new Map(overrides);
   for (const [id, value] of overrides) {

@@ -84,4 +84,18 @@ describe('reconcileReadOverrides', () => {
     const empty = new Map<string, boolean>();
     expect(reconcileReadOverrides(empty, [{ id: 'a', read: true }])).toBe(empty);
   });
+
+  it('tolerates a transiently missing page (review R3-null-page-guard)', () => {
+    // A refetch that hands the effect a null/undefined page (a state shape
+    // the types forbid but a caller can still produce at runtime) must not
+    // throw on page.map: an absent page confirms nothing, so the overrides
+    // survive untouched.
+    const overrides = new Map([['a', true]]);
+    expect(
+      reconcileReadOverrides(overrides, undefined as unknown as Array<{ id: string; read: boolean }>),
+    ).toBe(overrides);
+    expect(
+      reconcileReadOverrides(overrides, null as unknown as Array<{ id: string; read: boolean }>),
+    ).toBe(overrides);
+  });
 });
