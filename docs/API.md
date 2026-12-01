@@ -200,7 +200,7 @@ Publish your records as the `/dns` sub-resource says and verify them with
 
 ## Webhooks
 
-`POST /v1/webhooks` {url, events, secret?} — `secret` is **optional**: when omitted the server generates one (`whsec_` + 43 base64url chars); if you provide one it must be ≥ 32 chars of `[A-Za-z0-9_-]`. Events: `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.failed`, `email.received`. **Secrets are returned exactly once at creation** and never on GET/list.
+`POST /v1/webhooks` {url, events, secret?} — `url` must be an **`https://`** URL: a receiver in the clear leaks every event body to the network, so plain HTTP is refused with `422` unless the operator sets `PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS=on` for a LAN receiver (see below). `secret` is **optional**: when omitted the server generates one (`whsec_` + 43 base64url chars); if you provide one it must be ≥ 32 chars of `[A-Za-z0-9_-]`. Events: `email.sent`, `email.delivered`, `email.delivery_delayed`, `email.bounced`, `email.failed`, `email.received`. **Secrets are returned exactly once at creation** and never on GET/list; at rest the secret is sealed under the server's master key, so a database dump is not a set of usable signing keys. Events are emitted for `email.sent`, `email.delivery_delayed` (the store's `deferred`), `email.bounced`, `email.failed` and `email.received`; **`email.delivered` is reserved** — this release does not observe delivery into a foreign mailbox, so subscribing to it is valid but silent.
 
 **Signature — verify with the timestamp (replay protection):**
 
@@ -239,9 +239,13 @@ def verify_pigeon(raw_body: str, ts: str, sig: str, secret: str) -> bool:
     return hmac.compare_digest(expect, sig)
 ```
 
-Retries: 10 attempts, exponential 1 min → 6 h, then dropped. Replay endpoint: a v0.2 candidate.
+**Delivery and retries.** Each attempt is one `POST` with a fresh timestamp, bounded by a 10 s wall-clock deadline; at most eight are in flight across the process. `2xx` is delivery; `408`, `429`, `5xx` and transport failures are retried; **any other `4xx` drops the delivery** (a receiver that answers `400`/`404`/`410` is not going to change its mind). Retries: 10, exponential 1 min → 6 h, then dropped.
 
-Payloads are the `Event` schema (openapi) — field names match the internal contract (`from_addr`, `to` arrays where multiple, `auth` object); Resend-style mapping: `from_addr → from`. Sandbox sends **never** emit delivery webhooks.
+**Retries are in memory.** A `pigeon serve` restart — deploy, crash, `SIGTERM` — **drops every pending retry**: the events already handed to a receiver are not repeated, and the ones still waiting are lost. Delivery is therefore *at-least-once* for the attempt that was in flight and *at-most-once* for the retries that had not run yet. Nothing durable records a delivery; if you need "no lost notifications", poll `GET /v1/emails/{id}` for the lifecycle status instead of relying on a webhook. A durable delivery log is tracked in `docs/ROADMAP.md`.
+
+**Private targets (`PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS`).** Off by default. With it off, registration requires `https://` and the delivery engine connects **only to public unicast addresses**: loopback, RFC 1918 private space, link-local, `100.64/10` (CGNAT), `0.0.0.0/8`, unique-local `fc00::/7`, link-local IPv6, multicast/broadcast, the unspecified addresses and IPv4-mapped IPv6 forms of any of them are all refused (the check runs on the resolved addresses at dispatch time, and the connection goes to exactly the addresses that passed — a name that resolves to a public address cannot then be rebound to a private one). With it on (`1|true|on`), both are permitted, which is what a LAN receiver such as n8n or Node-RED needs; a malformed value is a startup error, never a silent default.
+
+Payloads are the `Event` schema (openapi) — field names match the internal contract (`from_addr`, `to` arrays where multiple); Resend-style mapping: `from_addr → from`. The payload carries `type`, `created_at` and `data` (`email_id` for outbound sends, `message_id` for stored copies, `from_addr`, `to`, `subject`, `reason`); `mx`, `code`, `hard` and `auth` are **reserved and omitted** in this release, because the delivery verdict is not persisted in a structured form and inbound authentication verdicts are not stored on the row. Sandbox sends **never** emit delivery webhooks.
 
 ## Account, keys, sessions & 2FA
 

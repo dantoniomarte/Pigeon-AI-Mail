@@ -8,8 +8,8 @@ today from what is planned, so the claims stay verifiable.
 - **HTTP API**: sends (quota, idempotency, identity, OpenPGP sealing),
   mailbox reads with sealed-by-default bodies, backup exports (`.eml` per
   message, `.mbox` per folder, streamed), keys, sender aliases, catch-all
-  rules, organizations with invitations, suppressions, templates, webhooks,
-  TOTP sessions.
+  rules, organizations with invitations, suppressions, templates,
+  HMAC-signed webhook delivery, TOTP sessions.
 - **Inbound SMTP**: ESMTP on `:25` (STARTTLS not advertised: no TLS termination
   in v0.1, issue #99), size and rate limits, no open relay; mail parsed, sealed
   at rest, stored.
@@ -53,6 +53,40 @@ and is tracked separately — see [issue #113](#) for the enforcement flag.
 > (RFC 6376 `rsa-sha256`) through the API, stored sealed in the `dkim_keys`
 > table, and the delivery worker signs every outbound message with its
 > From-domain key. Ed25519 (`ed25519-sha256`, RFC 8463) remains planned.
+
+### Webhook delivery (HMAC-signed)
+
+A registered endpoint receives signed `POST`s for the message lifecycle:
+`email.sent`, `email.delivery_delayed` (the store's `deferred`),
+`email.bounced`, `email.failed` and `email.received`. Each request carries
+`X-Pigeon-Signature: sha256=<hex hmac-sha256("<timestamp>.<raw_body>")>` and
+`X-Pigeon-Timestamp`; receivers reject anything outside a 300 s window and
+compare in constant time (`docs/API.md` has copy-paste Node and Python
+verifiers). The signing secret is returned once at creation and sealed at rest
+under the master key.
+
+Retries are in-process: the first `POST` plus ten retries on an exponential
+1 min → 6 h ladder, `408`/`429`/`5xx` and transport failures retried, any other
+`4xx` dropped. `2xx` ends the delivery. A slow or failing receiver never touches the mail
+path — the emit is a bounded `try_send` and nothing waits on a delivery.
+
+Three documented limits, each a deliberate v0.1 decision:
+
+* **`email.delivered` is reserved and never emitted.** Nothing in this tree
+  observes delivery into a foreign mailbox, so publishing it would be a false
+  monitoring signal. It stays in the `Event` enum.
+* **Retries live in memory.** A restart drops the retries that had not run. A
+  `webhook_deliveries` table (durable attempt log, replay endpoint) is the
+  next step; until then, poll `GET /v1/emails/{id}` for lifecycle state.
+* **The payload omits `mx`, `code`, `hard` and `auth`.** The delivery verdict is
+  one opaque detail string today and inbound authentication verdicts are not
+  persisted on the message row; both stay reserved in `EventData` until they
+  are stored structurally.
+
+Delivery is guarded against SSRF at dispatch: the URL is resolved once, every
+non-public address is dropped, and the connection goes to exactly the surviving
+addresses. `PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS=on` lifts that (and the
+`https://`-only registration rule) for LAN receivers.
 
 ## Planned
 

@@ -92,6 +92,37 @@ Behavior:
 > address that is not actually a proxy you control turns the header into a
 > spoofing vector for the rate limits.
 
+### Webhook receivers on your own network (`PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS`)
+
+Webhook delivery is on with no configuration: a registration is `https://`-only
+and the delivery engine connects **only to public unicast addresses** (loopback,
+private ranges, link-local, CGNAT, IPv6 unique-local and the rest are refused),
+so a registered URL cannot be used to make the server probe your network.
+
+A receiver on your LAN — n8n, Node-RED, a home automation bridge — needs both
+exceptions. Turn them on together:
+
+```sh
+# docker: add to the container environment
+-e PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS=on
+```
+
+Behavior:
+
+- **unset or `off` (default)** — `POST /v1/webhooks` rejects `http://` with `422`,
+  and a delivery to a private/loopback address is refused and logged.
+- **`1|true|on`** — `http://` registrations are accepted and private/loopback
+  targets are permitted. Only do this when every account on the instance is
+  trusted: the flag lifts the guard for all of them, not per webhook.
+- **anything else** — a startup error. A typo must not silently leave receivers
+  rejected (or silently open them).
+
+The address check happens at delivery time, on the resolved addresses, and the
+connection goes to exactly the addresses that passed — a hostname cannot pass the
+check and then be rebound to a private address. Note that a restart drops the
+retries that had not run yet (`docs/API.md`); the delivered/failed state of a
+message is always available at `GET /v1/emails/{id}`.
+
 ## Docker: one-liner
 
 ```bash
@@ -431,8 +462,9 @@ no recovery path and no support override:
 2. Create the first API key: `POST /v1/account/keys` with `{"name":"first","scopes":
    ["full"]}` (scope `full` — key administration is itself a `full` operation); the
    `pk_…` token is shown once.
-3. Register a webhook (`POST /v1/webhooks`) to receive HMAC-signed delivery
-   events.
+3. Register a webhook (`POST /v1/webhooks`, `https://` — see
+   [Webhook receivers on your own network](#webhook-receivers-on-your-own-network-pigeon_webhook_allow_private_targets)
+   for a LAN receiver) to receive HMAC-signed delivery events.
 4. Send a test message through `/v1/emails` and check the events trail:
    `queued → sent | deferred | bounced`.
 

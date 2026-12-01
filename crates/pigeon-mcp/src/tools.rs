@@ -123,14 +123,14 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "manage_webhooks",
-            description: "List, create, or delete webhooks for email events (sent, delivered, bounced, received).",
+            description: "List, create, or delete webhooks for email events (email.sent, email.delivery_delayed, email.bounced, email.failed, email.received). Create returns the signing secret exactly once.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["action"],
                 "properties": {
                     "action": { "type": "string", "enum": ["list", "create", "delete"] },
-                    "url": { "type": "string", "description": "Webhook URL (for create)" },
-                    "events": { "type": "array", "items": { "type": "string" }, "description": "Event types (for create)" },
+                    "url": { "type": "string", "description": "Webhook URL, https:// (for create)" },
+                    "events": { "type": "array", "items": { "type": "string", "enum": ["email.sent", "email.delivery_delayed", "email.bounced", "email.failed", "email.received"] }, "description": "Event types (for create)" },
                     "id": { "type": "string", "description": "Webhook id (for delete)" }
                 }
             }),
@@ -691,8 +691,11 @@ async fn manage_webhooks(args: &serde_json::Value, state: &McpState) -> Result<S
             Ok(serde_json::json!({ "webhooks": items }).to_string())
         }
         "create" => {
-            let url = aux::required_str(args, "url")?;
-            let events: Vec<String> = args
+            // Same three rules as `POST /v1/webhooks` (Gitea #28): the shared
+            // validators, the contract secret generator, and the secret in the
+            // response — exactly once. An agent-created webhook is otherwise
+            // unverifiable forever, because nobody ever sees its secret.
+            let requested: Vec<String> = args
                 .get("events")
                 .and_then(|v| v.as_array())
                 .map(|a| {
@@ -700,11 +703,20 @@ async fn manage_webhooks(args: &serde_json::Value, state: &McpState) -> Result<S
                         .filter_map(|s| s.as_str().map(String::from))
                         .collect()
                 })
-                .unwrap_or_else(|| vec!["delivered".to_string()]);
-            // The signing secret is generated server-side, like the HTTP path.
-            let secret = hex::encode(&pigeon_crypto::generate_content_key()[..16]);
+                .unwrap_or_default();
+            let url = pigeon_api::webhooks::validate_url(
+                aux::required_str(args, "url")?,
+                aux::webhook_allow_private_targets(),
+            )
+            .map_err(aux::validation_error)?;
+            // The events list shares the HTTP handler's contract check (Gitea
+            // #8): a subscription to a non-contract event would be silently
+            // dead forever, so it is refused at creation.
+            let events =
+                pigeon_api::webhooks::validate_events(&requested).map_err(aux::validation_error)?;
+            let secret = pigeon_api::webhooks::generate_secret();
             let hook = db
-                .create_webhook(actor.account_id, url, &events, &secret)
+                .create_webhook(&state.master_key, actor.account_id, &url, &events, &secret)
                 .map_err(|error| aux::store_error("could not create the webhook", error))?;
             aux::audit(state, "webhook.create", &hook.public_id);
             Ok(serde_json::json!({
@@ -712,6 +724,9 @@ async fn manage_webhooks(args: &serde_json::Value, state: &McpState) -> Result<S
                 "id": hook.public_id,
                 "url": hook.url,
                 "events": hook.events,
+                "created_at": hook.created_at,
+                // Shown once, like the HTTP response: the row stores it sealed.
+                "secret": secret,
             })
             .to_string())
         }
@@ -727,5 +742,102 @@ async fn manage_webhooks(args: &serde_json::Value, state: &McpState) -> Result<S
             Ok(serde_json::json!({ "status": "deleted", "id": id }).to_string())
         }
         _ => Err(format!("unknown action: {action}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+
+    /// A fresh database with the bootstrap account (`DEFAULT_ACCOUNT_ID`).
+    fn state() -> (tempfile::TempDir, McpState) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = store::SqliteStorage::open(&path).expect("store");
+        let account = pigeon_core::EmailAddress::parse("admin@pigeon.local").expect("address");
+        store.create_account(&account).expect("bootstrap account");
+        let api_db = pigeon_api::db::ApiDb::open(&path).expect("api db");
+        let state = McpState {
+            store: Arc::new(store),
+            master_key: Arc::new(pigeon_crypto::MasterKey::parse(&[0x5a; 32]).expect("master key")),
+            api_db: Arc::new(api_db),
+            db_path: path,
+        };
+        (dir, state)
+    }
+
+    /// Gitea #28: an agent-created webhook gets the contract secret, and sees it
+    /// exactly once. Before this, the row carried 32 hex characters and the
+    /// caller got nothing back, so no receiver could ever verify a delivery.
+    #[tokio::test]
+    async fn manage_webhooks_create_returns_a_contract_secret_exactly_once() {
+        let (_dir, state) = state();
+        let created = dispatch(
+            "manage_webhooks",
+            &serde_json::json!({
+                "action": "create",
+                "url": "https://hooks.example.org/agent",
+                "events": ["email.sent"]
+            }),
+            &state,
+        )
+        .await
+        .expect("create");
+        let created: serde_json::Value = serde_json::from_str(&created).expect("json");
+        assert_eq!(created["status"], "created", "{created}");
+        let secret = created["secret"]
+            .as_str()
+            .expect("the create response must carry the secret");
+        assert!(secret.starts_with("whsec_"), "{secret}");
+        assert_eq!(secret.len(), 6 + 43, "the documented format: {secret}");
+        assert!(
+            pigeon_api::webhooks::validate_secret(secret).is_ok(),
+            "the generated secret must satisfy the shared rule"
+        );
+        let id = created["id"].as_str().expect("webhook id").to_string();
+
+        // The row stores it sealed under `aad::webhook(id)`: opening it with the
+        // master key gives the same value, which is what the delivery engine does.
+        assert_eq!(
+            state
+                .api_db
+                .webhook_secret(&state.master_key, 1, &id)
+                .expect("open the sealed secret")
+                .as_deref(),
+            Some(secret)
+        );
+
+        // And it is never shown again.
+        let listed = dispatch(
+            "manage_webhooks",
+            &serde_json::json!({ "action": "list" }),
+            &state,
+        )
+        .await
+        .expect("list");
+        assert!(
+            !listed.contains("whsec_"),
+            "list must not leak it: {listed}"
+        );
+        assert!(listed.contains(&id), "{listed}");
+    }
+
+    /// The create path applies the same URL rule as `POST /v1/webhooks`.
+    #[tokio::test]
+    async fn manage_webhooks_create_refuses_a_non_https_url() {
+        let (_dir, state) = state();
+        let refused = dispatch(
+            "manage_webhooks",
+            &serde_json::json!({
+                "action": "create",
+                "url": "http://receiver.internal/hook",
+                "events": ["email.sent"]
+            }),
+            &state,
+        )
+        .await;
+        let error = refused.expect_err("http:// must be refused with the flag off");
+        assert!(error.contains("https://"), "{error}");
     }
 }

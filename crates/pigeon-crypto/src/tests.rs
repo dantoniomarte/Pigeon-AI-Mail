@@ -8,7 +8,9 @@
 
 use crate::key::{
     b64url, b64url_decode, generate_api_key, generate_webhook_secret, hash_api_key, parse_api_key,
-    verify_api_key, MasterKey, DUMMY_PHC,
+    verify_api_key, verify_webhook_signature, webhook_signature, MasterKey, DUMMY_PHC,
+    WEBHOOK_REPLAY_WINDOW_SECS, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_SIGNATURE_PREFIX,
+    WEBHOOK_TIMESTAMP_HEADER,
 };
 use crate::seal::{
     generate_content_key, open_content, seal_content, unwrap_key, wrap_key, ENVELOPE_VERSION,
@@ -579,6 +581,112 @@ fn webhook_secret_format() {
     let s = generate_webhook_secret();
     assert!(s.starts_with("whsec_"));
     assert_eq!(s.len(), 6 + 43);
+}
+
+/// The signature formula is a wire format: `sha256=<hex hmac-sha256("<ts>.<body>")>`.
+/// The vector was computed independently (Python `hmac`/`hashlib`), so a change
+/// to the input (`ts.` prefix, body encoding, hex case) fails here instead of
+/// silently breaking every integrator's verifier.
+#[test]
+fn webhook_signature_is_pinned_to_the_documented_vector() {
+    let body = br#"{"type":"email.sent","created_at":"2026-11-30T12:00:00Z","data":{"email_id":"eml_0000000000000001"}}"#;
+    let signature = webhook_signature("whsec_test_secret", 1_700_000_000, body);
+    assert_eq!(
+        signature,
+        "sha256=24c8970248edaa02095fe15b025de15d54c193ee18612cf337cbed8574fda282"
+    );
+    // Header spelling: lowercase `sha256=`, lowercase hex, nothing else.
+    assert!(signature.starts_with(WEBHOOK_SIGNATURE_PREFIX));
+    assert_eq!(signature.len(), "sha256=".len() + 64);
+    assert!(signature["sha256=".len()..]
+        .bytes()
+        .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)));
+    assert_eq!(WEBHOOK_SIGNATURE_HEADER, "X-Pigeon-Signature");
+    assert_eq!(WEBHOOK_TIMESTAMP_HEADER, "X-Pigeon-Timestamp");
+}
+
+#[test]
+fn webhook_signature_covers_the_timestamp_and_the_whole_body() {
+    let body = b"{\"type\":\"email.sent\"}";
+    let base = webhook_signature("whsec_k", 1_700_000_000, body);
+    assert_ne!(
+        base,
+        webhook_signature("whsec_k", 1_700_000_001, body),
+        "the timestamp is part of the signed message (replay protection)"
+    );
+    assert_ne!(
+        base,
+        webhook_signature("whsec_k", 1_700_000_000, b"{\"type\":\"email.sent\"} "),
+        "one trailing byte changes the MAC"
+    );
+    assert_ne!(
+        base,
+        webhook_signature("whsec_other", 1_700_000_000, body),
+        "the secret is the key"
+    );
+}
+
+/// The receiver's side, as `docs/API.md` documents it: `|now - ts| <= 300` and a
+/// constant-time compare of the whole header value.
+#[test]
+fn webhook_verification_matches_the_documented_receiver() {
+    let body = b"{\"type\":\"email.bounced\"}";
+    let ts = 1_700_000_000i64;
+    let signature = webhook_signature("whsec_verify", ts, body);
+
+    assert!(verify_webhook_signature(
+        "whsec_verify",
+        ts,
+        body,
+        &signature,
+        ts
+    ));
+    for skew in [-WEBHOOK_REPLAY_WINDOW_SECS, WEBHOOK_REPLAY_WINDOW_SECS] {
+        assert!(
+            verify_webhook_signature("whsec_verify", ts, body, &signature, ts + skew),
+            "a {skew}s skew is inside the window"
+        );
+    }
+    for skew in [
+        -WEBHOOK_REPLAY_WINDOW_SECS - 1,
+        WEBHOOK_REPLAY_WINDOW_SECS + 1,
+    ] {
+        assert!(
+            !verify_webhook_signature("whsec_verify", ts, body, &signature, ts + skew),
+            "a {skew}s skew is a replay"
+        );
+    }
+    // A body that does not match the MAC, a wrong secret, a truncated header and
+    // an uppercase hex digest are all rejections.
+    assert!(!verify_webhook_signature(
+        "whsec_verify",
+        ts,
+        b"{\"type\":\"email.sent\"}",
+        &signature,
+        ts
+    ));
+    assert!(!verify_webhook_signature(
+        "whsec_wrong",
+        ts,
+        body,
+        &signature,
+        ts
+    ));
+    assert!(!verify_webhook_signature(
+        "whsec_verify",
+        ts,
+        body,
+        &signature[..signature.len() - 1],
+        ts
+    ));
+    assert!(!verify_webhook_signature(
+        "whsec_verify",
+        ts,
+        body,
+        &signature.to_uppercase(),
+        ts
+    ));
+    assert!(!verify_webhook_signature("whsec_verify", ts, body, "", ts));
 }
 
 #[test]

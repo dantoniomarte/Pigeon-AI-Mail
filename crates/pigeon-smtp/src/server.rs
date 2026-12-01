@@ -57,6 +57,7 @@ use std::time::Duration;
 use base64::Engine as _;
 use pigeon_api::db::ApiDb;
 use pigeon_api::time::{now_unix, rfc5322_date};
+use pigeon_api::webhooks::{NoWebhooks, WebhookEmitter};
 use pigeon_core::EmailAddress;
 use pigeon_core::MessageFolder;
 use pigeon_crypto::MasterKey;
@@ -585,6 +586,9 @@ pub struct InboundSmtpServer {
     master_key: Arc<MasterKey>,
     config: Arc<ServerConfig>,
     catchall: Arc<dyn CatchallSource>,
+    /// Where `email.received` events go (webhooks). [`NoWebhooks`] until a caller
+    /// opts in, so the default constructor stays unchanged for every test.
+    webhooks: Arc<dyn WebhookEmitter>,
 }
 
 impl InboundSmtpServer {
@@ -606,7 +610,18 @@ impl InboundSmtpServer {
             master_key,
             config: Arc::new(config),
             catchall,
+            webhooks: Arc::new(NoWebhooks),
         }
+    }
+
+    /// Send this server's `email.received` events to `webhooks`.
+    ///
+    /// Opt-in, like [`QueueWorker::with_webhooks`](crate::worker::QueueWorker):
+    /// the default is [`NoWebhooks`], so no existing caller changes and an
+    /// embedded server pays nothing for a feature it did not ask for.
+    pub fn with_webhooks(mut self, webhooks: Arc<dyn WebhookEmitter>) -> Self {
+        self.webhooks = webhooks;
+        self
     }
 
     /// Replace the catch-all source (tests, or a deployment with another store).
@@ -806,12 +821,14 @@ impl InboundSmtpServer {
         let hostname = self.config.hostname.clone();
         let auth_enforce = self.config.auth_enforce;
         let catchall = Arc::clone(&self.catchall);
+        let webhooks = Arc::clone(&self.webhooks);
 
         let outcome = tokio::task::spawn_blocking(move || {
             let context = IngestContext {
                 hostname,
                 auth_enforce,
                 catchall: catchall.as_ref(),
+                webhooks: webhooks.as_ref(),
             };
             ingest_message(&store, &db, &master_key, &context, &envelope, raw)
         })
@@ -840,6 +857,8 @@ struct IngestContext<'a> {
     hostname: String,
     auth_enforce: bool,
     catchall: &'a dyn CatchallSource,
+    /// Where the stored copies announce themselves (webhooks).
+    webhooks: &'a dyn WebhookEmitter,
 }
 
 fn ingest_message(
@@ -990,6 +1009,7 @@ fn ingest_message(
         store,
         db,
         master_key,
+        context.webhooks,
         crate::local::LocalDocument {
             from: &from,
             origin: &origin,

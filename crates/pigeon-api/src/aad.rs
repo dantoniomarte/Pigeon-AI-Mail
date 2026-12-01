@@ -8,6 +8,7 @@
 //! * domain DKIM private key — `dkim:{domain}`
 //! * account OpenPGP private key — `pgp:{account_id}`
 //! * TOTP secret — `totp:{account_id}`
+//! * webhook signing secret — `webhook:{public_id}`
 //!
 //! The body form is the one `docs/e2ee-model.md` and the `store` crate document
 //! (`insert_message` refuses to persist a body sealed under anything else). The
@@ -63,6 +64,16 @@ pub fn pgp_key(account_id: i64) -> String {
 /// second factor that then protects the wrong login.
 pub fn totp(account_id: i64) -> String {
     format!("totp:{account_id}")
+}
+
+/// AAD for a webhook's sealed signing secret.
+///
+/// Keyed by the webhook's **public id** (`whk_…`), which is unique across the
+/// whole database: a blob copied onto another webhook's row fails AEAD
+/// authentication instead of letting one registration sign deliveries with
+/// somebody else's secret.
+pub fn webhook(public_id: &str) -> String {
+    format!("webhook:{public_id}")
 }
 
 const ATTACHMENT_SUFFIX: &str = ":attachment:";
@@ -130,5 +141,19 @@ mod tests {
         assert_eq!(totp(1), "totp:1");
         assert_ne!(totp(1), totp(2));
         assert_ne!(totp(1), totp(11));
+    }
+
+    #[test]
+    fn webhook_aad_is_pinned_per_public_id() {
+        assert_eq!(
+            webhook("whk_0000000000000001"),
+            "webhook:whk_0000000000000001"
+        );
+        assert_ne!(
+            webhook("whk_0000000000000001"),
+            webhook("whk_0000000000000002"),
+            "two webhooks must never share a secret binding"
+        );
+        assert_ne!(webhook("1"), dkim_key("1"));
     }
 }

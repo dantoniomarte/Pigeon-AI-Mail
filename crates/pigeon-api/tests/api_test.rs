@@ -1284,6 +1284,87 @@ async fn webhooks_show_the_secret_once() {
     gone.assert_problem(StatusCode::NOT_FOUND, "not-found");
 }
 
+/// Gitea #8 / W6 D3+D7: registration requires `https://` unless the operator
+/// turned on `PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS`, which is what a LAN receiver
+/// over plain HTTP needs.
+#[tokio::test]
+async fn webhooks_require_https_unless_private_targets_are_allowed() {
+    let app = TestApp::new();
+    let refused = app
+        .post(
+            "/v1/webhooks",
+            Some(&app.full_key),
+            json!({"url": "http://127.0.0.1:8080/hook", "events": ["email.sent"]}),
+        )
+        .await;
+    refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    assert_eq!(
+        refused.body["errors"][0]["field"], "url",
+        "{:?}",
+        refused.body
+    );
+    assert_eq!(
+        refused.body["errors"][0]["code"], "invalid",
+        "{:?}",
+        refused.body
+    );
+
+    let permissive = TestApp::with_config(ApiConfig {
+        webhook_allow_private_targets: true,
+        ..ApiConfig::default()
+    });
+    let accepted = permissive
+        .post(
+            "/v1/webhooks",
+            Some(&permissive.full_key),
+            json!({"url": "http://127.0.0.1:8080/hook", "events": ["email.sent"]}),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::CREATED, "{:?}", accepted.body);
+    assert_eq!(accepted.body["url"], "http://127.0.0.1:8080/hook");
+}
+
+/// W6 D4: the signing secret is sealed at rest. The legacy column is written
+/// empty and the blob never contains the plaintext, so a database dump is not a
+/// set of usable signing keys.
+#[tokio::test]
+async fn a_created_webhook_stores_no_plaintext_secret() {
+    let app = TestApp::new();
+    let created = app
+        .post(
+            "/v1/webhooks",
+            Some(&app.full_key),
+            json!({"url": "https://example.com/hook", "events": ["email.sent"]}),
+        )
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    let id = created.body["id"].as_str().expect("id").to_string();
+    let secret = created.body["secret"].as_str().expect("secret").to_string();
+    assert!(secret.starts_with("whsec_"));
+
+    // Straight from the file, not through the API: what is actually stored.
+    let conn = rusqlite::Connection::open(&app.path).expect("open db");
+    let (legacy, sealed): (String, Option<Vec<u8>>) = conn
+        .query_row(
+            "SELECT secret, secret_sealed FROM api_webhooks WHERE public_id = ?1",
+            [&id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("read the row");
+    assert_eq!(legacy, "", "the retired plaintext column is written empty");
+    let sealed = sealed.expect("the secret is sealed");
+    assert!(
+        !sealed
+            .windows(secret.len())
+            .any(|window| window == secret.as_bytes()),
+        "the sealed blob must not contain the plaintext"
+    );
+    assert!(
+        !sealed.windows(6).any(|window| window == b"whsec_"),
+        "not even the prefix is visible"
+    );
+}
+
 #[tokio::test]
 async fn suppressions_page_add_and_remove() {
     let app = TestApp::new();

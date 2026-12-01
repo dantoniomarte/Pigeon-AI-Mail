@@ -31,7 +31,7 @@ webmail is compiled into the same binary and served when enabled.
 | `pigeon-crypto` | XChaCha20-Poly1305 content sealing with domain-separated AAD, TOTP (RFC 6238), Argon2id API-key hashing, master-key wrapping of per-message content keys |
 | `pigeon-dkim` | DKIM signing, `rsa-sha256` with RSA-2048 keys today (Ed25519/RFC 8463 planned); per-domain keys live sealed in the `dkim_keys` table and are unsealed per delivery |
 | `store` | SQLite storage with WAL and an atomic id reservation; owns the `messages` schema and the `Storage` trait seam every other crate programs against |
-| `pigeon-api` | The HTTP API surface (axum): sends, mailbox reads, exports, keys, aliases, catch-all rules, organizations, sessions/2FA, WKD; opens its own `api_*` schema in the same database file |
+| `pigeon-api` | The HTTP API surface (axum): sends, mailbox reads, exports, keys, aliases, catch-all rules, organizations, sessions/2FA, WKD, and the webhook delivery engine (`webhooks.rs`: signing, retries, SSRF guard); opens its own `api_*` schema in the same database file |
 | `pigeon-smtp` | ESMTP server (inbound), opportunistic-STARTTLS outbound client, and the queue worker that claims jobs with a lease, retries with backoff and dead-letters |
 | `pigeon-mcp` | The agent server: JSON-RPC over stdio exposing the 35-tool catalog; send/backup tools delegate to the same pipeline the HTTP API uses |
 | `pigeon` | The binary: `serve` (API + SMTP + worker + webmail bundle), `keygen`, `mcp`, `unpin-peer-key` |
@@ -63,11 +63,24 @@ by MX, connected over opportunistic STARTTLS, the MIME handed over, and
 per-domain verdicts recorded so a retry only targets outstanding domains.
 
 **Receive**: a remote MX connects to `:25` → ESMTP dialog (size and rate
-limits, no open relay) → parse MIME → seal the body at rest → resolve
-recipients via the shared `resolve_all_local` (mailbox, sender alias,
-catch-all rule) → store through `store_local_copies` → inbound webhook event.
-Auth verdicts are recorded as `none`; SPF/DKIM/DMARC evaluation is planned
-(see docs/ROADMAP.md).
+limits, no open relay) → parse MIME → evaluate SPF/DKIM/DMARC → seal the body at
+rest → resolve recipients via the shared `resolve_all_local` (mailbox, sender
+alias, catch-all rule) → store through `store_local_copies` → `email.received`
+event, which the same funnel hands to the webhook dispatcher (see below).
+
+**Notify (webhooks)**: both funnels — the delivery worker's `record_event` and
+`store_local_copies`'s `email.received` — call `WebhookEmitter::emit`, which is
+a bounded `try_send` on a 1024-slot channel and nothing else. The dispatcher
+task owns everything that can be slow: it maps the store's event kind onto the
+documented name (`email.deferred` → `email.delivery_delayed`; `email.delivered`
+is reserved and never produced), loads the account's subscriptions and the
+message facts in one query, builds the `Event` payload, resolves the URL once,
+drops every non-public address (SSRF guard), signs the body with the webhook's
+sealed secret and `POST`s it, retrying `408`/`429`/`5xx` and transport failures
+on an exponential 1 min → 6 h ladder (ten retries) and dropping any other
+`4xx`. Nothing on the mail path reads a delivery outcome, so a broken receiver
+cannot delay or fail a message; pending retries live in memory and are lost on
+restart (`docs/API.md`).
 
 ## Security layers
 

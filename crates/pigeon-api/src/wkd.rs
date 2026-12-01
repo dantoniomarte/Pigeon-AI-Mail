@@ -63,7 +63,7 @@
 //! key directory an on-path attacker controls.
 
 use std::io::{ErrorKind, Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -660,18 +660,37 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
 }
 
 fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
+    let addresses = resolve(host, port)?;
+    connect_any(&addresses, deadline)
+}
+
+/// Resolve `host:port` into every address it names.
+///
+/// Split out of `connect` so a caller can inspect the addresses **before** any
+/// socket is opened: the webhook engine filters them (SSRF guard) and connects to
+/// exactly the list it filtered, never to a re-resolution of the same name.
+pub fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let addresses = (host, port)
         .to_socket_addrs()
         .map_err(|error| format!("cannot resolve {host}: {error}"))?
         .collect::<Vec<_>>();
-    let mut last = format!("{host}:{port} did not resolve");
+    if addresses.is_empty() {
+        return Err(format!("{host}:{port} did not resolve"));
+    }
+    Ok(addresses)
+}
+
+/// Connect to the first address of `addresses` that answers, under one deadline.
+///
+/// The socket timeouts are a backstop for a silent peer; the deadline check
+/// inside [`read_with_deadline`] is what bounds a peer that answers one byte at a
+/// time.
+pub fn connect_any(addresses: &[SocketAddr], deadline: Instant) -> Result<TcpStream, String> {
+    let mut last = "no address to connect to".to_string();
     for address in addresses {
         let budget = remaining(deadline)?;
-        match TcpStream::connect_timeout(&address, budget) {
+        match TcpStream::connect_timeout(address, budget) {
             Ok(stream) => {
-                // The socket timeouts are a backstop for a silent peer; the
-                // deadline check inside `read_with_deadline` is what bounds a peer
-                // that answers one byte at a time.
                 let left = remaining(deadline).unwrap_or(Duration::from_millis(1));
                 let _ = stream.set_read_timeout(Some(left));
                 let _ = stream.set_write_timeout(Some(left));
@@ -732,6 +751,30 @@ fn request_bytes(host: &str, path: &str) -> String {
 }
 
 fn https_get(host: &str, port: u16, path: &str, deadline: Instant) -> Result<String, String> {
+    let socket = connect(host, port, deadline)?;
+    tls_request(
+        host,
+        socket,
+        request_bytes(host, path).as_bytes(),
+        deadline,
+        MAX_KEY_RESPONSE_BYTES,
+    )
+}
+
+/// Write `request` over TLS to `host` on an already-connected socket and read the
+/// raw response under one wall-clock `deadline`.
+///
+/// Split out of `https_get` so a caller that needs a different request (the
+/// webhook engine's `POST`) reuses the same certificate verification, the same
+/// deadline reader and the same response cap instead of growing a second TLS
+/// client. The stream is consumed: the caller owns the socket it hands over.
+pub fn tls_request(
+    host: &str,
+    socket: TcpStream,
+    request: &[u8],
+    deadline: Instant,
+    limit: usize,
+) -> Result<String, String> {
     static CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> = std::sync::OnceLock::new();
     let config = match CONFIG.get() {
         Some(config) => Arc::clone(config),
@@ -753,13 +796,12 @@ fn https_get(host: &str, port: u16, path: &str, deadline: Instant) -> Result<Str
         .map_err(|error| format!("{host:?} is not a TLS server name: {error}"))?;
     let connection = rustls::ClientConnection::new(config, server_name)
         .map_err(|error| format!("TLS setup failed: {error}"))?;
-    let socket = connect(host, port, deadline)?;
     let mut tls = rustls::StreamOwned::new(connection, socket);
-    tls.write_all(request_bytes(host, path).as_bytes())
+    tls.write_all(request)
         .map_err(|error| format!("cannot send the request: {error}"))?;
     // `read_with_deadline`, not `read_to_end`: the deadline has to hold even when
     // every individual read succeeds.
-    let raw = read_with_deadline(&mut tls, MAX_KEY_RESPONSE_BYTES, deadline)?;
+    let raw = read_with_deadline(&mut tls, limit, deadline)?;
     String::from_utf8(raw).map_err(|_| "the response is not UTF-8/HTTP".to_string())
 }
 
@@ -770,6 +812,21 @@ fn https_get(host: &str, port: u16, path: &str, deadline: Instant) -> Result<Str
 /// refuses a body above [`MAX_KEY_RESPONSE_BYTES`] — a peer must not be able to
 /// make the server buffer gigabytes.
 pub fn parse_response(raw: String) -> Result<Option<Vec<u8>>, String> {
+    let (code, payload) = parse_head(&raw)?;
+    match code / 100 {
+        2 => Ok(Some(payload)),
+        4 if code == 404 || code == 410 => Ok(None),
+        _ => Err(format!("HTTP {code}")),
+    }
+}
+
+/// Split a raw HTTP/1.1 response into its status code and body bytes.
+///
+/// Split out of [`parse_response`] so a caller that must read the status itself
+/// (the webhook engine classifies `2xx`/`4xx`/`5xx` differently) reuses the same
+/// header handling, de-chunking and size limit. `Ok` carries the payload even for
+/// an error status; the caller decides what the code means.
+pub fn parse_head(raw: &str) -> Result<(u16, Vec<u8>), String> {
     let Some((head, body)) = raw.split_once("\r\n\r\n") else {
         return Err("malformed HTTP response: no header terminator".to_string());
     };
@@ -821,11 +878,7 @@ pub fn parse_response(raw: String) -> Result<Option<Vec<u8>>, String> {
         ));
     }
 
-    match code / 100 {
-        2 => Ok(Some(payload)),
-        4 if code == 404 || code == 410 => Ok(None),
-        _ => Err(format!("HTTP {code}")),
-    }
+    Ok((code, payload))
 }
 
 fn dechunk(mut body: &[u8]) -> Result<Vec<u8>, String> {

@@ -32,6 +32,7 @@ use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use pigeon_core::{ApiKeyScope, EmailAddress};
+use pigeon_crypto::MasterKey;
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
 use store::{AliasAssignmentRow, CatchallAssignmentRow, SenderAliasRow};
@@ -89,7 +90,13 @@ CREATE TABLE IF NOT EXISTS api_webhooks (
     public_id  TEXT PRIMARY KEY,
     account_id INTEGER NOT NULL,
     url        TEXT NOT NULL,
+    -- Retired: the signing secret used to live here in the clear. Rows written
+    -- today store '' (the column is NOT NULL on files created by earlier builds)
+    -- and only `webhook_secret`'s legacy fallback ever reads it.
     secret     TEXT NOT NULL,
+    -- The signing secret, sealed under `aad::webhook(public_id)` with the same
+    -- envelope the DKIM private keys use. NULL only on rows that predate it.
+    secret_sealed BLOB NULL,
     events     TEXT NOT NULL,
     created_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
@@ -195,14 +202,40 @@ pub struct DomainRow {
     pub dkim_selector: String,
 }
 
-/// One webhook row; the secret never leaves this struct except at creation.
+/// One webhook row.
+///
+/// `secret` carries the **plaintext** signing secret and is therefore populated
+/// only by [`ApiDb::create_webhook`] — the one response that may show it. Every
+/// read path leaves it `None`; the delivery engine asks [`ApiDb::webhook_secret`]
+/// for the sealed blob instead, so no listing ever holds a usable signing key.
 #[derive(Debug, Clone)]
 pub struct WebhookRow {
     pub public_id: String,
     pub url: String,
     pub events: Vec<String>,
-    pub secret: String,
+    pub secret: Option<String>,
     pub created_at: String,
+}
+
+/// Everything one webhook delivery needs to know about a message.
+///
+/// One row: the lifecycle half (`api_messages`) supplies the account and the
+/// `eml_`/`msg_` public id, the message half supplies the envelope and subject.
+/// `sandbox` is carried so the delivery engine can drop sandbox sends without a
+/// second query (`docs/API.md`: sandbox sends never emit delivery webhooks).
+#[derive(Debug, Clone)]
+pub struct WebhookTarget {
+    /// Owning account, or `None` when the message has no lifecycle row.
+    pub account_id: Option<i64>,
+    /// Sandbox send: accepted and stored, never delivered, never webhooked.
+    pub sandbox: bool,
+    /// `eml_…` for an outbound send, `msg_…` for a stored copy.
+    pub public_id: Option<String>,
+    /// `out` or `in`.
+    pub direction: String,
+    pub from_addr: String,
+    pub to_addrs: Vec<String>,
+    pub subject: String,
 }
 
 /// One suppression row.
@@ -316,6 +349,16 @@ impl ApiDb {
         conn.busy_timeout(Duration::from_secs(5))?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.execute_batch(API_SCHEMA)?;
+        // `api_webhooks.secret_sealed` arrived after the table shipped (v0.1.2), and
+        // this layer has no versioned migration mechanism — `API_SCHEMA` is
+        // `CREATE TABLE IF NOT EXISTS` only, so it cannot add a column to a file
+        // that already has the table. The guarded ALTER is what upgrades such a
+        // file; on a fresh file the CREATE above already declared the column and
+        // this is a no-op. A failure here is loud (every open path), which is the
+        // right trade: the alternative is a delivery engine with no secret column.
+        if !column_exists(&conn, "api_webhooks", "secret_sealed")? {
+            conn.execute_batch("ALTER TABLE api_webhooks ADD COLUMN secret_sealed BLOB NULL")?;
+        }
         Ok(Self {
             conn: Mutex::new(conn),
             queries: AtomicU64::new(0),
@@ -1042,34 +1085,50 @@ impl ApiDb {
 
     // -------------------------------------------------------------- webhooks
 
-    /// Insert a webhook.
+    /// Insert a webhook, sealing its signing secret under the master key.
+    ///
+    /// The plaintext comes back in [`WebhookRow::secret`] — the only moment it
+    /// exists outside the sealed blob — and the legacy `secret` column is written
+    /// empty, so a database dump no longer contains a usable signing secret. The
+    /// blob is bound to `aad::webhook(public_id)`: copying it onto another row
+    /// fails authentication instead of handing over a working secret.
     pub fn create_webhook(
         &self,
+        master_key: &MasterKey,
         account_id: i64,
         url: &str,
         events: &[String],
         secret: &str,
     ) -> store::Result<WebhookRow> {
         let public_id = crate::ids::gen(crate::ids::WHK);
+        let sealed = crate::dkim::seal_blob(
+            master_key,
+            &crate::aad::webhook(&public_id),
+            secret.as_bytes(),
+        )?;
         let conn = self.lock();
         conn.execute(
-            "INSERT INTO api_webhooks (public_id, account_id, url, secret, events)
-             VALUES (?1, ?2, ?3, ?4, ?5)",
-            params![public_id, account_id, url, secret, encode_list(events)],
+            "INSERT INTO api_webhooks (public_id, account_id, url, secret, secret_sealed, events)
+             VALUES (?1, ?2, ?3, '', ?4, ?5)",
+            params![public_id, account_id, url, sealed, encode_list(events)],
         )?;
-        Ok(conn.query_row(
-            "SELECT public_id, url, events, secret, created_at
+        let mut row = conn.query_row(
+            "SELECT public_id, url, events, created_at
                FROM api_webhooks WHERE public_id = ?1",
             [&public_id],
             map_webhook,
-        )?)
+        )?;
+        row.secret = Some(secret.to_string());
+        Ok(row)
     }
 
     /// Webhooks of an account, oldest first.
+    ///
+    /// Never opens a secret: [`WebhookRow::secret`] is always `None` here.
     pub fn list_webhooks(&self, account_id: i64) -> store::Result<Vec<WebhookRow>> {
         let conn = self.lock();
         let mut statement = conn.prepare(
-            "SELECT public_id, url, events, secret, created_at
+            "SELECT public_id, url, events, created_at
                FROM api_webhooks WHERE account_id = ?1 ORDER BY created_at, public_id",
         )?;
         let rows = statement
@@ -1079,6 +1138,8 @@ impl ApiDb {
     }
 
     /// Load one webhook by public id.
+    ///
+    /// Never opens a secret: [`WebhookRow::secret`] is always `None` here.
     pub fn webhook_by_public_id(
         &self,
         account_id: i64,
@@ -1087,10 +1148,91 @@ impl ApiDb {
         let conn = self.lock();
         Ok(conn
             .query_row(
-                "SELECT public_id, url, events, secret, created_at
+                "SELECT public_id, url, events, created_at
                    FROM api_webhooks WHERE account_id = ?1 AND public_id = ?2",
                 params![account_id, public_id],
                 map_webhook,
+            )
+            .optional()?)
+    }
+
+    /// The signing secret of one webhook, opened for a delivery.
+    ///
+    /// Prefers the sealed blob, which is bound to `aad::webhook(public_id)` and
+    /// needs the master key. A row written before sealing carries the legacy
+    /// plaintext column instead: it is returned with a `warn` naming the `whk_` id,
+    /// because a plaintext secret in a database dump is a signing key anyone who
+    /// reads it can use — the operator's fix is to create a fresh webhook.
+    pub fn webhook_secret(
+        &self,
+        master_key: &MasterKey,
+        account_id: i64,
+        public_id: &str,
+    ) -> store::Result<Option<String>> {
+        let stored = {
+            let conn = self.lock();
+            conn.query_row(
+                "SELECT secret_sealed, secret
+                   FROM api_webhooks WHERE account_id = ?1 AND public_id = ?2",
+                params![account_id, public_id],
+                |row| Ok((row.get::<_, Option<Vec<u8>>>(0)?, row.get::<_, String>(1)?)),
+            )
+            .optional()?
+        };
+        let Some((sealed, legacy)) = stored else {
+            return Ok(None);
+        };
+        let Some(blob) = sealed else {
+            tracing::warn!(
+                webhook = %public_id,
+                "webhook secret is stored in plaintext (a row written before sealing); \
+                 create a new webhook to rotate it into a sealed one"
+            );
+            return Ok(Some(legacy));
+        };
+        let opened = crate::dkim::open_blob(master_key, &crate::aad::webhook(public_id), &blob)?;
+        String::from_utf8(opened).map(Some).map_err(|_| {
+            store::StoreError::Corrupt(format!("webhook {public_id} secret is not UTF-8"))
+        })
+    }
+
+    /// The message facts one webhook delivery needs: owning account, sandbox
+    /// flag and the payload fields, in **one** statement.
+    ///
+    /// `None` when the message row does not exist. A message without a lifecycle
+    /// row comes back with `account_id: None`: there is no account to deliver to,
+    /// so the engine drops it instead of guessing.
+    ///
+    /// The recipient list is `api_messages.to_addrs` (the `To:` header), **not**
+    /// `messages.to_addrs`: the latter is the envelope and also carries cc and bcc,
+    /// which must never leave the server — a webhook is a client like any other.
+    pub fn webhook_target_for_message(
+        &self,
+        message_id: i64,
+    ) -> store::Result<Option<WebhookTarget>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT a.account_id, a.sandbox, a.public_id, m.direction, m.from_addr,
+                        a.to_addrs, m.subject
+                   FROM messages m
+                   LEFT JOIN api_messages a ON a.message_id = m.id
+                  WHERE m.id = ?1",
+                [message_id],
+                |row| {
+                    Ok(WebhookTarget {
+                        account_id: row.get::<_, Option<i64>>(0)?,
+                        sandbox: row.get::<_, Option<i64>>(1)?.unwrap_or(0) != 0,
+                        public_id: row.get::<_, Option<String>>(2)?,
+                        direction: row.get(3)?,
+                        from_addr: row.get(4)?,
+                        to_addrs: row
+                            .get::<_, Option<String>>(5)?
+                            .map(|raw| decode_list(&raw))
+                            .unwrap_or_default(),
+                        subject: row.get(6)?,
+                    })
+                },
             )
             .optional()?)
     }
@@ -1580,9 +1722,28 @@ fn map_webhook(row: &Row<'_>) -> rusqlite::Result<WebhookRow> {
         public_id: row.get(0)?,
         url: row.get(1)?,
         events: decode_list(&row.get::<_, String>(2)?),
-        secret: row.get(3)?,
-        created_at: iso_from_sqlite(&row.get::<_, String>(4)?),
+        // Never read here: the sealed blob needs the master key and the listings
+        // must not carry a signing secret (`docs/API.md`). `create_webhook` sets
+        // the plaintext on the row it returns.
+        secret: None,
+        created_at: iso_from_sqlite(&row.get::<_, String>(3)?),
     })
+}
+
+/// True when `table` already declares `column`.
+///
+/// `PRAGMA table_info` cannot take a bound parameter, and the two callers pass
+/// literals from this file, so the `format!` builds a statement this module owns
+/// rather than anything a client supplied.
+fn column_exists(conn: &Connection, table: &str, column: &str) -> rusqlite::Result<bool> {
+    let mut statement = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        if row.get::<_, String>(1)? == column {
+            return Ok(true);
+        }
+    }
+    Ok(false)
 }
 
 fn map_key(row: &Row<'_>) -> rusqlite::Result<KeyRow> {
@@ -1652,6 +1813,10 @@ mod tests {
     use super::*;
     use store::{SqliteStorage, Storage};
     use tempfile::TempDir;
+
+    fn master_key() -> MasterKey {
+        MasterKey::parse(&[3u8; 32]).expect("master key")
+    }
 
     /// Temp database with the `store` schema and accounts 1..=3, which the
     /// foreign keys on `messages`/`templates` require.
@@ -1885,19 +2050,155 @@ mod tests {
     #[test]
     fn webhooks_round_trip_with_their_secret() {
         let (_dir, db) = fixture();
+        let master = master_key();
         let events = vec!["email.sent".to_string()];
         let created = db
-            .create_webhook(1, "https://example.com/hook", &events, "whsec_x")
+            .create_webhook(&master, 1, "https://example.com/hook", &events, "whsec_x")
             .expect("create");
-        assert_eq!(created.secret, "whsec_x");
+        assert_eq!(created.secret.as_deref(), Some("whsec_x"));
         assert!(created.public_id.starts_with(crate::ids::WHK));
         let listed = db.list_webhooks(1).expect("list");
         assert_eq!(listed.len(), 1);
         assert_eq!(listed[0].events, events);
+        assert_eq!(
+            listed[0].secret, None,
+            "a listing must never carry a signing secret"
+        );
         assert!(db.delete_webhook(1, &created.public_id).expect("delete"));
         assert!(!db
             .delete_webhook(1, &created.public_id)
             .expect("delete again"));
+    }
+
+    /// The secret is sealed at rest: the legacy column is empty, the blob does not
+    /// contain the plaintext, and only the right AAD (this webhook's id) opens it.
+    #[test]
+    fn a_webhook_secret_is_sealed_and_bound_to_its_id() {
+        let (_dir, db) = fixture();
+        let master = master_key();
+        let created = db
+            .create_webhook(&master, 1, "https://example.com/hook", &[], "whsec_sealed")
+            .expect("create");
+
+        let (legacy, sealed): (String, Option<Vec<u8>>) = {
+            let conn = db.lock();
+            conn.query_row(
+                "SELECT secret, secret_sealed FROM api_webhooks WHERE public_id = ?1",
+                [&created.public_id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .expect("read raw row")
+        };
+        assert_eq!(legacy, "", "new rows never write the plaintext column");
+        let sealed = sealed.expect("the secret is sealed");
+        assert!(
+            !sealed
+                .windows(b"whsec_sealed".len())
+                .any(|window| window == b"whsec_sealed"),
+            "the blob must not contain the plaintext"
+        );
+
+        assert_eq!(
+            db.webhook_secret(&master, 1, &created.public_id)
+                .expect("open")
+                .as_deref(),
+            Some("whsec_sealed")
+        );
+        // Another account, or another master key, cannot open it.
+        assert!(db
+            .webhook_secret(&master, 2, &created.public_id)
+            .expect("no row for account 2")
+            .is_none());
+        let other = MasterKey::parse(&[9u8; 32]).expect("other key");
+        assert!(db.webhook_secret(&other, 1, &created.public_id).is_err());
+    }
+
+    /// A row written before sealing keeps working: the plaintext column is the
+    /// fallback, and a blob copied onto another webhook's row is rejected.
+    #[test]
+    fn a_legacy_plaintext_secret_still_signs_and_a_transplanted_blob_does_not() {
+        let (_dir, db) = fixture();
+        let master = master_key();
+        let created = db
+            .create_webhook(&master, 1, "https://example.com/hook", &[], "whsec_legacy")
+            .expect("create");
+        // Rewrite the row the way a pre-sealing build wrote it.
+        {
+            let conn = db.lock();
+            conn.execute(
+                "UPDATE api_webhooks SET secret = ?2, secret_sealed = NULL WHERE public_id = ?1",
+                params![created.public_id, "whsec_legacy"],
+            )
+            .expect("downgrade the row");
+        }
+        assert_eq!(
+            db.webhook_secret(&master, 1, &created.public_id)
+                .expect("open legacy")
+                .as_deref(),
+            Some("whsec_legacy")
+        );
+
+        // Sealed for webhook A, moved onto webhook B: the AAD refuses to open it.
+        let other = db
+            .create_webhook(&master, 1, "https://example.com/other", &[], "whsec_other")
+            .expect("create other");
+        {
+            let conn = db.lock();
+            let blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT secret_sealed FROM api_webhooks WHERE public_id = ?1",
+                    [&other.public_id],
+                    |row| row.get(0),
+                )
+                .expect("blob");
+            conn.execute(
+                "UPDATE api_webhooks SET secret_sealed = ?2 WHERE public_id = ?1",
+                params![created.public_id, blob],
+            )
+            .expect("transplant");
+        }
+        assert!(
+            db.webhook_secret(&master, 1, &created.public_id).is_err(),
+            "a blob sealed for another whk_ id must not open"
+        );
+    }
+
+    /// The column the delivery engine reads is added to a file that predates it.
+    #[test]
+    fn opening_a_pre_sealing_database_adds_the_sealed_column() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("legacy.db");
+        SqliteStorage::open(&path).expect("store migrations");
+        {
+            // The table exactly as v0.1.2 created it: no `secret_sealed`.
+            let conn = Connection::open(&path).expect("open");
+            conn.execute_batch(
+                "CREATE TABLE api_webhooks (
+                     public_id  TEXT PRIMARY KEY,
+                     account_id INTEGER NOT NULL,
+                     url        TEXT NOT NULL,
+                     secret     TEXT NOT NULL,
+                     events     TEXT NOT NULL,
+                     created_at TEXT NOT NULL DEFAULT (datetime('now'))
+                 );
+                 INSERT INTO api_webhooks (public_id, account_id, url, secret, events)
+                 VALUES ('whk_0000000000000001', 1, 'https://example.com/hook',
+                         'whsec_plain', '[\"email.sent\"]');",
+            )
+            .expect("legacy schema");
+        }
+
+        let db = ApiDb::open(&path).expect("open upgrades the schema");
+        assert_eq!(
+            db.webhook_secret(&master_key(), 1, "whk_0000000000000001")
+                .expect("legacy row reads")
+                .as_deref(),
+            Some("whsec_plain"),
+            "the pre-sealing row keeps signing through the plaintext fallback"
+        );
+        // Idempotent: a second open must not fail on an existing column.
+        drop(db);
+        ApiDb::open(&path).expect("reopen");
     }
 
     // ------------------------------------------- issue #18 (the quota is atomic)

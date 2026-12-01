@@ -268,7 +268,7 @@ async fn an_agent_sends_real_mail_and_manages_real_webhooks() {
     let created = call(
         &state,
         "manage_webhooks",
-        json!({ "action": "create", "url": "https://hooks.example.org/agent", "events": ["delivered"] }),
+        json!({ "action": "create", "url": "https://hooks.example.org/agent", "events": ["email.sent"] }),
     )
     .await;
     assert_eq!(created["status"], "created", "{created}");

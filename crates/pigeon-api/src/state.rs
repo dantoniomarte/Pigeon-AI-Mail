@@ -59,6 +59,14 @@ pub struct ApiConfig {
     /// the per-IP budgets collapse into one global bucket unless the proxy is
     /// listed here (Gitea #6).
     pub trusted_proxies: Vec<pigeon_core::IpCidr>,
+    /// `PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS`: the operator's "trust my network"
+    /// switch for webhook receivers.
+    ///
+    /// Off by default. When off, a registration must be `https://` (a receiver in
+    /// the clear leaks every event body) and the delivery engine refuses to
+    /// connect to anything that is not a public unicast address. When on, both are
+    /// permitted, which is what a LAN receiver (n8n, Node-RED) needs.
+    pub webhook_allow_private_targets: bool,
 }
 
 impl ApiConfig {
@@ -113,6 +121,7 @@ impl Default for ApiConfig {
             instance_names: Vec::new(),
             instance_name: None,
             trusted_proxies: Vec::new(),
+            webhook_allow_private_targets: false,
         }
     }
 }

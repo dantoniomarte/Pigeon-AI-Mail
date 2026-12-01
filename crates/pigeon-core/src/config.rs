@@ -36,6 +36,7 @@ pub const KNOWN_ENV_SUFFIXES: &[&str] = &[
     "SESSION_COOKIE_SECURE",
     "E2E_PLAINTEXT_DOMAINS",
     "TRUSTED_PROXIES",
+    "WEBHOOK_ALLOW_PRIVATE_TARGETS",
     "LOG",
     // Deprecated alias for LOG, accepted for one release.
     "LOG_FILTER",
@@ -137,6 +138,14 @@ pub struct Config {
     /// because an untrusted header is a spoofing vector. List only proxies this
     /// deployment controls (see `docs/DEPLOY.md`).
     pub trusted_proxies: Vec<IpCidr>,
+    /// Permit webhook deliveries to private/loopback targets and `http://`
+    /// URLs (`PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS`, default `false`).
+    ///
+    /// The operator's "trust my network" switch: the SSRF guard rejects
+    /// private addresses at dispatch unless this is on. Off by default —
+    /// a public deployment's webhook targets must be reachable but not
+    /// internal (see docs/DEPLOY.md, webhooks section).
+    pub webhook_allow_private_targets: bool,
     /// `tracing` filter string (`PIGEON_LOG`).
     pub log_filter: String,
 }
@@ -156,6 +165,7 @@ impl Default for Config {
             session_cookie_secure: false,
             e2e_plaintext_domains: Vec::new(),
             trusted_proxies: Vec::new(),
+            webhook_allow_private_targets: false,
             log_filter: "info".to_string(),
         }
     }
@@ -226,6 +236,9 @@ impl Config {
         }
         if let Some(v) = get("SESSION_COOKIE_SECURE")? {
             cfg.session_cookie_secure = parse_bool("SESSION_COOKIE_SECURE", &v)?;
+        }
+        if let Some(v) = get("WEBHOOK_ALLOW_PRIVATE_TARGETS")? {
+            cfg.webhook_allow_private_targets = parse_bool("WEBHOOK_ALLOW_PRIVATE_TARGETS", &v)?;
         }
         if let Some(v) = get("E2E_PLAINTEXT_DOMAINS")? {
             cfg.e2e_plaintext_domains = parse_domains("E2E_PLAINTEXT_DOMAINS", &v)?;
@@ -545,6 +558,31 @@ mod tests {
         let empty = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", "")]).unwrap();
         assert!(!empty.session_cookie_secure);
         let err = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", "yes please")]).unwrap_err();
+        assert!(matches!(err, CoreError::Config(_)), "{err}");
+    }
+
+    #[test]
+    fn webhook_allow_private_targets_parses_truthy_and_falsy_values() {
+        // Gitea #8 (D7): the SSRF bypass flag is 12-factor like the others.
+        assert!(KNOWN_ENV_SUFFIXES.contains(&"WEBHOOK_ALLOW_PRIVATE_TARGETS"));
+        for truthy in ["1", "true", "on", "TRUE", "On"] {
+            let cfg = from_pairs(&[("PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS", truthy)]).unwrap();
+            assert!(cfg.webhook_allow_private_targets, "{truthy} should allow");
+        }
+        for falsy in ["0", "false", "off", "FALSE", ""] {
+            let cfg = from_pairs(&[("PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS", falsy)]).unwrap();
+            assert!(
+                !cfg.webhook_allow_private_targets,
+                "{falsy:?} should not allow"
+            );
+        }
+        // Unset is the safe default: the SSRF guard stays on.
+        assert!(
+            !Config::from_lookup(|_| Ok(None))
+                .unwrap()
+                .webhook_allow_private_targets
+        );
+        let err = from_pairs(&[("PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS", "maybe")]).unwrap_err();
         assert!(matches!(err, CoreError::Config(_)), "{err}");
     }
 

@@ -50,6 +50,7 @@ pub mod session;
 pub mod state;
 pub mod templates;
 pub mod time;
+pub mod webhooks;
 pub mod wkd;
 
 use axum::extract::{DefaultBodyLimit, Request, State};
@@ -62,7 +63,7 @@ pub use state::{ApiConfig, AppState};
 
 use crate::handlers::{
     account, aliases, domains, drafts, health, messages, org, send, sessions, suppressions,
-    templates as template_handlers, twofa, webhooks, wkd as wkd_handlers,
+    templates as template_handlers, twofa, webhooks as webhook_handlers, wkd as wkd_handlers,
 };
 
 /// Which auth group merges **last**, i.e. whose fallback wins the merge.
@@ -168,11 +169,11 @@ pub fn build_router(state: AppState, order: MergeOrder) -> Router {
         .route("/v1/domains/{id}/dns", get(domains::domain_dns))
         .route(
             "/v1/webhooks",
-            get(webhooks::list_webhooks).post(webhooks::create_webhook),
+            get(webhook_handlers::list_webhooks).post(webhook_handlers::create_webhook),
         )
         .route(
             "/v1/webhooks/{id}",
-            get(webhooks::get_webhook).delete(webhooks::delete_webhook),
+            get(webhook_handlers::get_webhook).delete(webhook_handlers::delete_webhook),
         )
         .route(
             "/v1/suppressions",

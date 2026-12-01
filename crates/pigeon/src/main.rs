@@ -44,6 +44,12 @@
 //!   relayed through; unset means direct-to-MX delivery.
 //! * `PIGEON_SMTP_TEST_MX_PORT` — pins every MX connection to one port (loopback
 //!   testing only).
+//! * `PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS` — `1|true|on` lets webhook
+//!   registrations use `http://` and lets deliveries connect to private,
+//!   loopback or link-local addresses (a LAN receiver: n8n, Node-RED, a home
+//!   automation bridge). Off by default; when off, registration requires
+//!   `https://` and the delivery engine only connects to public unicast
+//!   addresses. A malformed value is a startup error, never a silent default.
 //!
 //! End-to-end payload sealing (layer 3) is **on** with no configuration: every
 //! account gets an OpenPGP identity the first time it is needed, this instance
@@ -67,6 +73,7 @@ use std::sync::Arc;
 use clap::{Parser, Subcommand};
 use pigeon_api::db::ApiDb;
 use pigeon_api::state::ApiConfig;
+use pigeon_api::webhooks::{WebhookConfig, WebhookDispatcher, WebhookEmitter};
 use pigeon_core::{ApiKeyScope, Config, EmailAddress};
 use pigeon_crypto::MasterKey;
 use pigeon_smtp::worker::StoreDkimKeys;
@@ -162,6 +169,10 @@ fn run() -> Result<(), Box<dyn Error>> {
         // (Gitea #6): parsed and validated by `pigeon_core::Config`; empty
         // keeps today's behavior (the socket peer IS the client).
         trusted_proxies: config.trusted_proxies.clone(),
+        // The operator's "trust my network" switch for webhook receivers: it
+        // decides whether registration accepts `http://` at all (parsed by
+        // `pigeon_core::Config` like every other 12-factor flag).
+        webhook_allow_private_targets: config.webhook_allow_private_targets,
         ..ApiConfig::default()
     };
     let pigeon = Pigeon::parse();
@@ -237,28 +248,50 @@ async fn serve(config: Config, api_config: ApiConfig) -> Result<(), Box<dyn Erro
     let address = listen_address(&config.http_addr)?;
     let http_listener = tokio::net::TcpListener::bind(address).await?;
 
-    // --- inbound SMTP ------------------------------------------------------
-    let server = Arc::new(InboundSmtpServer::new(
-        Arc::clone(&state.store),
+    // --- webhooks ----------------------------------------------------------
+    // One delivery engine per process, shared by the inbound server and the
+    // queue worker. It owns its own task and never touches the mail path
+    // synchronously (see `pigeon_api::webhooks`), so both services hold the same
+    // handle without coordinating. Created here because both of them are built
+    // below; the private-target flag is the operator's `PIGEON_WEBHOOK_ALLOW_
+    // PRIVATE_TARGETS`, read once.
+    let webhooks: Arc<dyn WebhookEmitter> = WebhookDispatcher::spawn(
         Arc::clone(&state.db),
         Arc::clone(&state.master_key),
-        ServerConfig::default()
-            .with_hostname_from_env()?
-            .with_auth_enforce(config.smtp_auth_enforce),
-    ));
-    // Inbound STARTTLS (issue #118): build the acceptor when both the cert
-    // and the key are configured; one without the other is a startup error
-    // (the operator asked for TLS and must learn it is broken).
-    let server = match (&config.smtp_tls_cert, &config.smtp_tls_key) {
-        (Some(cert), Some(key)) => Arc::new(InboundSmtpServer::new(
+        WebhookConfig {
+            allow_private_targets: state.config.webhook_allow_private_targets,
+            ..WebhookConfig::default()
+        },
+    );
+
+    // --- inbound SMTP ------------------------------------------------------
+    let server = Arc::new(
+        InboundSmtpServer::new(
             Arc::clone(&state.store),
             Arc::clone(&state.db),
             Arc::clone(&state.master_key),
             ServerConfig::default()
                 .with_hostname_from_env()?
-                .with_auth_enforce(config.smtp_auth_enforce)
-                .with_tls_from_files(cert, key)?,
-        )),
+                .with_auth_enforce(config.smtp_auth_enforce),
+        )
+        .with_webhooks(Arc::clone(&webhooks)),
+    );
+    // Inbound STARTTLS (issue #118): build the acceptor when both the cert
+    // and the key are configured; one without the other is a startup error
+    // (the operator asked for TLS and must learn it is broken).
+    let server = match (&config.smtp_tls_cert, &config.smtp_tls_key) {
+        (Some(cert), Some(key)) => Arc::new(
+            InboundSmtpServer::new(
+                Arc::clone(&state.store),
+                Arc::clone(&state.db),
+                Arc::clone(&state.master_key),
+                ServerConfig::default()
+                    .with_hostname_from_env()?
+                    .with_auth_enforce(config.smtp_auth_enforce)
+                    .with_tls_from_files(cert, key)?,
+            )
+            .with_webhooks(Arc::clone(&webhooks)),
+        ),
         (None, None) => server,
         (cert, key) => {
             return Err(format!(
@@ -295,7 +328,8 @@ async fn serve(config: Config, api_config: ApiConfig) -> Result<(), Box<dyn Erro
         Arc::new(OutboundSmtpClient::new(resolver, delivery)),
         dkim,
         WorkerConfig::default(),
-    );
+    )
+    .with_webhooks(webhooks);
 
     tracing::info!(
         %address,

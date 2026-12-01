@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use pigeon_api::db::ApiDb;
 use pigeon_api::handlers::wkd::INBOUND_E2E;
+use pigeon_api::webhooks::{WebhookEmitter, WebhookEvent};
 use pigeon_core::types::CatchallAction;
 use pigeon_core::{Direction, EmailAddress};
 use pigeon_crypto::MasterKey;
@@ -215,6 +216,9 @@ pub(crate) fn store_local_copies(
     store: &SqliteStorage,
     db: &ApiDb,
     master_key: &MasterKey,
+    // Where the `email.received` events go (webhooks). Both callers — the
+    // inbound server and the delivery worker — pass their own emitter.
+    webhooks: &dyn WebhookEmitter,
     document: LocalDocument<'_>,
     copies: &[LocalCopy],
     retry: Option<&LocalRetry<'_>>,
@@ -346,11 +350,15 @@ pub(crate) fn store_local_copies(
             Some(address) => format!(" delivered_for={address}"),
             None => String::new(),
         };
-        store.record_event(
-            stored_id,
-            "email.received",
-            &format!("from={from} {origin}{via}{delivered}"),
-        )?;
+        let detail = format!("from={from} {origin}{via}{delivered}");
+        store.record_event(stored_id, "email.received", &detail)?;
+        // Same funnel rule as the delivery worker: after the store write, one
+        // non-blocking hand-off, no outcome read back.
+        webhooks.emit(WebhookEvent {
+            message_id: stored_id,
+            kind: "email.received",
+            detail: &detail,
+        });
         stored_ids.push(stored_id);
         mark_finished_domains(store, retry, &mut pending, &group);
     }

@@ -100,6 +100,7 @@ use std::time::Duration;
 
 use pigeon_api::db::ApiDb;
 use pigeon_api::dkim::open_private_key;
+use pigeon_api::webhooks::{NoWebhooks, WebhookEmitter, WebhookEvent};
 use pigeon_core::EmailAddress;
 use pigeon_crypto::MasterKey;
 use pigeon_dkim::DkimKeyPair;
@@ -211,6 +212,9 @@ pub struct QueueWorker {
     master_key: Arc<MasterKey>,
     client: Arc<OutboundSmtpClient>,
     dkim: Arc<dyn DkimKeySource>,
+    /// Where lifecycle events go (webhooks). [`NoWebhooks`] until a caller opts
+    /// in, so a test or an embedded worker pays nothing for the feature.
+    webhooks: Arc<dyn WebhookEmitter>,
     config: WorkerConfig,
 }
 
@@ -233,8 +237,20 @@ impl QueueWorker {
             master_key,
             client,
             dkim,
+            webhooks: Arc::new(NoWebhooks),
             config,
         }
+    }
+
+    /// Send this worker's lifecycle events to `webhooks`.
+    ///
+    /// Opt-in on purpose: the default is [`NoWebhooks`], so every existing caller
+    /// (tests, an embedded worker) keeps working and only the binary wires the
+    /// delivery engine. The emitter is expected to be non-blocking — see
+    /// [`WebhookEmitter`].
+    pub fn with_webhooks(mut self, webhooks: Arc<dyn WebhookEmitter>) -> Self {
+        self.webhooks = webhooks;
+        self
     }
 
     /// Poll until `shutdown` resolves.
@@ -489,6 +505,7 @@ impl QueueWorker {
                 let job_message_id = job.message_id;
                 let claim_token = job.claim_token.clone();
                 let remote_domains = remote_domains.clone();
+                let webhooks = Arc::clone(&self.webhooks);
                 tokio::task::spawn_blocking(move || {
                     let retry = crate::local::LocalRetry {
                         job_message_id,
@@ -499,6 +516,7 @@ impl QueueWorker {
                         &store,
                         &db,
                         &master_key,
+                        webhooks.as_ref(),
                         crate::local::LocalDocument {
                             from: &prepared.from,
                             origin: "origin=local-delivery auth=none",
@@ -691,7 +709,7 @@ impl QueueWorker {
     /// seam's contract (`store::storage`) is that async callers wrap every call in
     /// `spawn_blocking`. With `synchronous=FULL` this write fsyncs, which is not
     /// something a reactor thread may do.
-    async fn record_event(&self, message_id: i64, kind: &str, detail: &str) {
+    async fn record_event(&self, message_id: i64, kind: &'static str, detail: &str) {
         let store = Arc::clone(&self.store);
         let event_kind = kind.to_string();
         let event_detail = detail.to_string();
@@ -704,6 +722,13 @@ impl QueueWorker {
         if let Err(error) = written {
             tracing::error!(%error, message_id, kind, "could not record delivery event");
         }
+        // The event is emitted whether or not the audit write landed: the mail
+        // path already reached this verdict, and `emit` cannot block or fail.
+        self.webhooks.emit(WebhookEvent {
+            message_id,
+            kind,
+            detail,
+        });
     }
 
     /// Mirror the verdict onto the API lifecycle row, when there is one.

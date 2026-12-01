@@ -9,7 +9,8 @@
 //! * TOTP second factor (RFC 6238; SHA-1/SHA-256, 6 or 8 digits, bounded
 //!   verification window — replay protection is the caller's obligation),
 //! * API key generation, parsing + Argon2id verification,
-//! * webhook signing secrets,
+//! * webhook signing secrets, HMAC-SHA256 delivery signatures and their
+//!   verification (the receiver's side of `docs/API.md`),
 //! * the **layer-3 end-to-end** payload seal (OpenPGP, RFC 4880) — see [`pgp`].
 //!
 //! # The two seal layers
@@ -22,8 +23,8 @@
 //!
 //! # Out of scope (not implemented here)
 //!
-//! * Webhook **HMAC signing and verification** land together with the webhooks
-//!   module; this crate only generates the `whsec_` secret.
+//! * A webhook **retry policy**: signing and verification are here, the delivery
+//!   loop (retries, backoff, SSRF guard) belongs to `pigeon-api`'s webhook engine.
 //!
 //! `unsafe` is forbidden in this crate.
 
@@ -38,7 +39,9 @@ pub mod totp;
 pub use error::{CryptoError, Result};
 pub use key::{
     generate_api_key, generate_webhook_secret, hash_api_key, parse_api_key, verify_api_key,
-    MasterKey,
+    verify_webhook_signature, webhook_hmac, webhook_signature, MasterKey,
+    WEBHOOK_REPLAY_WINDOW_SECS, WEBHOOK_SIGNATURE_HEADER, WEBHOOK_SIGNATURE_PREFIX,
+    WEBHOOK_TIMESTAMP_HEADER,
 };
 pub use pgp::{
     can_encrypt, fingerprint_of, generate_account_key, open_payload, open_payload_with_key,

@@ -168,7 +168,7 @@ result is a text content block containing JSON.
 | `list_messages` | `limit` (≤500), `offset`. Metadata only — ids for follow-up reads. |
 | `get_message` | `id` (`msg_…`) → body plus SPF/DKIM/DMARC verdicts. |
 | `create_template` | `name` + `{{variables}}` in `subject`/`html`/`text`. |
-| `manage_webhooks` | `action: list\|create\|delete`; events `sent, delivered, bounced, received`. |
+| `manage_webhooks` | `action: list\|create\|delete`; events `email.sent, email.delivery_delayed, email.bounced, email.failed, email.received`. Create returns the signing secret exactly once. |
 
 ### Organizations
 

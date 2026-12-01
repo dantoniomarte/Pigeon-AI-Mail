@@ -194,6 +194,55 @@ pub fn store_error(what: &str, error: StoreError) -> String {
     }
 }
 
+/// Render a `problem+json` validation answer as one line for a tool caller.
+///
+/// The HTTP path answers `422` with a field list; MCP has no such shape, so the
+/// same rejection becomes `detail: field: message; field: message` — the caller
+/// still learns which field is wrong and why.
+pub fn validation_error(problem: pigeon_api::problem::Problem) -> String {
+    let fields = problem
+        .errors
+        .as_ref()
+        .map(|errors| {
+            errors
+                .iter()
+                .map(|error| format!("{}: {}", error.field, error.message))
+                .collect::<Vec<_>>()
+                .join("; ")
+        })
+        .unwrap_or_default();
+    if fields.is_empty() {
+        problem.detail.to_string()
+    } else {
+        format!("{}: {fields}", problem.detail)
+    }
+}
+
+/// `PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS` as this MCP process sees it.
+///
+/// The MCP server is its own process and reads the same environment file as
+/// `pigeon serve`, so it applies the operator's webhook policy to its own create
+/// path instead of drifting from the HTTP handler (Gitea #28). Unset, empty or
+/// malformed means `false`: the strict rule is the safe default, and a typo must
+/// never widen egress.
+pub fn webhook_allow_private_targets() -> bool {
+    match std::env::var("PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS") {
+        Ok(raw) => match raw.trim().to_ascii_lowercase().as_str() {
+            "1" | "true" | "on" => true,
+            "0" | "false" | "off" | "" => false,
+            other => {
+                tracing::warn!(
+                    value = other,
+                    "PIGEON_WEBHOOK_ALLOW_PRIVATE_TARGETS is not a boolean: webhooks stay \
+                     https-only and public-only"
+                );
+                false
+            }
+        },
+        Err(_) => false,
+    }
+}
+
 // ------------------------------------------------------------------ arguments
 
 /// A required, non-empty string argument.

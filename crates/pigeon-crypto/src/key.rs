@@ -18,13 +18,24 @@
 //! hash once instead of per request); see `SECURITY.md` for the operational
 //! guidance. Without those two controls the KDF itself becomes the
 //! denial-of-service surface.
+//!
+//! # Webhook signatures
+//!
+//! A delivery is signed with HMAC-SHA256 over `"<timestamp>.<raw_body>"` using
+//! the `whsec_` secret, and sent as `X-Pigeon-Signature: sha256=<hex>` beside
+//! `X-Pigeon-Timestamp`. [`verify_webhook_signature`] is the receiving side of
+//! the same contract (constant-time compare plus the ±300 s replay window) and
+//! exists so the documented scheme has one implementation, not one per consumer.
 
 use argon2::password_hash::{
     rand_core::OsRng, PasswordHash, PasswordHasher, PasswordVerifier, SaltString,
 };
 use argon2::Argon2;
 use chacha20poly1305::{KeyInit, XChaCha20Poly1305};
+use hmac::{Hmac, Mac};
 use rand_core::RngCore;
+use sha2::Sha256;
+use subtle::ConstantTimeEq;
 use zeroize::Zeroizing;
 
 use crate::error::{CryptoError, Result};
@@ -172,6 +183,59 @@ pub fn parse_api_key(key: &str) -> Result<[u8; 32]> {
 /// Generate a webhook signing secret: `whsec_` + 32 random bytes, base64url unpadded.
 pub fn generate_webhook_secret() -> String {
     format!("whsec_{}", b64url(&random_bytes(32)))
+}
+
+/// Header carrying the HMAC of a webhook delivery (`docs/API.md`).
+pub const WEBHOOK_SIGNATURE_HEADER: &str = "X-Pigeon-Signature";
+/// Header carrying the Unix timestamp the signature covers.
+pub const WEBHOOK_TIMESTAMP_HEADER: &str = "X-Pigeon-Timestamp";
+/// Prefix of the signature header value; the rest is lowercase hex.
+pub const WEBHOOK_SIGNATURE_PREFIX: &str = "sha256=";
+/// How far the timestamp may drift from the receiver's clock (`docs/API.md`).
+pub const WEBHOOK_REPLAY_WINDOW_SECS: i64 = 300;
+
+/// HMAC-SHA256 over `"<timestamp>.<raw_body>"` under the `whsec_` secret.
+///
+/// This is the whole documented formula; [`webhook_signature`] formats it as the
+/// header value. Both the key copy the HMAC key schedule is built from and the
+/// digest are wiped on drop.
+pub fn webhook_hmac(secret: &str, timestamp: i64, body: &[u8]) -> Zeroizing<Vec<u8>> {
+    let key = Zeroizing::new(secret.as_bytes().to_vec());
+    // HMAC accepts a key of any length, so this cannot fail. The fully qualified
+    // form picks `Mac::new_from_slice`: `KeyInit` is in scope too (AEAD keys) and
+    // both traits define the method.
+    let mut mac = <Hmac<Sha256> as Mac>::new_from_slice(&key).expect("HMAC accepts any key length");
+    mac.update(format!("{timestamp}.").as_bytes());
+    mac.update(body);
+    Zeroizing::new(mac.finalize().into_bytes().to_vec())
+}
+
+/// The `X-Pigeon-Signature` value for one delivery: `sha256=<hex hmac-sha256>`.
+pub fn webhook_signature(secret: &str, timestamp: i64, body: &[u8]) -> String {
+    format!(
+        "{WEBHOOK_SIGNATURE_PREFIX}{}",
+        hex::encode(&*webhook_hmac(secret, timestamp, body))
+    )
+}
+
+/// Verify a delivered signature — the receiver's side of the documented scheme.
+///
+/// Rejects a timestamp further than [`WEBHOOK_REPLAY_WINDOW_SECS`] from `now`
+/// (replay protection) and compares the whole `sha256=<hex>` value in constant
+/// time, so neither the MAC nor the length of a wrong one is observable. `now` is
+/// a parameter rather than a clock read so the window is testable.
+pub fn verify_webhook_signature(
+    secret: &str,
+    timestamp: i64,
+    body: &[u8],
+    signature: &str,
+    now: i64,
+) -> bool {
+    if now.abs_diff(timestamp) > WEBHOOK_REPLAY_WINDOW_SECS.unsigned_abs() {
+        return false;
+    }
+    let expected = webhook_signature(secret, timestamp, body);
+    signature.as_bytes().ct_eq(expected.as_bytes()).into()
 }
 
 /// Hash an API key for storage (Argon2id v19, PHC string format).
