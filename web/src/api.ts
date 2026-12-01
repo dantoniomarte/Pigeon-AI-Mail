@@ -2176,12 +2176,13 @@ export const EXPORT_RETRY_DELAY_MS = 1200;
  *
  * The documents are escaped into their mbox parts as they arrive and the raw
  * response bytes are dropped, so this cap bounds the RETAINED archive bytes —
- * one copy of the archive. It is not the whole footprint of the run: the mboxrd
- * escape transposes each document through a transient buffer of its own, and
- * `new Blob(parts)` copies the retained bytes once more when the file is
- * assembled. Both are per-document and bounded by the largest selected message,
- * not by this cap. Above it the export stops fetching and hands back the
- * partial archive instead of growing until the tab dies.
+ * one copy of the archive. It is not the whole footprint of the run: the escape
+ * transposes the input document through one right-sized output buffer (≈2× the
+ * document transiently — the count pass allocates nothing), and `new Blob(parts)`
+ * copies the retained bytes once more when the file is assembled. Both are
+ * per-document and bounded by the largest selected message, not by this cap.
+ * Above it the export stops fetching and hands back the partial archive instead
+ * of growing until the tab dies.
  */
 export const EXPORT_MAX_RETAINED_BYTES = 512 * 1024 * 1024;
 
@@ -2314,7 +2315,9 @@ export interface SelectionCollectResult {
  *
  * The raw document is escaped into its part and dropped as soon as it arrives:
  * the parts array is the only copy of the archive retained between documents
- * (the escape itself needs one transient buffer per document). One slot per
+ * (the escape transposes the input document through one right-sized output
+ * buffer, ≈2× the document — the count pass allocates nothing — Gitea #47).
+ * One slot per
  * selected message keeps selection order whatever order the workers finish in.
  * A cumulative byte cap bounds that array; once it is reached no further fetch
  * starts and the caller gets the partial archive plus `capped: true`. Nothing
@@ -2419,7 +2422,68 @@ export async function collectSelectionDocuments(
   return { parts, exported, failed, capped: capped && attempted.includes(false), bytesRetained };
 }
 
-/** mboxrd escape on bytes (client twin of the server's mbox_escape_bytes). */
+/**
+ * True when the line at `[start, end)` starts with `From ` once its leading
+ * `>` quoting is skipped — the mboxrd rule the server implements.
+ */
+function lineStartsFrom(document: Uint8Array, start: number, end: number): boolean {
+  let index = start;
+  while (index < end && document[index] === 0x3e) {
+    index += 1;
+  }
+  if (end - index < 5) {
+    return false;
+  }
+  return (
+    document[index] === 0x46 && // F
+    document[index + 1] === 0x72 && // r
+    document[index + 2] === 0x6f && // o
+    document[index + 3] === 0x6d && // m
+    document[index + 4] === 0x20 // space
+  );
+}
+
+/**
+ * Length of `mboxEscapeBytes(document)` without building it (Gitea #47): the
+ * counting pass that lets the escape allocate one right-sized output buffer.
+ *
+ * Exported for the empty-document pin: `mboxEscapeBytes` guards the empty input
+ * itself, so the counter is only reachable from a test.
+ */
+export function mboxEscapedLength(document: Uint8Array): number {
+  let length = 0;
+  let lineStart = 0;
+  for (let index = 0; index <= document.length; index += 1) {
+    if (index < document.length && document[index] !== 0x0a) {
+      continue;
+    }
+    if (lineStartsFrom(document, lineStart, index)) {
+      length += 1; // the `>` that quotes the From_ line
+    }
+    length += index - lineStart;
+    if (index < document.length) {
+      length += 1; // the LF that ends this line
+      lineStart = index + 1;
+    }
+  }
+  // A document whose last line is unterminated gains one LF, like the server.
+  if (document[document.length - 1] !== 0x0a) {
+    length += 1;
+  }
+  return length;
+}
+
+/**
+ * mboxrd escape on bytes (client twin of the server's mbox_escape_bytes).
+ *
+ * Two passes and one right-sized `Uint8Array` (Gitea #47): the first counts the
+ * escaped length, the second writes into the buffer of exactly that size. The
+ * earlier version accumulated a `number[]` and copied it into a Uint8Array
+ * afterwards, which cost roughly 8 bytes per output byte plus growth slack — a
+ * 25 MB document transiently needed 200-350 MB per worker, and three workers
+ * escape at once. The transient now stays at about the output size (plus the
+ * document being read), and the output bytes are unchanged.
+ */
 export function mboxEscapeBytes(
   document: Uint8Array,
 ): Uint8Array<ArrayBuffer> {
@@ -2427,40 +2491,30 @@ export function mboxEscapeBytes(
   if (document.length === 0) {
     return new Uint8Array(0) as Uint8Array<ArrayBuffer>;
   }
-  const out: number[] = [];
+  const out = new Uint8Array(mboxEscapedLength(document)) as Uint8Array<ArrayBuffer>;
+  let write = 0;
   let lineStart = 0;
   for (let index = 0; index <= document.length; index += 1) {
-    const atEnd = index === document.length;
-    if (atEnd || document[index] === 0x0a) {
-      const line = document.subarray(lineStart, index);
-      let depth = 0;
-      while (depth < line.length && line[depth] === 0x3e) {
-        depth += 1;
-      }
-      const rest = line.subarray(depth);
-      const isFrom =
-        rest.length >= 5 &&
-        rest[0] === 0x46 &&
-        rest[1] === 0x72 &&
-        rest[2] === 0x6f &&
-        rest[3] === 0x6d &&
-        rest[4] === 0x20;
-      if (isFrom) {
-        out.push(0x3e);
-      }
-      for (const byte of line) {
-        out.push(byte);
-      }
-      if (atEnd && out[out.length - 1] !== 0x0a) {
-        out.push(0x0a);
-      }
-      if (!atEnd) {
-        out.push(0x0a);
-      }
+    if (index < document.length && document[index] !== 0x0a) {
+      continue;
+    }
+    if (lineStartsFrom(document, lineStart, index)) {
+      out[write] = 0x3e;
+      write += 1;
+    }
+    // A view, not a copy: `set` writes the line straight into the output.
+    out.set(document.subarray(lineStart, index), write);
+    write += index - lineStart;
+    if (index < document.length) {
+      out[write] = 0x0a;
+      write += 1;
       lineStart = index + 1;
     }
   }
-  return new Uint8Array(out) as Uint8Array<ArrayBuffer>;
+  if (document[document.length - 1] !== 0x0a) {
+    out[write] = 0x0a;
+  }
+  return out;
 }
 
 /* ------------------------------------------------------------------ */

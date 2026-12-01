@@ -1,9 +1,14 @@
-import { act, render, screen, waitFor } from '@testing-library/react';
+import { act, fireEvent, render, screen, waitFor } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
-import MailView from './MailView';
+import MailView, { shouldAnnounceProgress } from './MailView';
 import type { MessageDetail } from '../api';
+import confirmDe from '../i18n/de.json';
+import confirmEn from '../i18n/en.json';
+import confirmEs from '../i18n/es.json';
+import confirmFr from '../i18n/fr.json';
+import confirmPt from '../i18n/pt.json';
 
 /**
  * Gitea #27: attachments were rendered as inert spans — the download route
@@ -270,7 +275,7 @@ describe('attachment download progress and size gate (Gitea #30)', () => {
     expect(fetchMock).not.toHaveBeenCalled();
     expect(screen.getByText('Download 84 MB?')).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: /^download$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /confirm download of video\.mp4/i }));
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
     await waitFor(() => expect(downloads).toEqual(['video.mp4']));
   });
@@ -349,7 +354,7 @@ describe('attachment download progress and size gate (Gitea #30)', () => {
     renderReader('pk_test_key', [HUGE]);
 
     await userEvent.click(screen.getByRole('button', { name: /video\.mp4/i }));
-    await userEvent.click(screen.getByRole('button', { name: /^download$/i }));
+    await userEvent.click(screen.getByRole('button', { name: /confirm download of video\.mp4/i }));
     expect(await screen.findByRole('alert')).toHaveTextContent(/could not be downloaded/i);
 
     await userEvent.click(screen.getByRole('button', { name: /video\.mp4/i }));
@@ -383,7 +388,7 @@ describe('attachment download progress and size gate (Gitea #30)', () => {
     await userEvent.click(row);
 
     await waitFor(() => expect(signal).toBeDefined());
-    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await userEvent.click(screen.getByRole('button', { name: /cancel download of receipt\.pdf/i }));
 
     expect(signal?.aborted).toBe(true);
     // A cancelled transfer is not a failure: no error toast, and the row is
@@ -539,12 +544,297 @@ describe('attachment download abort ownership (Gitea #30)', () => {
     expect(downloads).toEqual([]);
     expect(screen.getByText('Downloading — 0%')).toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: 'Cancel' }));
+    await userEvent.click(screen.getByRole('button', { name: /cancel download of later\.pdf/i }));
 
     // Cancel still reaches the second transfer.
     expect(signals[1]?.aborted).toBe(true);
     await waitFor(() => expect(screen.getByRole('button', { name: /later\.pdf/i })).not.toBeDisabled());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(downloads).toEqual([]);
+  });
+});
+
+/**
+ * Gitea #48, from the #30 review:
+ * 1. the aria-live progress span mounted WITH its content already set, which
+ *    screen readers announce unreliably;
+ * 2. one MailView re-render per stream chunk (1300-5000 for an 84 MB file);
+ * 3. the confirm button was a bare "Download" next to the row's "Download
+ *    <filename>", with no focus management and no Escape;
+ * 4. the threshold edges (exactly 25 MiB, unknown size) were never pinned.
+ */
+describe('attachment download progress region and confirm controls (Gitea #48)', () => {
+  let downloads: string[];
+
+  beforeEach(() => {
+    downloads = [];
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:att') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+  });
+
+  afterEach(() => {
+    vi.useRealTimers();
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const EXACT_WARNING: AttachmentFixture = { id: 'att_exact', filename: 'exact.bin', size: 25 * 1024 * 1024 };
+  const UNKNOWN_SIZE: AttachmentFixture = { id: 'att_zero', filename: 'mystery.bin', size: 0 };
+
+  function blobFetch(): ReturnType<typeof vi.fn> {
+    const mock = vi.fn(
+      async () =>
+        ({
+          ok: true,
+          status: 200,
+          statusText: '',
+          headers: new Headers(),
+          blob: async () => new Blob(['bytes'], { type: 'application/octet-stream' }),
+        }) as unknown as Response,
+    );
+    vi.stubGlobal('fetch', mock);
+    return mock;
+  }
+
+  it('keeps one persistent status region mounted before, during and after a transfer', async () => {
+    // A region that mounts with its text is not reliably announced: the update
+    // has to happen inside a region that is already in the accessibility tree.
+    const stream = streamingBody();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: '',
+        headers: new Headers({ 'Content-Length': '200' }),
+        body: stream.body,
+      }) as unknown as Response),
+    );
+
+    renderReader('pk_test_key');
+
+    const region = screen.getByRole('status');
+    // Idle: mounted, empty, and the only live region of the attachment section.
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+    expect(region.textContent).toBe('');
+
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
+    await act(async () => {
+      stream.push(new Uint8Array(100));
+    });
+
+    // The progress lands in the very element that was already there.
+    expect(screen.getByRole('status')).toBe(region);
+    expect(region).toHaveTextContent('Downloading — 50%');
+
+    await act(async () => {
+      stream.finish();
+    });
+    await waitFor(() => expect(downloads).toEqual(['receipt.pdf']));
+
+    // Back to idle: same region, empty again — never unmounted.
+    expect(screen.getByRole('status')).toBe(region);
+    expect(region.textContent).toBe('');
+  });
+
+  it('coalesces chunk progress to one update per 100 ms and always lands the final state', async () => {
+    // Without throttling every chunk re-rendered the whole reader. The gate is
+    // time OR percent granularity, whichever is sparser; the last chunk is
+    // never swallowed by it.
+    vi.useFakeTimers();
+    const stream = streamingBody();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: '',
+        headers: new Headers({ 'Content-Length': '1000' }),
+        body: stream.body,
+      }) as unknown as Response),
+    );
+
+    renderReader('pk_test_key');
+    await act(async () => {
+      fireEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
+    });
+    const region = screen.getByRole('status');
+    expect(region).toHaveTextContent('Downloading — 0%');
+
+    // Three chunks inside the same 100 ms window: only the first is announced.
+    await act(async () => {
+      stream.push(new Uint8Array(100));
+    });
+    expect(region).toHaveTextContent('Downloading — 10%');
+    await act(async () => {
+      stream.push(new Uint8Array(100));
+      stream.push(new Uint8Array(100));
+    });
+    expect(region).toHaveTextContent('Downloading — 10%');
+
+    // Once the window has passed, the next chunk is announced again.
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(100);
+    });
+    await act(async () => {
+      stream.push(new Uint8Array(100));
+    });
+    expect(region).toHaveTextContent('Downloading — 40%');
+
+    // The final chunk is announced even though no time has passed since the
+    // last update: a download that ends at 40% would be a lie.
+    await act(async () => {
+      stream.push(new Uint8Array(600));
+    });
+    expect(region).toHaveTextContent('Downloading — 100%');
+
+    // `waitFor` polls on a timer, which is faked here: the transfer settles on
+    // microtasks, so flushing act is enough.
+    await act(async () => {
+      stream.finish();
+    });
+    expect(downloads).toEqual(['receipt.pdf']);
+  });
+
+  it('names the confirm control by filename, focuses it, and dismisses with Escape', async () => {
+    const fetchMock = blobFetch();
+
+    renderReader('pk_test_key', [HUGE]);
+
+    const row = screen.getByRole('button', { name: 'Download video.mp4' });
+    await userEvent.click(row);
+
+    // Two controls, two names: a bare "Download" next to "Download video.mp4"
+    // told a screen-reader user nothing about which one asks and which one does.
+    const confirm = screen.getByRole('button', { name: 'Confirm download of video.mp4' });
+    expect(row).toHaveAccessibleName('Download video.mp4');
+    expect(confirm).toHaveAccessibleName('Confirm download of video.mp4');
+    // The panel is the next thing to act on, so it takes the focus.
+    expect(confirm).toHaveFocus();
+
+    await userEvent.keyboard('{Escape}');
+
+    // Escape is a dismissal, not a download.
+    expect(screen.queryByText('Download 84 MB?')).not.toBeInTheDocument();
+    expect(fetchMock).not.toHaveBeenCalled();
+    // Focus goes back where it came from, not to the document body.
+    expect(row).toHaveFocus();
+    expect(row).toBeEnabled();
+  });
+
+  it('asks for confirmation at exactly the warning size (25 MiB or more)', async () => {
+    const fetchMock = blobFetch();
+
+    renderReader('pk_test_key', [EXACT_WARNING]);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Download exact.bin' }));
+
+    // 25 MiB is the documented "or more" boundary: asking is the safer default.
+    expect(fetchMock).not.toHaveBeenCalled();
+    expect(screen.getByText('Download 25 MB?')).toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Confirm download of exact.bin' })).toBeInTheDocument();
+  });
+
+  it('downloads immediately when the attachment size is unknown (0)', async () => {
+    const fetchMock = blobFetch();
+
+    renderReader('pk_test_key', [UNKNOWN_SIZE]);
+
+    await userEvent.click(screen.getByRole('button', { name: 'Download mystery.bin' }));
+
+    // An unknown size cannot be warned about: no gate, no question.
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    expect(screen.queryByRole('button', { name: 'Confirm download of mystery.bin' })).not.toBeInTheDocument();
+    await waitFor(() => expect(downloads).toEqual(['mystery.bin']));
+  });
+});
+
+describe('attachment download accessibility contracts (Gitea #48 review)', () => {
+  // WCAG 2.5.3 Label-in-Name: the accessible name must contain the visible
+  // label text, in EVERY locale — voice control says the visible word.
+  it('the confirm control contains its visible word in all five locales', () => {
+    const bundles = [
+      ['en', confirmEn],
+      ['es', confirmEs],
+      ['pt', confirmPt],
+      ['fr', confirmFr],
+      ['de', confirmDe],
+    ] as const;
+    for (const [locale, bundle] of bundles) {
+      const visible = bundle.mail.attachmentConfirmStart;
+      const accessible = bundle.mail.attachmentConfirmDownload.replace('{{filename}}', 'video.mp4');
+      expect(
+        accessible.toLowerCase().includes(visible.toLowerCase()),
+        `${locale}: visible "${visible}" must appear in accessible "${accessible}"`,
+      ).toBe(true);
+    }
+  });
+
+  it('names the running transfer\u2019s Cancel by its filename, not a bare Cancel', async () => {
+    const stream = streamingBody();
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: '',
+        headers: new Headers({ 'Content-Length': '200' }),
+        body: stream.body,
+      }) as unknown as Response),
+    );
+
+    // Two rows: the running transfer's Cancel must be distinguishable from the
+    // other row's controls (a bare "Cancel" announces nothing about which file
+    // it stops).
+    renderReader('pk_test_key', [RECEIPT, HUGE]);
+    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+
+    const cancel = await screen.findByRole('button', {
+      name: /cancel download of receipt\.pdf/i,
+    });
+    expect(cancel).toBeInTheDocument();
+    // The other row never grows a Cancel control of its own.
+    expect(screen.queryByRole('button', { name: /cancel download of video\.mp4/i })).not.toBeInTheDocument();
+  });
+});
+
+describe('shouldAnnounceProgress (the streamed-download throttle, Gitea #48)', () => {
+  it('announces the first chunk, the final chunk exactly once, and gates the rest', () => {
+    // First chunk lands (nothing to measure against yet).
+    expect(shouldAnnounceProgress(null, 50, 10000, 0, false)).toEqual({
+      announce: true,
+      latch: false,
+    });
+    // received >= total and not yet announced: the final chunk lands and LATCHES.
+    expect(shouldAnnounceProgress({ at: 0, received: 5000 }, 10000, 10000, 200, false)).toEqual({
+      announce: true,
+      latch: true,
+    });
+    // Latched: a lying Content-Length cannot bypass the throttle forever — the
+    // next chunk follows the normal gates (tooSoon here: 50 ms < 100 ms).
+    expect(shouldAnnounceProgress({ at: 200, received: 10000 }, 10500, 10000, 250, true)).toEqual({
+      announce: false,
+      latch: false,
+    });
+    // Past the window: normal throttling resumes (600/10000 is over 1% —
+    // announce).
+    expect(shouldAnnounceProgress({ at: 200, received: 10000 }, 10600, 10000, 400, true)).toEqual({
+      announce: true,
+      latch: false,
+    });
+  });
+
+  it('gates on one percent of the transfer bytes, not on a rounded percent', () => {
+    // 50 of 10000 bytes is 0.5%: swallowed even with the time gate passed —
+    // the raw-byte fraction is what the gate measures (the rendered label
+    // rounds, so floor-vs-round cannot disagree with it).
+    expect(shouldAnnounceProgress({ at: 0, received: 0 }, 50, 10000, 500, false).announce).toBe(false);
+    // 100 of 10000 is exactly 1%: announced.
+    expect(shouldAnnounceProgress({ at: 0, received: 0 }, 100, 10000, 500, false).announce).toBe(true);
+    // An unknown total has no byte gate: only time applies.
+    expect(shouldAnnounceProgress({ at: 0, received: 0 }, 10, null, 500, false).announce).toBe(true);
   });
 });

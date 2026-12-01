@@ -47,6 +47,44 @@ import { PigeonArt } from './MailList';
  */
 export const ATTACHMENT_WARNING_BYTES = 25 * 1024 * 1024;
 
+/**
+ * Smallest gap between two progress updates (Gitea #48).
+ *
+ * The stream reports every chunk, so an 84 MB transfer used to re-render the
+ * whole reader thousands of times. One update per 100 ms — and per 1% of the
+ * total when the size is known, whichever is sparser — is plenty for a label
+ * that only prints whole percent; the final update is never throttled away.
+ */
+export const ATTACHMENT_PROGRESS_THROTTLE_MS = 100;
+
+/** Whether one streamed-download chunk may re-render the progress (Gitea #48).
+ *
+ * Pure and exported so the contract is pinned by direct unit tests: the final
+ * chunk always lands exactly ONCE (the latch — a Content-Length that
+ * under-declares must not turn every later chunk into a throttle bypass, the
+ * re-render storm this exists to prevent), the first chunk lands, and later
+ * chunks need 100 ms of silence AND at least 1% of the transfer's bytes — the
+ * raw fraction, because the rendered label rounds and the gate must not.
+ */
+export function shouldAnnounceProgress(
+  last: { at: number; received: number } | null,
+  received: number,
+  total: number | null,
+  now: number,
+  completeAnnounced: boolean,
+): { announce: boolean; latch: boolean } {
+  const complete = total !== null && total > 0 && received >= total;
+  if (complete && !completeAnnounced) {
+    return { announce: true, latch: true };
+  }
+  if (last === null) {
+    return { announce: true, latch: false };
+  }
+  const tooSoon = now - last.at < ATTACHMENT_PROGRESS_THROTTLE_MS;
+  const tooSmall = total !== null && total > 0 && received - last.received < total * 0.01;
+  return { announce: !tooSoon && !tooSmall, latch: false };
+}
+
 /** The one attachment transfer in flight: which row, how much arrived. */
 interface AttachmentProgress {
   id: string;
@@ -386,6 +424,17 @@ export default function MailView({
   // It belongs to exactly one transfer at a time — the transfer that stored it
   // is the only one allowed to release it (see `startAttachmentDownload`).
   const attachmentAbort = useRef<AbortController | null>(null);
+  // The last progress update that actually reached the screen (Gitea #48): the
+  // next chunk is measured against it before it is allowed to re-render.
+  const lastProgressUpdate = useRef<{ at: number; received: number } | null>(null);
+  // One-shot: the 100% announcement bypasses the throttle exactly once, so a
+  // Content-Length that under-declares cannot turn every later chunk into a
+  // bypass — the re-render storm the throttle exists to prevent.
+  const completeAnnounced = useRef(false);
+  // The confirm panel's primary action, and the row buttons a dismissal goes
+  // back to: the panel opens with focus on it and Escape returns the focus.
+  const confirmButtonRef = useRef<HTMLButtonElement | null>(null);
+  const attachmentRowRefs = useRef<Record<string, HTMLButtonElement | null>>({});
   useEffect(() => {
     // Leaving the message cancels its transfer: the bytes are for a reader the
     // user already left, and the next message must start from idle.
@@ -403,6 +452,15 @@ export default function MailView({
     };
   }, [message?.id]);
 
+  useEffect(() => {
+    if (confirmingAttachment === null) {
+      return;
+    }
+    // The panel is the next thing to act on, so it takes the focus: a keyboard
+    // user lands on its primary action and Escape is already inside the panel.
+    confirmButtonRef.current?.focus();
+  }, [confirmingAttachment]);
+
   const startAttachmentDownload = useCallback(
     (attachment: AttachmentMeta) => {
       if (message === null || downloadingAttachment !== null) {
@@ -410,6 +468,8 @@ export default function MailView({
       }
       const controller = new AbortController();
       attachmentAbort.current = controller;
+      lastProgressUpdate.current = null;
+      completeAnnounced.current = false;
       setConfirmingAttachment(null);
       setDownloadingAttachment(attachment.id);
       // The stored size is the first estimate; Content-Length corrects it once
@@ -429,6 +489,24 @@ export default function MailView({
           if (attachmentAbort.current !== controller) {
             return;
           }
+          const now = Date.now();
+          // The throttle decision lives in a pure exported helper (pinned by
+          // direct unit tests): the raw-byte 1% gate, the time gate, and the
+          // one-shot complete bypass all come from it.
+          const decision = shouldAnnounceProgress(
+            lastProgressUpdate.current,
+            received,
+            total,
+            now,
+            completeAnnounced.current,
+          );
+          if (decision.latch) {
+            completeAnnounced.current = true;
+          }
+          if (!decision.announce) {
+            return;
+          }
+          lastProgressUpdate.current = { at: now, received };
           setAttachmentProgress({ id: attachment.id, received, total });
         },
       })
@@ -468,9 +546,11 @@ export default function MailView({
       // "could not be downloaded" must not sit above a row that is only asking
       // for confirmation now.
       setAttachmentError(null);
-      // Above the warning size the first click only asks (Gitea #30): an 84 MB
-      // transfer is not something a stray click should start.
-      if (attachment.size > ATTACHMENT_WARNING_BYTES) {
+      // At or above the warning size the first click only asks (Gitea #30): an
+      // 84 MB transfer is not something a stray click should start. 25 MiB
+      // exactly is included (Gitea #48) — "or more asks" is the safer default.
+      // An unknown size (0) is never gated: it cannot be warned about.
+      if (attachment.size >= ATTACHMENT_WARNING_BYTES) {
         setConfirmingAttachment(attachment.id);
         return;
       }
@@ -478,6 +558,17 @@ export default function MailView({
     },
     [startAttachmentDownload],
   );
+
+  /** Close the size warning and hand the focus back to the row that opened it. */
+  const dismissAttachmentConfirm = useCallback(() => {
+    const id = confirmingAttachment;
+    setConfirmingAttachment(null);
+    if (id !== null) {
+      // The row button outlives the panel, so it can take the focus back right
+      // away: focus must not fall to the document body.
+      attachmentRowRefs.current[id]?.focus();
+    }
+  }, [confirmingAttachment]);
 
   const cancelAttachmentDownload = useCallback(() => {
     attachmentAbort.current?.abort();
@@ -553,6 +644,15 @@ export default function MailView({
     const body = bodyOf(message);
     const auth: AuthVerdict = message.auth ?? { spf: 'none', dkim: 'none', dmarc: 'none' };
     const hue = avatarHue(message.from_addr);
+    // The persistent live region's content (Gitea #48): the active transfer's
+    // label, or the empty string while idle. The region itself is always
+    // mounted — see the attachments block below.
+    const liveAttachment =
+      attachmentProgress === null
+        ? null
+        : (message.attachments ?? []).find((attachment) => attachment.id === attachmentProgress.id) ?? null;
+    const liveProgressLabel =
+      liveAttachment === null ? '' : (attachmentProgressLabel(liveAttachment) ?? '');
 
     return (
       <div className="reader__document">
@@ -688,6 +788,13 @@ export default function MailView({
                 {attachmentError}
               </p>
             ) : null}
+            {/* One persistent live region for the whole list (Gitea #48). It is
+                mounted from the first render and only its content changes: a
+                region that appears together with its text is announced
+                unreliably, which is what the old span did. */}
+            <p className="attachment__progress" role="status" aria-live="polite">
+              {liveProgressLabel}
+            </p>
             <ul className="attachment-list">
               {message.attachments.map((attachment) => {
                 const confirming = confirmingAttachment === attachment.id && downloadingAttachment === null;
@@ -702,6 +809,9 @@ export default function MailView({
                     <button
                       type="button"
                       className="attachment__button"
+                      ref={(node) => {
+                        attachmentRowRefs.current[attachment.id] = node;
+                      }}
                       onClick={() => handleAttachmentClick(attachment)}
                       disabled={downloadingAttachment !== null}
                       aria-label={rowLabel}
@@ -716,9 +826,20 @@ export default function MailView({
                       </span>
                     </button>
                     {/* Size warning (Gitea #30): the first click on a large
-                        attachment only arms these two buttons. */}
+                        attachment only arms these two buttons. The panel takes
+                        the focus when it opens, Escape closes it, and its
+                        confirm action is named by filename so it is not a bare
+                        "Download" next to the row's "Download <filename>"
+                        (Gitea #48). */}
                     {confirming ? (
-                      <span className="attachment__actions">
+                      <span
+                        className="attachment__actions"
+                        onKeyDown={(event) => {
+                          if (event.key === 'Escape') {
+                            dismissAttachmentConfirm();
+                          }
+                        }}
+                      >
                         <span className="attachment__confirm">
                           {t('mail.attachmentConfirm', {
                             size: formatSize(attachment.size, i18n.language),
@@ -727,28 +848,25 @@ export default function MailView({
                         <button
                           type="button"
                           className="attachment__action"
+                          ref={confirmButtonRef}
+                          aria-label={t('mail.attachmentConfirmDownload', { filename: attachment.filename })}
                           onClick={() => startAttachmentDownload(attachment)}
                         >
                           {t('mail.attachmentConfirmStart')}
                         </button>
-                        <button
-                          type="button"
-                          className="attachment__action"
-                          onClick={() => setConfirmingAttachment(null)}
-                        >
+                        <button type="button" className="attachment__action" onClick={dismissAttachmentConfirm}>
                           {t('common.cancel')}
                         </button>
                       </span>
                     ) : null}
-                    {/* In-flight progress and the way out of it. */}
+                    {/* The way out of the in-flight transfer. Its progress text
+                        lives in the persistent region above the list. */}
                     {progressLabel !== null ? (
                       <span className="attachment__actions">
-                        <span className="attachment__progress" aria-live="polite">
-                          {progressLabel}
-                        </span>
                         <button
                           type="button"
                           className="attachment__action"
+                          aria-label={t('mail.attachmentCancelDownload', { filename: attachment.filename })}
                           onClick={cancelAttachmentDownload}
                         >
                           {t('common.cancel')}
