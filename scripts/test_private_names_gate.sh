@@ -1,12 +1,18 @@
 #!/usr/bin/env bash
-# Self-test for the private-name gate: proves the email-domain blind spot
-# stays closed. Builds a throwaway git repo with a fixture digest list and
-# tracked files, runs the real checker, and asserts the outcomes.
+# Self-test for the private-name gate: proves the email-domain blind spot and
+# the DNS-case blind spot stay closed. Builds a throwaway git repo with a
+# fixture digest list and tracked files, runs the real checker, and asserts the
+# outcomes.
 #
 # The blind spot (fixed): TOKEN_RE treats `user@blocked.example` as ONE
 # token, so the dot-suffix candidates were only `user@blocked.example` and
 # `example` — the bare domain digest never matched. An email whose domain
 # is blocked must fail the gate.
+#
+# The case blind spot (fixed): the gate hashed each candidate as typed, so a
+# blocked domain re-introduced in different casing (`Blocked.Example`) never
+# matched a digest stored for the lowercase form. DNS names and email domains
+# are case-insensitive; the gate now hashes the lowercased form too.
 set -euo pipefail
 TOP="$(git rev-parse --show-toplevel)"
 WORK="$(mktemp -d)"
@@ -49,5 +55,18 @@ echo 'nothing private here: user@example.net' > "$WORK/clean.txt"
 git -C "$WORK" add clean.txt
 git -C "$WORK" commit -qm clean
 (cd "$WORK" && python3 scripts/check_private_names.py >/dev/null)
+
+# Case 4 (the case blind spot): the blocked domain in different casing must
+# fail. The fixture digest is the LOWERCASE form, exactly like an operator's
+# stored digests — DNS names are case-insensitive, so `Blocked.Example` is the
+# same private name.
+git -C "$WORK" rm -q clean.txt
+echo 'contact user@Blocked.Example for details' > "$WORK/leak3.txt"
+git -C "$WORK" add leak3.txt
+git -C "$WORK" commit -qm fixture3
+if (cd "$WORK" && python3 scripts/check_private_names.py >/dev/null 2>&1); then
+  echo "✗ self-test: gate PASSED a blocked domain in different casing (the DNS-case blind spot is back)" >&2
+  exit 1
+fi
 
 echo "✓ private-name gate self-test green"

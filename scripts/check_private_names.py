@@ -6,6 +6,12 @@ The blocked names are committed only as salted SHA-256 digests
 themselves. Salted hashing prevents bulk confirmation: a digest only matches
 if the guessed name is exact, so the file leaks no list.
 
+Every candidate is hashed in two forms: as typed and lowercased. DNS names and
+email domains are case-insensitive, so a re-introduced `PrivateDomain.com` must
+match a digest stored for `privatedomain.com` (and the reverse: a digest stored
+for the mixed-case form still matches, because the as-typed form is checked
+too).
+
 Runs as a single process (no per-token forks) over every tracked file.
 """
 from __future__ import annotations
@@ -70,9 +76,14 @@ def main() -> int:
                 suffixes = candidate.split(".")
                 for position in range(len(suffixes)):
                     name = ".".join(suffixes[position:])
-                    digest = hashlib.sha256((SALT + name).encode()).hexdigest()
-                    if digest in blocked:
-                        matched.append(digest)
+                    # Both the as-typed and the lowercased form: DNS names and
+                    # email domains are case-insensitive, while a stored digest
+                    # may use either casing (the raw form keeps mixed-case
+                    # digests covered).
+                    for form in (name, name.lower()):
+                        digest = hashlib.sha256((SALT + form).encode()).hexdigest()
+                        if digest in blocked:
+                            matched.append(digest)
 
     if matched:
         for digest in sorted(set(matched)):

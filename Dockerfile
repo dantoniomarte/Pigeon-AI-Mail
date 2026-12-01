@@ -85,8 +85,10 @@ ENV PIGEON_MASTER_KEY_FILE=/etc/pigeon/master.key \
     PIGEON_HTTP_ADDR=:8000 \
     PIGEON_SMTP_IN_ADDR=:25
 
-# 8000 API/MCP-HTTP, 25 inbound SMTP, 587 submission.
-EXPOSE 8000 25 587
+# 8000 API/MCP-HTTP, 25 inbound SMTP. 587 is reserved for the planned submission
+# listener (docs/ROADMAP.md, "Submission port"): no listener is bound there yet,
+# so it is intentionally not exposed.
+EXPOSE 8000 25
 
 VOLUME ["/var/lib/pigeon"]
 

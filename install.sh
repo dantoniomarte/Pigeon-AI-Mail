@@ -15,7 +15,8 @@
 #      the group needs traverse access to reach master.key)
 #   4. creates /etc/pigeon/master.key when missing (0640 root:pigeon)
 #   5. installs the `pigeon` binary to /usr/local/bin (--bin or GitHub release)
-#   6. best-effort setcap cap_net_bind_service=+ep for :25/:587
+#   6. best-effort setcap cap_net_bind_service=+ep for :25 (587 joins when the
+#      submission listener ships, see docs/ROADMAP.md)
 #   7. writes /etc/pigeon/pigeon.env and the pigeon.service unit
 #   8. daemon-reload, then enable --now / restart when the unit is already active
 #      (that restart is what makes a binary upgrade take effect)
@@ -488,9 +489,10 @@ else
 fi
 info "installed ${INSTALL_BIN}"
 
-# Ports 25 and 587 are below 1024. The systemd unit grants CAP_NET_BIND_SERVICE
-# through AmbientCapabilities; the file capability below is belt and braces so
-# the same binary also works when started by hand or by another supervisor.
+# Port 25 is below 1024 (587 joins it when the submission listener ships). The
+# systemd unit grants CAP_NET_BIND_SERVICE through AmbientCapabilities; the file
+# capability below is belt and braces so the same binary also works when started
+# by hand or by another supervisor.
 if ! command -v setcap >/dev/null 2>&1; then
     warn "setcap not available (install libcap2-bin); relying on systemd AmbientCapabilities"
 elif ! setcap 'cap_net_bind_service=+ep' "$INSTALL_BIN"; then
@@ -603,7 +605,7 @@ ExecStart=${INSTALL_BIN} serve
 Restart=on-failure
 RestartSec=2
 
-# :25 and :587 are privileged ports.
+# :25 is a privileged port (587 joins when the submission listener ships).
 AmbientCapabilities=cap_net_bind_service
 CapabilityBoundingSet=cap_net_bind_service
 NoNewPrivileges=true
@@ -690,8 +692,9 @@ Next steps:
 
    IMPORTANT: an MX record only works if inbound port 25 is reachable. If this
    host already runs another MTA on :25 (postfix, exim, mailcow…), Pigeon needs
-   its own IP or must take over :25. Submission (587, inbound listener) and the
-   API (8000) are unaffected.
+   its own IP or must take over :25. The API (8000) is unaffected. Submission by
+   local mail clients goes through the HTTP API / MCP today; the :587 submission
+   listener with AUTH is planned (docs/ROADMAP.md, "Submission port").
 
 2. TLS: put a reverse proxy (Caddy, nginx, Traefik) in front of :${API_PORT} and
    terminate TLS there. Pigeon speaks plain HTTP on the loopback/internal port.

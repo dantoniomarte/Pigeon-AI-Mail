@@ -50,7 +50,7 @@ curl -fsSL https://raw.githubusercontent.com/dantoniomarte/Pigeon-AI-Mail/main/i
 
 # or with Docker (build the image first — see docs/DEPLOY.md)
 docker build -t pigeon-mail:local .
-docker run -d -p 8000:8000 -p 25:25 -p 587:587 \
+docker run -d -p 8000:8000 -p 25:25 \
   -v pigeon-data:/var/lib/pigeon \
   pigeon-mail:local
 ```

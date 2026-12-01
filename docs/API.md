@@ -20,7 +20,7 @@ Two auth realms:
 
 The spec carries this per-operation in `x-scopes` on each path, so `read` on `/v1/domains` is a `403`, not a silent widening.
 
-**Rate limits** (per key): 10 req/s sustained, burst 50; daily send quota per account (default 50,000). 429 responses carry `Retry-After` and the `X-RateLimit-*` headers; other responses expose them on the send endpoints. Exceeded → `429` problem type `rate-limited`; quota → `402` problem type `quota-exceeded`.
+**Rate limits** (per account): 10 req/s sustained, burst 50; daily send quota per account (default 50,000). 429 responses carry `Retry-After` and the `X-RateLimit-*` headers; other responses expose them on the send endpoints. Exceeded → `429` problem type `rate-limited`; quota → `402` problem type `quota-exceeded`. The limiter keys on the **account**, not on the API key: every key of one account shares the same bucket, and a session request counts against the same bucket.
 
 ## Send email
 
@@ -122,7 +122,7 @@ Lifecycle: `queued → scheduled → sending → sent | deferred {next_attempt_a
 
 ## Receive (inbound)
 
-### `GET /v1/messages?folder=inbox|sent|spam|trash&limit≤500&offset&delivered_for` — metadata page (never bodies). `folder` defaults to `inbox`; an unknown value is `422 validation`. The folder follows the message's direction: mail this account sends is stored in `sent` when it is accepted by `POST /v1/emails`, and received mail — alias and catch-all copies included — is stored in `inbox`, which is why those keep a `delivered_for` marker instead of a folder of their own. Items carry `folder`, `read` and — for mail that arrived for a shared address — `delivered_for`, and the page carries `counts: {inbox, sent, spam, trash, unread_inbox, unread_spam, unread_trash}` for the sidebar badges plus `delivered_for_counts: [{address, count}]` — one request renders the whole mailbox, shared addresses included. The unread members count the rows of that folder whose read state is still unread, so a badge never has to be derived from whichever folder the client is currently listing; `sent` has no unread member at all, because an outbound copy is never unread. When `delivered_for` is present, the listing is pinned to the inbox and the `folder` parameter is ignored.
+### `GET /v1/messages?folder=inbox|sent|spam|trash&limit≤500&offset&delivered_for&from` — metadata page (never bodies). `folder` defaults to `inbox`; an unknown value is `422 validation`. The folder follows the message's direction: mail this account sends is stored in `sent` when it is accepted by `POST /v1/emails`, and received mail — alias and catch-all copies included — is stored in `inbox`, which is why those keep a `delivered_for` marker instead of a folder of their own. Items carry `folder`, `read` and — for mail that arrived for a shared address — `delivered_for`, and the page carries `counts: {inbox, sent, spam, trash, unread_inbox, unread_spam, unread_trash}` for the sidebar badges plus `delivered_for_counts: [{address, count}]` — one request renders the whole mailbox, shared addresses included. The unread members count the rows of that folder whose read state is still unread, so a badge never has to be derived from whichever folder the client is currently listing; `sent` has no unread member at all, because an outbound copy is never unread. When `delivered_for` is present, the listing is pinned to the inbox and the `folder` parameter is ignored. `from=<address>` narrows the listing to the messages whose sender (`from_addr`) is that address — matched case-insensitively, an empty value is ignored (no filter), and a malformed address is `422 validation`.
 
 ```json
 { "items": [ { "id": "msg_00000001", "from_addr": "carol@example.org", "subject": "...",
@@ -404,6 +404,10 @@ the tradeoff.
 ## Health
 
 `GET /healthz` — liveness, no auth. `GET /readyz` — store reachable **and** master key present.
+`GET /v1/instance` — public branding for the webmail, no auth: `200 {"display_name": <string|null>}`.
+The `Host` header is matched case-insensitively (port stripped) against `PIGEON_INSTANCE_NAMES`
+(`hostname:display_name` pairs), falling back to the server-wide `PIGEON_INSTANCE_NAME`;
+`display_name` is `null` when neither is set.
 
 ## Sandbox
 
