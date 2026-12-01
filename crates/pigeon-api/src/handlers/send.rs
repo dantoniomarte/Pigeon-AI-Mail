@@ -4,7 +4,10 @@
 //! order of operations is the interesting part:
 //!
 //! 1. **Quota** — checked before any work, so an over-quota account cannot make
-//!    the server seal and store a message it will refuse.
+//!    the server seal and store a message it will refuse. That check is a
+//!    fast-fail; the authoritative decision is the atomic reservation that writes
+//!    the lifecycle row (`ApiDb::insert_email_within_quota`), so a concurrent burst
+//!    cannot overspend the daily quota by N−1.
 //! 2. **Template render** — `template_id` + `variables` produce the body before
 //!    validation, because validation is what decides whether a body exists.
 //! 3. **Validation** — every field problem collected at once (`422` + `errors[]`).
@@ -14,6 +17,13 @@
 //!    sealed with `account:{account}:message:{id}` as AAD, then written with that
 //!    same id (the `store` crate guarantees the two cannot diverge).
 //! 6. **Queue** — `run_after` is now, or `scheduled_at` when it is in the future.
+//!
+//! Steps 5 and 6 are three writes on two connections (`messages` and the queue on
+//! `store`'s, `api_messages` on `db`'s), so they cannot share a transaction. A
+//! failure between them is **compensated** before the `5xx` is answered: the
+//! attachments, the lifecycle row and the message row are removed, so no send is
+//! left `queued` without a queue row and the client's retry with the same
+//! idempotency key is accepted instead of refused with `409`.
 //!
 //! Step 5 also decides the **payload protection** (layer 3, `docs/e2ee-model.md`):
 //!
@@ -39,7 +49,7 @@ use pigeon_core::{Direction, EmailAddress};
 use store::{NewMessage, Storage};
 
 use crate::auth::ApiKeyContext;
-use crate::db::{EmailRow, NewEmail};
+use crate::db::{EmailRow, NewEmail, SendReservation};
 use crate::handlers::{
     blocking, bool_param, enum_param, int_param, opt_param, Params, ProblemJson,
 };
@@ -434,9 +444,16 @@ pub(crate) fn accept(
     }
 
     let status = send.initial_status(now);
-    state
-        .db
-        .insert_email(&NewEmail {
+    // Everything below writes rows that belong to **one** accepted send. `store`
+    // and `db` are separate connections to the same file, so those writes cannot
+    // share a transaction; a failure here is compensated instead, because a
+    // lifecycle row without a queue row is a message that stays `queued` forever
+    // and whose idempotency key then refuses every retry with `409` (issue #10).
+    let written = (|| -> Result<(), Problem> {
+        // The authoritative quota decision: count + insert in one `IMMEDIATE`
+        // transaction, so a concurrent burst cannot overspend the quota by N−1
+        // (issue #18). The pre-check above stays as the early fast-fail.
+        let lifecycle = NewEmail {
             account_id: context.account_id,
             message_id,
             public_id: public_id.clone(),
@@ -447,32 +464,47 @@ pub(crate) fn accept(
             sandbox: context.sandbox,
             e2e: e2e.as_str().to_string(),
             wrapped_key,
-        })
-        .map_err(Problem::from)?;
-
-    for (ordinal, attachment) in send.attachments.iter().enumerate() {
-        let sealed = seal_attachment(
-            &content_key,
-            context.account_id,
-            message_id,
-            ordinal,
-            attachment,
-        )?;
-        state
+        };
+        match state
             .db
-            .insert_attachment(
-                message_id,
-                &attachment.filename,
-                attachment.bytes.len() as i64,
-                &sealed,
-            )
-            .map_err(Problem::from)?;
-    }
+            .insert_email_within_quota(&lifecycle, state.config.daily_send_quota)
+            .map_err(Problem::from)?
+        {
+            SendReservation::Reserved => {}
+            SendReservation::QuotaExceeded { used } => {
+                return Err(quota_exceeded(state.config.daily_send_quota, used))
+            }
+        }
 
-    state
-        .store
-        .queue_enqueue(message_id, send.run_after(now))
-        .map_err(Problem::from)?;
+        for (ordinal, attachment) in send.attachments.iter().enumerate() {
+            let sealed = seal_attachment(
+                &content_key,
+                context.account_id,
+                message_id,
+                ordinal,
+                attachment,
+            )?;
+            state
+                .db
+                .insert_attachment(
+                    message_id,
+                    &attachment.filename,
+                    attachment.bytes.len() as i64,
+                    &sealed,
+                )
+                .map_err(Problem::from)?;
+        }
+
+        state
+            .store
+            .queue_enqueue(message_id, send.run_after(now))
+            .map_err(Problem::from)?;
+        Ok(())
+    })();
+    if let Err(problem) = written {
+        compensate_failed_send(state, context.account_id, message_id, &public_id);
+        return Err(problem);
+    }
 
     if let Err(error) = state.store.record_event(
         message_id,
@@ -642,6 +674,10 @@ pub(crate) fn seal_attachment(
 }
 
 /// Reject a send that would exceed the account's daily quota.
+///
+/// The fast-fail pre-check: it runs before the id is reserved, so an over-quota
+/// account never pays for sealing. It is not the decision —
+/// [`crate::db::ApiDb::insert_email_within_quota`] is (issue #18).
 fn check_quota(state: &AppState, account_id: i64) -> Result<(), Problem> {
     let used = state
         .db
@@ -649,14 +685,84 @@ fn check_quota(state: &AppState, account_id: i64) -> Result<(), Problem> {
         .map_err(Problem::from)?;
     let limit = state.config.daily_send_quota;
     if used >= limit {
-        return Err(Problem::new(
-            StatusCode::PAYMENT_REQUIRED,
-            ProblemType::QuotaExceeded,
-            format!("daily send quota of {limit} emails reached; it resets at 00:00 UTC"),
-        )
-        .with_quota(Quota::daily(limit, used)));
+        return Err(quota_exceeded(limit, used));
     }
     Ok(())
+}
+
+/// The `402` a client gets when the daily quota is spent, from either the
+/// pre-check or the atomic reservation, so both paths answer identically.
+fn quota_exceeded(limit: i64, used: i64) -> Problem {
+    Problem::new(
+        StatusCode::PAYMENT_REQUIRED,
+        ProblemType::QuotaExceeded,
+        format!("daily send quota of {limit} emails reached; it resets at 00:00 UTC"),
+    )
+    .with_quota(Quota::daily(limit, used))
+}
+
+/// Undo the writes of a send that failed after its message row was stored.
+///
+/// `store` and `db` are two connections to one file, so the three writes of an
+/// accepted send (`messages`, `api_messages`, `queue`) cannot share a
+/// transaction. Compensation is the alternative (issue #10): remove what this
+/// request wrote, so the client's retry with the same idempotency key resolves to
+/// nothing and starts clean instead of answering `409` about a message that will
+/// never be delivered.
+///
+/// Best-effort and loud: every step that fails is an `error` line naming what is
+/// left behind, and no step replaces the original error the client receives.
+fn compensate_failed_send(state: &AppState, account_id: i64, message_id: i64, public_id: &str) {
+    match state.db.delete_attachments(message_id) {
+        Ok(removed) => {
+            tracing::debug!(
+                message_id,
+                removed,
+                "rolled back the attachments of a failed send"
+            )
+        }
+        Err(error) => tracing::error!(
+            %error,
+            message_id,
+            public_id,
+            "rollback failed: the attachments of a failed send stay behind"
+        ),
+    }
+    match state.db.delete_api_message(message_id) {
+        Ok(removed) => {
+            tracing::debug!(
+                message_id,
+                removed,
+                "rolled back the lifecycle row of a failed send"
+            )
+        }
+        Err(error) => tracing::error!(
+            %error,
+            message_id,
+            public_id,
+            "rollback failed: the lifecycle row of a failed send stays behind and will \
+             answer 409 idempotent-replay for its key"
+        ),
+    }
+    match state.store.delete_message(message_id) {
+        Ok(()) => tracing::info!(
+            message_id,
+            public_id,
+            account_id,
+            "rolled back a failed send: no lifecycle row, no message, no queue row"
+        ),
+        // The failure hit before the message row existed: nothing to undo, and
+        // nothing to report as a rollback failure.
+        Err(store::StoreError::NotFound) => {
+            tracing::debug!(message_id, "no message row to roll back")
+        }
+        Err(error) => tracing::error!(
+            %error,
+            message_id,
+            public_id,
+            "rollback failed: the message row of a failed send stays behind"
+        ),
+    }
 }
 
 /// Load and render the template named by `template_id`.

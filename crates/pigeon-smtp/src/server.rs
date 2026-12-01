@@ -990,10 +990,16 @@ fn ingest_message(
         store,
         db,
         master_key,
-        from.clone(),
-        &origin,
-        &document,
+        crate::local::LocalDocument {
+            from: &from,
+            origin: &origin,
+            bytes: &document,
+        },
         &copies,
+        // Inbound has no queue row and no retry: each accepted delivery is its own
+        // message, exactly as before (issue #9 is about the outbound worker's
+        // retry of a queued job).
+        None,
     )?;
     let stored = stored_ids.len();
 

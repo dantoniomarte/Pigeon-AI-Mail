@@ -32,7 +32,7 @@ use std::time::Duration;
 
 use pigeon_core::{ApiKeyScope, EmailAddress};
 use rusqlite::types::Value;
-use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
 
 use crate::models::{ApiKeyPatch, TemplatePatch};
 use crate::time::iso_from_sqlite;
@@ -242,6 +242,30 @@ pub struct NewEmail {
     pub wrapped_key: Vec<u8>,
 }
 
+/// Outcome of [`ApiDb::insert_email_within_quota`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SendReservation {
+    /// The lifecycle row was inserted: this send is inside the daily quota.
+    Reserved,
+    /// The quota is already spent. Carries the count the decision was made on, so
+    /// the caller can report the same `used`/`limit` pair the pre-check would.
+    QuotaExceeded { used: i64 },
+}
+
+/// Outbound mail this account has accepted **today** (UTC): the set the daily
+/// quota is spent on.
+///
+/// `direction = 'out'` and `created_at >= start of day` are exactly
+/// [`ApiDb::daily_outbound_count`]'s predicate; the join adds "and it owns a
+/// lifecycle row", i.e. it was actually accepted. Counting bare `messages` rows
+/// would count this send's own row (committed before the reservation) and every
+/// concurrent send's in-flight row, which is what makes a burst reject more than
+/// the quota allows.
+const QUOTA_COUNT_SQL: &str = "\
+SELECT COUNT(*) FROM messages m JOIN api_messages a ON a.message_id = m.id \
+  WHERE m.account_id = ?1 AND m.direction = 'out' \
+    AND m.created_at >= datetime('now', 'start of day')";
+
 /// Auxiliary SQL against the shared Pigeon database.
 pub struct ApiDb {
     conn: Mutex<Connection>,
@@ -291,12 +315,39 @@ impl ApiDb {
 
     /// Record the lifecycle side of a freshly inserted message.
     pub fn insert_email(&self, email: &NewEmail) -> store::Result<()> {
+        let inserted = self.insert_email_if_absent(email)?;
+        if !inserted {
+            // A fresh message id can never already own a lifecycle row: reaching
+            // this branch means two different messages were handed the same id,
+            // which the `store` seam rules out by construction. Report it instead
+            // of silently keeping the older row.
+            return Err(store::StoreError::Conflict);
+        }
+        Ok(())
+    }
+
+    /// Record the lifecycle side of a message **if it has none yet**; returns
+    /// whether the row was inserted.
+    ///
+    /// The replay-tolerant sibling of [`ApiDb::insert_email`], for a caller that
+    /// can legitimately re-run the write: local delivery stores one copy per
+    /// `(account, delivered_for)` group under a deterministic idempotency key, so
+    /// a retried delivery replays a group that may already have its lifecycle row
+    /// (`crates/pigeon-smtp/src/local.rs`). `false` means "this message already has
+    /// a lifecycle row", which is a completed group, never an error.
+    ///
+    /// The conflict target is the primary key, i.e. the message id: that is the
+    /// identity of a lifecycle row. A duplicate `public_id` for a *different*
+    /// message is still an error, because it would make two emails share one API
+    /// id.
+    pub fn insert_email_if_absent(&self, email: &NewEmail) -> store::Result<bool> {
         let conn = self.lock();
-        conn.execute(
+        let inserted = conn.execute(
             "INSERT INTO api_messages
                 (message_id, account_id, public_id, status, to_addrs, cc_addrs,
                  tags, sandbox, e2e, wrapped_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+             ON CONFLICT (message_id) DO NOTHING",
             params![
                 email.message_id,
                 email.account_id,
@@ -310,7 +361,7 @@ impl ApiDb {
                 email.wrapped_key
             ],
         )?;
-        Ok(())
+        Ok(inserted > 0)
     }
 
     /// Page outbound emails, newest first, optionally filtered by lifecycle
@@ -411,7 +462,68 @@ impl ApiDb {
             .optional()?)
     }
 
+    /// Record the lifecycle row of a send **only if** the account is still inside
+    /// its daily quota, atomically.
+    ///
+    /// Count and insert run in one `BEGIN IMMEDIATE` transaction on this
+    /// connection, so two concurrent sends cannot both read the same remaining
+    /// quota and both insert. The pre-check in the handler stays as the fast-fail
+    /// a client sees early; this is the reservation that decides (issue #18).
+    ///
+    /// What is counted is [`QUOTA_COUNT_SQL`]: outbound messages created today
+    /// (UTC) that own a lifecycle row. Two consequences worth naming:
+    ///
+    /// * a send's **own** `messages` row is already committed when this runs, and
+    ///   the join is what keeps it (and any concurrent send's in-flight row) out of
+    ///   the count — otherwise a burst would reject sends the quota allows;
+    /// * cancelled and failed sends keep their `messages` row and therefore keep
+    ///   counting, exactly as they do for [`ApiDb::daily_outbound_count`]. A draft
+    ///   never reaches this table (`drafts` is its own table) and a send rolled
+    ///   back by the compensation path leaves no row at all.
+    pub fn insert_email_within_quota(
+        &self,
+        email: &NewEmail,
+        limit: i64,
+    ) -> store::Result<SendReservation> {
+        let mut conn = self.lock();
+        // `IMMEDIATE`, not the default `DEFERRED`: the write lock is taken before
+        // the count, so no other writer can slip a lifecycle row in between the
+        // count and the insert.
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let used: i64 = tx.query_row(QUOTA_COUNT_SQL, [email.account_id], |row| row.get(0))?;
+        if used >= limit {
+            // Dropping `tx` rolls back; nothing was written.
+            return Ok(SendReservation::QuotaExceeded { used });
+        }
+        tx.execute(
+            "INSERT INTO api_messages
+                (message_id, account_id, public_id, status, to_addrs, cc_addrs,
+                 tags, sandbox, e2e, wrapped_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            params![
+                email.message_id,
+                email.account_id,
+                email.public_id,
+                email.status,
+                encode_list(&email.to_addrs),
+                encode_list(&email.cc_addrs),
+                encode_list(&email.tags),
+                i64::from(email.sandbox),
+                email.e2e,
+                email.wrapped_key
+            ],
+        )?;
+        tx.commit()?;
+        Ok(SendReservation::Reserved)
+    }
+
     /// Number of outbound emails queued today (UTC), for the daily quota.
+    ///
+    /// A fast-fail pre-check only: the authoritative reservation is
+    /// [`ApiDb::insert_email_within_quota`], which counts and inserts atomically
+    /// (issue #18). This count is a superset of the one that method uses — it also
+    /// counts a message row that has no lifecycle row yet — so it can refuse a send
+    /// the reservation would have admitted, never the other way round.
     pub fn daily_outbound_count(&self, account_id: i64) -> store::Result<i64> {
         let conn = self.lock();
         Ok(conn.query_row(
@@ -617,6 +729,20 @@ impl ApiDb {
             params![message_id, filename, size, sealed_content],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Drop every attachment of a message; returns how many rows were removed.
+    ///
+    /// Only the rollback path of a failed send calls this (the `ON DELETE
+    /// CASCADE` from `messages` would take the rows anyway): it names the step
+    /// explicitly so a rollback does not depend on `PRAGMA foreign_keys` being on
+    /// for whichever connection runs the delete.
+    pub fn delete_attachments(&self, message_id: i64) -> store::Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "DELETE FROM attachments WHERE message_id = ?1",
+            [message_id],
+        )?)
     }
 
     /// Attachments of a message, metadata only (no blobs).
@@ -1579,5 +1705,159 @@ mod tests {
         assert!(!db
             .delete_webhook(1, &created.public_id)
             .expect("delete again"));
+    }
+
+    // ------------------------------------------- issue #18 (the quota is atomic)
+
+    /// An outbound message row this account already owns, waiting for its
+    /// lifecycle row — exactly the state the send path is in when it reserves.
+    fn pending_outbound(store: &SqliteStorage, account_id: i64) -> i64 {
+        let reserved = store.reserve_message_id().expect("reserve id");
+        let mut sealed = vec![0u8; pigeon_crypto::MIN_BLOB_LEN];
+        sealed[0] = pigeon_crypto::ENVELOPE_VERSION;
+        store
+            .insert_message(
+                store::NewMessage {
+                    account_id,
+                    direction: pigeon_core::Direction::Out,
+                    from_addr: EmailAddress::parse("owner@example.com").expect("address"),
+                    to_addrs: vec![EmailAddress::parse("peer@example.net").expect("address")],
+                    subject: "quota".to_string(),
+                    sealed_body: sealed,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                reserved,
+            )
+            .expect("insert outbound message");
+        reserved
+    }
+
+    fn lifecycle(message_id: i64, account_id: i64) -> NewEmail {
+        NewEmail {
+            account_id,
+            message_id,
+            public_id: format!("eml_quota{message_id:06}"),
+            status: "queued".to_string(),
+            to_addrs: vec!["peer@example.net".to_string()],
+            cc_addrs: Vec::new(),
+            tags: Vec::new(),
+            sandbox: false,
+            e2e: "tls_only".to_string(),
+            wrapped_key: vec![1, 2, 3],
+        }
+    }
+
+    /// The second reservation re-counts **inside its own transaction**, so it sees
+    /// the row the first one committed. A count taken before the transaction (the
+    /// old check-then-act shape) would still read zero.
+    #[test]
+    fn the_quota_reservation_recounts_inside_its_transaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api.db");
+        let store = SqliteStorage::open(&path).expect("store");
+        let owner = store
+            .create_account(&EmailAddress::parse("owner@example.com").expect("address"))
+            .expect("owner");
+        let first = pending_outbound(&store, owner);
+        let second = pending_outbound(&store, owner);
+
+        let db = ApiDb::open(&path).expect("api db");
+        assert_eq!(
+            db.insert_email_within_quota(&lifecycle(first, owner), 1)
+                .expect("first reservation"),
+            SendReservation::Reserved
+        );
+        assert_eq!(
+            db.insert_email_within_quota(&lifecycle(second, owner), 1)
+                .expect("second reservation"),
+            SendReservation::QuotaExceeded { used: 1 },
+            "the second send must see the row the first one committed"
+        );
+        assert_eq!(
+            db.daily_outbound_count(owner).expect("count"),
+            2,
+            "both message rows exist; only one of them was accepted"
+        );
+        assert_eq!(
+            accepted_send_count(&db, owner),
+            1,
+            "the reservation counts accepted sends, not bare message rows"
+        );
+    }
+
+    /// Count through the same predicate the reservation uses.
+    fn accepted_send_count(db: &ApiDb, account_id: i64) -> i64 {
+        let conn = db.lock();
+        conn.query_row(QUOTA_COUNT_SQL, [account_id], |row| row.get(0))
+            .expect("count accepted sends")
+    }
+
+    /// One slot left, two concurrent sends: exactly one is admitted (issue #18).
+    ///
+    /// Two real connections on one file, released together by a barrier. The
+    /// count and the insert are one `IMMEDIATE` transaction, so the loser blocks on
+    /// the write lock, then re-counts and finds the winner's row.
+    #[test]
+    fn the_quota_reservation_admits_exactly_one_concurrent_send() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api.db");
+        let store = SqliteStorage::open(&path).expect("store");
+        let owner = store
+            .create_account(&EmailAddress::parse("owner@example.com").expect("address"))
+            .expect("owner");
+
+        // One send was accepted earlier today, so exactly one slot is left.
+        let limit = 2;
+        let accepted = pending_outbound(&store, owner);
+        {
+            let db = ApiDb::open(&path).expect("api db");
+            db.insert_email(&lifecycle(accepted, owner))
+                .expect("seed accepted send");
+        }
+
+        let first = pending_outbound(&store, owner);
+        let second = pending_outbound(&store, owner);
+        let barrier = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let mut handles = Vec::new();
+        for message_id in [first, second] {
+            let path = path.clone();
+            let barrier = std::sync::Arc::clone(&barrier);
+            handles.push(std::thread::spawn(move || {
+                // A connection of its own: the race is between two writers, not
+                // between two calls on one handle.
+                let db = ApiDb::open(&path).expect("api db");
+                barrier.wait();
+                db.insert_email_within_quota(&lifecycle(message_id, owner), limit)
+                    .expect("reservation")
+            }));
+        }
+        let outcomes: Vec<SendReservation> = handles
+            .into_iter()
+            .map(|handle| handle.join().expect("thread"))
+            .collect();
+
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| **outcome == SendReservation::Reserved)
+                .count(),
+            1,
+            "one slot left must admit exactly one send: {outcomes:?}"
+        );
+        assert_eq!(
+            outcomes
+                .iter()
+                .filter(|outcome| matches!(outcome, SendReservation::QuotaExceeded { .. }))
+                .count(),
+            1,
+            "the other send must be refused, not admitted: {outcomes:?}"
+        );
+        let db = ApiDb::open(&path).expect("api db");
+        assert_eq!(
+            accepted_send_count(&db, owner),
+            limit,
+            "the account must end the burst exactly at its quota, not above it"
+        );
     }
 }

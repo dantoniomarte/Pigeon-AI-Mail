@@ -112,6 +112,28 @@ pub struct MessageRow {
     pub delivered_for: Option<String>,
 }
 
+/// Position of the last row a listing page returned, for
+/// [`Storage::list_folder_after`].
+///
+/// The folder listing is ordered `created_at DESC, id DESC`, so that pair is the
+/// row's position: `id` breaks the tie between rows written in the same second,
+/// which is the common case (a whole inbound batch shares one `datetime('now')`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FolderCursor {
+    pub created_at: String,
+    pub id: i64,
+}
+
+impl FolderCursor {
+    /// The cursor that continues **after** `row`.
+    pub fn after(row: &MessageRow) -> Self {
+        Self {
+            created_at: row.created_at.clone(),
+            id: row.id,
+        }
+    }
+}
+
 /// A message waiting to be written, handed to [`Storage::insert_message`]
 /// together with the id reserved for it.
 ///
@@ -147,6 +169,13 @@ pub struct ClaimedJob {
     pub claim_token: String,
     /// Delivery attempts so far, including this one.
     pub attempts: i64,
+    /// Attempt budget this job was created with (`queue.max_attempts`).
+    ///
+    /// A claim always increments `attempts`, so an ordinary retry reports
+    /// `attempts <= max_attempts`. A reclaim of a claim that expired while it
+    /// held the **final** attempt reports `attempts > max_attempts`: the job is
+    /// out of budget and must be dead-lettered rather than delivered again.
+    pub max_attempts: i64,
     /// Worker that took the claim ([`Storage::queue_claim`]'s `worker_id`),
     /// kept in the row for observability.
     pub claimed_by: String,
@@ -526,6 +555,26 @@ pub trait Storage {
         offset: i64,
     ) -> Result<Vec<MessageRow>>;
 
+    /// Page one folder **after** a cursor, newest first (issue #12).
+    ///
+    /// Keyset instead of [`Storage::list_folder`]'s `OFFSET`: a caller that pages
+    /// through a folder while rows are deleted underneath it (the `.mbox` export
+    /// racing the trash purge, a user cleaning up during a backup) would skip
+    /// messages with `OFFSET`, because deleting an earlier row shifts every later
+    /// page one position left. `None` means "from the start"; otherwise every row
+    /// returned sorts strictly after `after` in the listing order, so a deletion
+    /// can only remove rows from the result — never make the caller miss one that
+    /// survived.
+    ///
+    /// Same clamping and corruption discipline as [`Storage::list_folder`].
+    fn list_folder_after(
+        &self,
+        account_id: i64,
+        folder: MessageFolder,
+        limit: i64,
+        after: Option<&FolderCursor>,
+    ) -> Result<Vec<MessageRow>>;
+
     /// Move a message to a folder. Returns [`StoreError::NotFound`] when no such
     /// message exists, so a caller cannot silently "move" nothing.
     fn set_message_folder(&self, message_id: i64, folder: MessageFolder) -> Result<()>;
@@ -648,9 +697,16 @@ pub trait Storage {
     /// value rounded **up** to the next whole second (`+1s`). That bias is
     /// deliberate — a claim is never stolen one second early.
     ///
-    /// Jobs with `attempts >= max_attempts` or `status = 'dead'` are never
-    /// handed out again. A successful claim sets `claimed_at`, `claim_token`,
-    /// `claimed_by`, increments `attempts` and clears `last_error`.
+    /// Jobs with `status = 'dead'` are never handed out again. A **fresh** job
+    /// is also only handed out while it has attempts left (`attempts <
+    /// max_attempts`); an **expired** claim is handed out whatever is left of its
+    /// budget, because a worker that died holding the final attempt would
+    /// otherwise leave a row no live worker could settle — [`Storage::queue_fail`],
+    /// the only writer of `status = 'dead'`, needs a live claim token. Such a
+    /// reclaim reports `attempts > max_attempts` (see [`ClaimedJob`]), and the
+    /// worker dead-letters it instead of delivering again. A successful claim
+    /// sets `claimed_at`, `claim_token`, `claimed_by`, increments `attempts` and
+    /// clears `last_error`.
     fn queue_claim(&self, worker_id: &str, lease_secs: u64) -> Result<Option<ClaimedJob>>;
 
     /// Drop a finished job. A token that no longer owns a job is rejected with
@@ -1212,6 +1268,16 @@ pub trait Storage {
 ///
 /// The two branches are disjoint (a row either has a token or does not), so
 /// `UNION ALL` adds no duplicate handling cost.
+///
+/// Only the **fresh** branch requires remaining attempts (`attempts <
+/// max_attempts`). The lease-expiry branch deliberately does not: an expired
+/// claim at `max_attempts` belongs to a worker that died holding its final
+/// attempt, and `queue_fail` — the only writer of `status = 'dead'` — needs a
+/// live claim token. Filtering the exhausted row out here would leave it
+/// unreachable forever: not claimable, never dead-lettered, invisible to
+/// `list_dead` (issue #4). Reclaiming it lets a live worker dead-letter what the
+/// dead worker could not settle; `ClaimedJob::attempts > max_attempts` is how
+/// the worker recognises that case.
 pub(crate) const QUEUE_CLAIM_SQL: &str = "\
 UPDATE queue
    SET claim_token = ?1,
@@ -1228,16 +1294,16 @@ UPDATE queue
                AND status <> 'dead'
                AND attempts < max_attempts
             UNION ALL
+            -- No `attempts < max_attempts` here on purpose: see above.
             SELECT id, run_after FROM queue
              WHERE claim_token > ''
                AND claimed_at < unixepoch() - ?3
                AND run_after <= unixepoch()
                AND status <> 'dead'
-               AND attempts < max_attempts
        )
         ORDER BY run_after, id
         LIMIT 1)
-RETURNING id, message_id, claim_token, attempts, claimed_by, delivered_domains";
+RETURNING id, message_id, claim_token, attempts, max_attempts, claimed_by, delivered_domains";
 
 /// SQLite-backed [`Storage`].
 pub struct SqliteStorage {
@@ -1742,6 +1808,21 @@ pub(crate) fn list_folder_from_sql() -> String {
     )
 }
 
+/// The keyset folder listing the `.mbox` export pages with (issue #12).
+///
+/// Parameters: `?1` account, `?2` folder, `?3` cursor `created_at`, `?4` cursor
+/// id, `?5` limit. The comparison is written as an `OR` rather than a row value
+/// so the planner uses `idx_messages_folder_created (account_id, folder,
+/// created_at DESC, id DESC)` for the range, and it is strict on both halves: the
+/// cursor row itself is never returned twice.
+pub(crate) fn list_folder_after_sql() -> String {
+    format!(
+        "{LISTED_COLUMNS} WHERE account_id = ?1 AND folder = ?2 \
+         AND (created_at < ?3 OR (created_at = ?3 AND id < ?4)) \
+         ORDER BY created_at DESC, id DESC LIMIT ?5"
+    )
+}
+
 /// Run one listing query and decode its rows.
 ///
 /// Bodies are never selected here: [`MessageRow::sealed_body`] stays empty and a
@@ -2042,6 +2123,32 @@ impl Storage for SqliteStorage {
         )
     }
 
+    fn list_folder_after(
+        &self,
+        account_id: i64,
+        folder: MessageFolder,
+        limit: i64,
+        after: Option<&FolderCursor>,
+    ) -> Result<Vec<MessageRow>> {
+        let limit = limit.clamp(1, MAX_PAGE_LIMIT);
+        let Some(after) = after else {
+            // "From the start" is exactly the first offset page, one SQL path.
+            return self.list_folder(account_id, folder, limit, 0);
+        };
+        let conn = self.lock();
+        listed_rows(
+            &conn,
+            &list_folder_after_sql(),
+            params![
+                account_id,
+                folder.as_str(),
+                after.created_at,
+                after.id,
+                limit
+            ],
+        )
+    }
+
     fn set_message_folder(&self, message_id: i64, folder: MessageFolder) -> Result<()> {
         let conn = self.lock();
         // `trashed_at` is the retention clock and it moves with the folder:
@@ -2270,18 +2377,20 @@ impl Storage for SqliteStorage {
                     row.get::<_, i64>(1)?,
                     row.get::<_, String>(2)?,
                     row.get::<_, i64>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, Option<String>>(5)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, Option<String>>(6)?,
                 ))
             })
             .optional()?;
         let job = match job {
-            Some((id, message_id, claim_token, attempts, claimed_by, delivered)) => {
+            Some((id, message_id, claim_token, attempts, max_attempts, claimed_by, delivered)) => {
                 Some(ClaimedJob {
                     id,
                     message_id,
                     claim_token,
                     attempts,
+                    max_attempts,
                     claimed_by,
                     delivered_domains: decode_optional_string_list(
                         "queue.delivered_domains",

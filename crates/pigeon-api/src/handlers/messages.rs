@@ -835,17 +835,24 @@ pub async fn export_folder(
                 .map_err(|_| internal("backup stream closed early"))
         };
         let result = (|| -> Result<(), Problem> {
-            let mut offset = 0i64;
+            // Keyset pagination, not `OFFSET` (issue #12): a row deleted while the
+            // backup streams — the six-hourly trash purge, a user cleaning up —
+            // shifts every later `OFFSET` page one position left, which silently
+            // *omits* messages from an archive the user trusts to be complete. The
+            // cursor is the last row already streamed, so a deletion can only
+            // remove rows from the archive, never hide a neighbour.
+            let mut cursor: Option<store::FolderCursor> = None;
             let mut skipped = 0usize;
             let mut archived = 0usize;
             loop {
                 let rows = stream_state
                     .store
-                    .list_folder(stream_context.account_id, folder, 100, offset)
+                    .list_folder_after(stream_context.account_id, folder, 100, cursor.as_ref())
                     .map_err(Problem::from)?;
                 if rows.is_empty() {
                     break;
                 }
+                let next = rows.last().map(store::FolderCursor::after);
                 let mut page: Vec<u8> = Vec::new();
                 for row in rows {
                     let public_id = ids::derived(ids::MSG, row.id);
@@ -882,7 +889,7 @@ pub async fn export_folder(
                     page.push(b'\n');
                     archived += 1;
                 }
-                offset += 100;
+                cursor = next;
                 send(std::mem::take(&mut page))?;
             }
             tracing::debug!(

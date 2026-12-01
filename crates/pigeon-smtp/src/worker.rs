@@ -25,7 +25,7 @@
 //! listing needs a `status = 'bounced'` terminal state in `store` (tracked in
 //! `docs/ROADMAP.md`).
 //!
-//! # Delivery is per recipient domain, and retries never duplicate a delivery
+//! # Delivery is per recipient domain, and a retry duplicates in exactly one crash window
 //!
 //! [`crate::client::OutboundSmtpClient::deliver`] opens one SMTP transaction per
 //! recipient domain, because MX records belong to the recipient's domain (issue
@@ -41,7 +41,27 @@
 //! filters them out before calling the client. A domain is terminal when it
 //! answered `2xx`, `5xx` or a local refusal; only a deferral keeps it outstanding.
 //! Once nothing is outstanding the job is settled, and a job whose every domain is
-//! already delivered is completed without opening a connection at all.
+//! already delivered is completed without opening a connection at all. Every
+//! ordinary retry path — deferral, backoff, worker restart — is therefore
+//! exactly-once.
+//!
+//! A domain is locally terminal only when it owes **no** remote delivery in the
+//! job: resolution is per recipient, so one domain can hold a hosted recipient (a
+//! sealed copy) *and* an unknown one (the remote MX flow). Marking such a mixed
+//! domain when its last local copy is written would remove it from the next
+//! attempt's domain-scoped retry filter, and the unknown recipient would never be
+//! offered again (issue #35). Mixed domains therefore settle only through their
+//! SMTP verdict; the copies are replayed idempotently on the retry.
+//!
+//! The verdict is committed *after* the remote MX answers `2xx`, though, so a
+//! process that dies inside that window (accepted, not yet recorded) leaves the
+//! domain outstanding and the retry re-sends to a domain whose MX already took the
+//! message. That window is at-least-once and cannot be closed over SMTP — the
+//! receiving side has no idempotency token to deduplicate against. It is the only
+//! such window (`docs/e2ee-model.md`, layer 2). Locally-hosted recipients are not
+//! exposed to it at all: their copies are written under a deterministic
+//! idempotency key, so a retried local delivery replays instead of duplicating
+//! (issue #9).
 //!
 //! # DKIM keys
 //!
@@ -74,6 +94,7 @@
 //! domain is added. Caching parsed keys would buy almost nothing and would mean
 //! holding private key material in memory for the life of the process.
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -295,6 +316,38 @@ impl QueueWorker {
 
     /// Unseal, sign, deliver and settle one job.
     async fn process(&self, job: ClaimedJob) -> Result<()> {
+        // Issue #4: a claim can be a **reclaim** of a claim that expired while it
+        // held the final attempt — that worker died and never settled, so no live
+        // token exists to dead-letter the row. `queue_claim` hands such a job
+        // back with `attempts > max_attempts`; settle it here, before `prepare`,
+        // so it lands in the dead-letter list instead of sitting unreachable
+        // forever (not claimable, not `dead`, invisible to `list_dead`).
+        //
+        // The boundary is exact, and it is `>`, not `>=`: the claim increments
+        // `attempts` and `RETURNING` reports the post-increment value, so a
+        // **fresh** job claimed for its final permitted attempt arrives as
+        // `attempts == max_attempts` and must still be delivered. Only a reclaim
+        // of an expired claim taken at the maximum overspends the budget, arriving
+        // as `attempts == max_attempts + 1`.
+        if job.attempts > job.max_attempts {
+            let detail = "worker died holding the final attempt; dead-lettered on reclaim";
+            tracing::warn!(
+                message_id = job.message_id,
+                attempts = job.attempts,
+                max_attempts = job.max_attempts,
+                "reclaimed a job whose final attempt was already spent: dead-lettering it"
+            );
+            // Mirror the existing final-failure path exactly: it records
+            // `email.deferred` and lets `queue_fail` flip the row to `dead`. That
+            // path writes the lifecycle row to "deferred" only when a delivery
+            // verdict produced that status; a reclaim has no verdict (and no
+            // prepared message), so — like the transport-error and
+            // prepare-transient paths that also dead-letter — it writes none.
+            self.record_event(job.message_id, "email.deferred", detail)
+                .await;
+            return self.fail(&job, detail).await;
+        }
+
         let prepared = {
             let store = Arc::clone(&self.store);
             let db = Arc::clone(&self.db);
@@ -312,13 +365,15 @@ impl QueueWorker {
             Ok(prepared) => prepared,
             Err(PrepareError::Permanent(reason)) => {
                 tracing::error!(message_id = job.message_id, %reason, "message cannot be delivered");
-                self.record_event(job.message_id, "email.failed", &reason);
-                return self.complete(&job, "undeliverable message");
+                self.record_event(job.message_id, "email.failed", &reason)
+                    .await;
+                return self.complete(&job, "undeliverable message").await;
             }
             Err(PrepareError::Transient(reason)) => {
                 tracing::warn!(message_id = job.message_id, %reason, "message is not ready yet");
-                self.record_event(job.message_id, "email.deferred", &reason);
-                return self.fail(&job, &reason);
+                self.record_event(job.message_id, "email.deferred", &reason)
+                    .await;
+                return self.fail(&job, &reason).await;
             }
         };
 
@@ -341,13 +396,14 @@ impl QueueWorker {
                 delivered = ?job.delivered_domains,
                 "every recipient domain was already delivered: settling without a connection"
             );
-            self.settle_status(&prepared, "sent");
+            self.settle_status(&prepared, "sent").await;
             self.record_event(
                 job.message_id,
                 "email.sent",
                 "every recipient domain was delivered by an earlier attempt",
-            );
-            return self.complete(&job, "already delivered");
+            )
+            .await;
+            return self.complete(&job, "already delivered").await;
         }
 
         // Issue #100: recipients hosted by this deployment are stored directly
@@ -357,14 +413,14 @@ impl QueueWorker {
         // policy interplay. Resolution runs on the blocking pool like
         // `prepare`, because every call is `rusqlite`.
         let prepared = Arc::new(prepared);
-        let (local_copies, local_domains, remote) = {
+        let (local_copies, dropped_domains, remote, remote_domains) = {
             let store = Arc::clone(&self.store);
             let db = Arc::clone(&self.db);
             let outstanding = outstanding.clone();
             tokio::task::spawn_blocking(move || {
                 let catchall = crate::server::StoreCatchall::new(Arc::clone(&store));
                 let mut copies: Vec<crate::local::LocalCopy> = Vec::new();
-                let mut local_domains: Vec<String> = Vec::new();
+                let mut dropped_domains: Vec<String> = Vec::new();
                 let mut remote: Vec<EmailAddress> = Vec::new();
                 let resolutions =
                     crate::local::resolve_all_local(&store, &db, &catchall, &outstanding)?;
@@ -378,7 +434,6 @@ impl QueueWorker {
                                 via: "",
                                 recipient: recipient.clone(),
                             });
-                            local_domains.push(domain);
                         }
                         crate::local::LocalResolution::Alias(holders) => {
                             for account_id in holders {
@@ -389,7 +444,6 @@ impl QueueWorker {
                                     recipient: recipient.clone(),
                                 });
                             }
-                            local_domains.push(domain);
                         }
                         crate::local::LocalResolution::Catchall(assignees) => {
                             for account_id in assignees {
@@ -400,16 +454,26 @@ impl QueueWorker {
                                     recipient: recipient.clone(),
                                 });
                             }
-                            local_domains.push(domain);
                         }
                         crate::local::LocalResolution::DiscardRule
                         | crate::local::LocalResolution::DiscardRouteAllPaused => {
-                            local_domains.push(domain)
+                            // Accepted and deliberately dropped: terminal without
+                            // a single write, so the domain is marked below.
+                            dropped_domains.push(domain)
                         }
                         crate::local::LocalResolution::NotLocal => remote.push(recipient),
                     }
                 }
-                Ok::<_, SmtpError>((copies, local_domains, remote))
+                // Issue #35: resolution is per recipient, so a domain can hold a
+                // hosted recipient *and* an unknown one. Every domain that still
+                // owes a remote delivery in this job is collected here, because
+                // neither local-terminal marking path may settle it: the copies
+                // and the discards are only *part* of what the domain is owed.
+                let remote_domains: BTreeSet<String> = remote
+                    .iter()
+                    .map(|recipient| recipient.domain().to_string())
+                    .collect();
+                Ok::<_, SmtpError>((copies, dropped_domains, remote, remote_domains))
             })
             .await
             .map_err(|error| SmtpError::Protocol(format!("local split task failed: {error}")))??
@@ -422,15 +486,26 @@ impl QueueWorker {
                 let master_key = Arc::clone(&self.master_key);
                 let prepared = Arc::clone(&prepared);
                 let copies = local_copies.clone();
+                let job_message_id = job.message_id;
+                let claim_token = job.claim_token.clone();
+                let remote_domains = remote_domains.clone();
                 tokio::task::spawn_blocking(move || {
+                    let retry = crate::local::LocalRetry {
+                        job_message_id,
+                        claim_token: &claim_token,
+                        remote_domains: &remote_domains,
+                    };
                     crate::local::store_local_copies(
                         &store,
                         &db,
                         &master_key,
-                        prepared.from.clone(),
-                        "origin=local-delivery auth=none",
-                        &prepared.mime,
+                        crate::local::LocalDocument {
+                            from: &prepared.from,
+                            origin: "origin=local-delivery auth=none",
+                            bytes: &prepared.mime,
+                        },
                         &copies,
+                        Some(&retry),
                     )
                 })
                 .await
@@ -444,22 +519,34 @@ impl QueueWorker {
                 "local recipients stored without an SMTP hop (issue #100)"
             );
         }
-        // The locally-hosted domains are terminal as soon as their copies are
-        // written (or deliberately dropped): a later retry must not re-deliver
-        // them, and a storage failure above deferred the whole job before this
-        // point, so nothing is marked that was not actually finished.
-        if !local_domains.is_empty() {
-            if let Err(error) = self
-                .store
-                .queue_mark_domains_delivered(&job.claim_token, &local_domains)
-            {
-                tracing::error!(
-                    %error,
-                    message_id = job.message_id,
-                    domains = ?local_domains,
-                    "could not record the locally-delivered domains; a retry may duplicate them"
-                );
-            }
+
+        // Only now is a discarded recipient's domain terminal. Resolution is per
+        // **recipient**, so one domain can mix hosted recipients (a sealed copy is
+        // owed) with discarded ones (a `discard` catch-all): no domain is terminal
+        // until every owed copy of that domain is written. Marking earlier would
+        // let a failure or a crash inside the copy window make the retry filter the
+        // whole domain out (`delivered_domains`) and silently lose the hosted
+        // recipient's copy. A pure-discard domain is marked here too — after the
+        // copy set, which for it is empty — and a failed copy attempt returns `Err`
+        // with **nothing** marked, so the retry re-resolves (a discard is
+        // deterministic and idempotent: dropping the same recipient again costs
+        // nothing) and re-attempts the copies. The per-domain marking inside
+        // `store_local_copies` covers the domains the copies themselves finish;
+        // this call covers the domains that owe no copy at all.
+        //
+        // Issue #35: the same rule extends to a domain that also owes a **remote**
+        // delivery. A domain mixing a discarded recipient with an unknown one is
+        // not terminal either — marking it here would drop its remote recipients
+        // from the next attempt's domain-scoped retry filter and complete the job
+        // as `email.sent` with them undelivered. Such a mixed domain settles only
+        // through the SMTP verdict for its remote recipients; the discards are
+        // re-resolved on the retry, which costs nothing.
+        let dropped_domains: Vec<String> = dropped_domains
+            .into_iter()
+            .filter(|domain| !remote_domains.contains(domain))
+            .collect();
+        if !dropped_domains.is_empty() {
+            self.mark_domains_delivered(&job, &dropped_domains).await;
         }
 
         if remote.is_empty() {
@@ -468,9 +555,10 @@ impl QueueWorker {
                 job.message_id,
                 "email.sent",
                 "delivered locally: recipients are hosted by this deployment, no SMTP hop",
-            );
-            self.settle_status(&prepared, "sent");
-            return self.complete(&job, "delivered locally");
+            )
+            .await;
+            self.settle_status(&prepared, "sent").await;
+            return self.complete(&job, "delivered locally").await;
         }
 
         // Issue #100 contract: `remote` holds ONLY recipients whose domain is
@@ -494,15 +582,16 @@ impl QueueWorker {
                 // Resolution/transport problems are transient: retry.
                 let reason = error.to_string();
                 tracing::warn!(message_id = job.message_id, %reason, "delivery attempt failed");
-                self.record_event(job.message_id, "email.deferred", &reason);
-                return self.fail(&job, &reason);
+                self.record_event(job.message_id, "email.deferred", &reason)
+                    .await;
+                return self.fail(&job, &reason).await;
             }
         };
 
         // Record what this attempt finished, *before* deciding what to do next: a
         // crash right after `queue_fail` must not lose the fact that some domains
         // already received the message.
-        self.record_delivered_domains(&job, &result);
+        self.record_delivered_domains(&job, &result).await;
 
         let detail = format!(
             "mx={} code={} {}",
@@ -511,30 +600,34 @@ impl QueueWorker {
         match result.status {
             DeliveryStatus::Sent => {
                 tracing::info!(message_id = job.message_id, %detail, "email sent");
-                self.record_event(job.message_id, "email.sent", &detail);
-                self.settle_status(&prepared, "sent");
-                self.complete(&job, "delivered")
+                self.record_event(job.message_id, "email.sent", &detail)
+                    .await;
+                self.settle_status(&prepared, "sent").await;
+                self.complete(&job, "delivered").await
             }
             DeliveryStatus::Deferred => {
                 tracing::info!(message_id = job.message_id, %detail, "delivery deferred");
-                self.record_event(job.message_id, "email.deferred", &detail);
-                self.settle_status(&prepared, "deferred");
-                self.fail(&job, &detail)
+                self.record_event(job.message_id, "email.deferred", &detail)
+                    .await;
+                self.settle_status(&prepared, "deferred").await;
+                self.fail(&job, &detail).await
             }
             DeliveryStatus::Bounced => {
                 tracing::warn!(message_id = job.message_id, %detail, "delivery bounced");
-                self.record_event(job.message_id, "email.bounced", &detail);
-                self.settle_status(&prepared, "bounced");
+                self.record_event(job.message_id, "email.bounced", &detail)
+                    .await;
+                self.settle_status(&prepared, "bounced").await;
                 // Only the domains that answered `5xx`: another recipient domain
                 // of the same message may have accepted it.
-                self.suppress(&prepared, &result, &detail);
-                self.complete(&job, "bounced")
+                self.suppress(&prepared, &result, &detail).await;
+                self.complete(&job, "bounced").await
             }
             DeliveryStatus::Failed => {
                 tracing::error!(message_id = job.message_id, %detail, "delivery refused locally");
-                self.record_event(job.message_id, "email.failed", &detail);
-                self.settle_status(&prepared, "failed");
-                self.complete(&job, "local failure")
+                self.record_event(job.message_id, "email.failed", &detail)
+                    .await;
+                self.settle_status(&prepared, "failed").await;
+                self.complete(&job, "local failure").await
             }
         }
     }
@@ -546,7 +639,7 @@ impl QueueWorker {
     /// delivery reports an empty domain name and is skipped by the store, because a
     /// smarthost is not domain-scoped — recording it would make the retry believe
     /// there is nothing left to send.
-    fn record_delivered_domains(&self, job: &ClaimedJob, result: &DeliveryResult) {
+    async fn record_delivered_domains(&self, job: &ClaimedJob, result: &DeliveryResult) {
         let domains: Vec<String> = result
             .groups
             .iter()
@@ -557,35 +650,75 @@ impl QueueWorker {
         if domains.is_empty() {
             return;
         }
-        if let Err(error) = self
-            .store
-            .queue_mark_domains_delivered(&job.claim_token, &domains)
-        {
-            // Losing this write is not fatal for *this* attempt, but it is exactly
-            // what causes duplicate mail on the next one, so it is an error line.
+        self.mark_domains_delivered(job, &domains).await;
+    }
+
+    /// Record `domains` as terminal on this job's queue row.
+    ///
+    /// Runs on the blocking pool: `store` is a blocking `rusqlite` handle, and the
+    /// seam's contract (`store::storage`) is that async callers wrap every call in
+    /// `spawn_blocking` — this write takes the queue's write lock and fsyncs
+    /// (`synchronous=FULL`), which a reactor thread may not do (issue #17).
+    ///
+    /// A failure is logged, never fatal: the delivery verdict is what this attempt
+    /// owed, and since local copies carry a deterministic idempotency key a lost
+    /// marking makes the next attempt replay work, not duplicate it (issue #9).
+    async fn mark_domains_delivered(&self, job: &ClaimedJob, domains: &[String]) {
+        let store = Arc::clone(&self.store);
+        let claim_token = job.claim_token.clone();
+        let domains = domains.to_vec();
+        let written = tokio::task::spawn_blocking(move || {
+            store.queue_mark_domains_delivered(&claim_token, &domains)
+        })
+        .await
+        .map_err(|error| SmtpError::Protocol(format!("domain record task failed: {error}")))
+        .and_then(|result| result.map_err(SmtpError::Store));
+        if let Err(error) = written {
+            // Losing this write is not fatal for *this* attempt, but it is what
+            // makes the next attempt redo work it had already finished.
             tracing::error!(
                 %error,
                 message_id = job.message_id,
-                domains = ?domains,
-                "could not record the delivered domains; a retry may duplicate them"
+                "could not record the delivered domains; the next attempt will replay them"
             );
         }
     }
 
     /// Record an event, logging (never failing) when the write fails: the
     /// delivery verdict is more important than its audit trail.
-    fn record_event(&self, message_id: i64, kind: &str, detail: &str) {
-        if let Err(error) = self.store.record_event(message_id, kind, detail) {
+    ///
+    /// Runs on the blocking pool: `store` is a blocking `rusqlite` handle and the
+    /// seam's contract (`store::storage`) is that async callers wrap every call in
+    /// `spawn_blocking`. With `synchronous=FULL` this write fsyncs, which is not
+    /// something a reactor thread may do.
+    async fn record_event(&self, message_id: i64, kind: &str, detail: &str) {
+        let store = Arc::clone(&self.store);
+        let event_kind = kind.to_string();
+        let event_detail = detail.to_string();
+        let written = tokio::task::spawn_blocking(move || {
+            store.record_event(message_id, &event_kind, &event_detail)
+        })
+        .await
+        .map_err(|error| SmtpError::Protocol(format!("event task failed: {error}")))
+        .and_then(|result| result.map_err(SmtpError::Store));
+        if let Err(error) = written {
             tracing::error!(%error, message_id, kind, "could not record delivery event");
         }
     }
 
     /// Mirror the verdict onto the API lifecycle row, when there is one.
-    fn settle_status(&self, prepared: &Prepared, status: &str) {
-        if let Err(error) =
-            self.db
-                .set_email_status(prepared.account_id, &prepared.public_id, status)
-        {
+    async fn settle_status(&self, prepared: &Prepared, status: &str) {
+        let db = Arc::clone(&self.db);
+        let account_id = prepared.account_id;
+        let public_id = prepared.public_id.clone();
+        let status = status.to_string();
+        let written = tokio::task::spawn_blocking(move || {
+            db.set_email_status(account_id, &public_id, &status)
+        })
+        .await
+        .map_err(|error| SmtpError::Protocol(format!("status task failed: {error}")))
+        .and_then(|result| result.map_err(SmtpError::Store));
+        if let Err(error) = written {
             tracing::warn!(
                 %error,
                 public_id = %prepared.public_id,
@@ -601,31 +734,38 @@ impl QueueWorker {
     /// Recipients are taken from the domains the `5xx` actually came from, so a
     /// single bounced address never suppresses a sibling recipient that was
     /// delivered.
-    fn suppress(&self, prepared: &Prepared, result: &DeliveryResult, detail: &str) {
+    async fn suppress(&self, prepared: &Prepared, result: &DeliveryResult, detail: &str) {
         let bounced = result.recipients_with(DeliveryStatus::Bounced);
         if bounced.is_empty() {
             return;
         }
-        if let Err(error) = self.db.insert_suppressions(
-            prepared.account_id,
-            &bounced,
-            &format!("hard bounce: {detail}"),
-            Some("smtp"),
-        ) {
+        let db = Arc::clone(&self.db);
+        let account_id = prepared.account_id;
+        let reason = format!("hard bounce: {detail}");
+        let written = tokio::task::spawn_blocking(move || {
+            db.insert_suppressions(account_id, &bounced, &reason, Some("smtp"))
+        })
+        .await
+        .map_err(|error| SmtpError::Protocol(format!("suppression task failed: {error}")))
+        .and_then(|result| result.map_err(SmtpError::Store));
+        if let Err(error) = written {
             tracing::warn!(%error, "could not record bounces as suppressions");
         }
     }
 
-    fn complete(&self, job: &ClaimedJob, reason: &str) -> Result<()> {
-        self.store
-            .queue_complete(&job.claim_token)
+    async fn complete(&self, job: &ClaimedJob, reason: &str) -> Result<()> {
+        let store = Arc::clone(&self.store);
+        let claim_token = job.claim_token.clone();
+        tokio::task::spawn_blocking(move || store.queue_complete(&claim_token))
+            .await
+            .map_err(|error| SmtpError::Protocol(format!("complete task failed: {error}")))?
             .map_err(|error| {
                 tracing::error!(%error, message_id = job.message_id, reason, "queue_complete rejected");
                 SmtpError::Store(error)
             })
     }
 
-    fn fail(&self, job: &ClaimedJob, reason: &str) -> Result<()> {
+    async fn fail(&self, job: &ClaimedJob, reason: &str) -> Result<()> {
         let backoff = backoff_secs(job.attempts);
         tracing::info!(
             message_id = job.message_id,
@@ -633,8 +773,12 @@ impl QueueWorker {
             backoff_secs = backoff,
             "re-queued for a later attempt"
         );
-        self.store
-            .queue_fail(&job.claim_token, reason, backoff)
+        let store = Arc::clone(&self.store);
+        let claim_token = job.claim_token.clone();
+        let last_error = reason.to_string();
+        tokio::task::spawn_blocking(move || store.queue_fail(&claim_token, &last_error, backoff))
+            .await
+            .map_err(|error| SmtpError::Protocol(format!("fail task failed: {error}")))?
             .map_err(|error| {
                 tracing::error!(%error, message_id = job.message_id, "queue_fail rejected");
                 SmtpError::Store(error)
@@ -834,5 +978,1084 @@ mod tests {
         assert_eq!(config.lease_secs, 300);
         assert_eq!(config.poll_interval, Duration::from_secs(5));
         assert!(config.worker_id.starts_with("pigeon-smtp-"));
+    }
+
+    // ------------------------------------------------- issue #4 (orphan reclaim)
+
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Mutex;
+
+    use pigeon_api::db::NewEmail;
+
+    /// An MX source that counts lookups, so a test can prove the worker never
+    /// reached the network for a job it dead-lettered on reclaim.
+    struct CountingMxSource {
+        lookups: Arc<AtomicUsize>,
+    }
+
+    impl crate::dns::MxSource for CountingMxSource {
+        fn mx_records<'a>(
+            &'a self,
+            _domain: &'a str,
+        ) -> crate::dns::LookupFuture<'a, Vec<crate::dns::MxRecord>> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    /// Queue one outbound message exactly as the API does (sealed body + email
+    /// row), so `prepare` would succeed if the worker ever got that far.
+    fn queue_outbound(store: &SqliteStorage, db: &ApiDb, master_key: &MasterKey) -> i64 {
+        let from = EmailAddress::parse("dana@example.com").expect("from");
+        let to_addrs = vec![EmailAddress::parse("carol@example.net").expect("to")];
+        let account_id = store.create_account(&from).expect("account");
+        let message_id = store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{account_id}:message:{message_id}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let wrapped_key = master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
+        let mime = format!(
+            "From: {from}\r\nTo: {}\r\nSubject: orphan\r\nDate: Fri, 06 Nov 2026 00:00:00 +0000\r\nMessage-ID: <eml_{message_id}@example.com>\r\nMIME-Version: 1.0\r\n\r\nbody\r\n",
+            to_addrs[0]
+        );
+        let sealed_body =
+            pigeon_crypto::seal_content(&content_key, mime.as_bytes(), aad.as_bytes())
+                .expect("seal body");
+        store
+            .insert_message(
+                store::NewMessage {
+                    account_id,
+                    direction: pigeon_core::Direction::Out,
+                    from_addr: from,
+                    to_addrs: to_addrs.clone(),
+                    subject: "orphan".to_string(),
+                    sealed_body,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                message_id,
+            )
+            .expect("insert message");
+        db.insert_email(&NewEmail {
+            account_id,
+            message_id,
+            public_id: pigeon_api::ids::gen(pigeon_api::ids::EML),
+            status: "queued".to_string(),
+            to_addrs: to_addrs.iter().map(ToString::to_string).collect(),
+            cc_addrs: Vec::new(),
+            tags: Vec::new(),
+            sandbox: false,
+            e2e: "tls_only".to_string(),
+            wrapped_key,
+        })
+        .expect("insert email row");
+        store.queue_enqueue(message_id, 0).expect("queue");
+        message_id
+    }
+
+    #[tokio::test]
+    async fn a_reclaimed_final_attempt_is_dead_lettered_without_a_delivery() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = Arc::new(SqliteStorage::open(&path).expect("store"));
+        let db = Arc::new(ApiDb::open(&path).expect("api db"));
+        let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+        let message_id = queue_outbound(&store, &db, &master_key);
+
+        // A worker that died holding the **final** attempt: every attempt spent,
+        // the claim token belongs to a process that no longer exists, and the
+        // lease has long expired.
+        let conn = rusqlite::Connection::open(&path).expect("open db");
+        conn.execute(
+            "UPDATE queue
+                SET attempts = max_attempts,
+                    claim_token = 'orphaned',
+                    claimed_by = 'dead-worker',
+                    claimed_at = unixepoch() - 99999
+              WHERE message_id = ?1",
+            [message_id],
+        )
+        .expect("orphan the job");
+        drop(conn);
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let client = OutboundSmtpClient::new(
+            crate::dns::MxResolver::new(CountingMxSource {
+                lookups: Arc::clone(&lookups),
+            }),
+            crate::DeliveryConfig {
+                timeout: Duration::from_secs(5),
+                ..crate::DeliveryConfig::default()
+            },
+        );
+        let worker = QueueWorker::new(
+            Arc::clone(&store),
+            Arc::clone(&db),
+            Arc::clone(&master_key),
+            Arc::new(client),
+            Arc::new(StoreDkimKeys::new(
+                Arc::clone(&store),
+                Arc::clone(&master_key),
+            )),
+            WorkerConfig {
+                worker_id: "fresh-worker".to_string(),
+                poll_interval: Duration::from_millis(10),
+                ..WorkerConfig::default()
+            },
+        );
+
+        assert_eq!(
+            worker.drain(1).await.expect("drain"),
+            1,
+            "the reclaimed orphan must be settled, not skipped"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            0,
+            "an orphan is dead-lettered on reclaim, without a delivery attempt"
+        );
+        let dead = store.list_dead(10).expect("dead letters");
+        assert_eq!(
+            dead.len(),
+            1,
+            "the orphan must be visible to the operator: {dead:?}"
+        );
+        assert_eq!(dead[0].message_id, message_id);
+        assert!(
+            dead[0]
+                .last_error
+                .contains("died holding the final attempt"),
+            "the dead letter must name the situation: {:?}",
+            dead[0].last_error
+        );
+        // Mirroring today's final-failure path: `queue_fail` after a real
+        // delivery failure records `email.deferred`, and this is the same
+        // terminal transition.
+        let events = store.list_events(message_id).expect("events");
+        assert!(
+            events
+                .iter()
+                .any(|(kind, detail, _)| kind == "email.deferred"
+                    && detail.contains("died holding the final attempt")),
+            "the dead letter records the same event a real final failure does: {events:?}"
+        );
+    }
+
+    // ------------------------------- issue #9 (a local-delivery retry is idempotent)
+
+    /// Queue one outbound message whose recipients are **accounts of this
+    /// deployment**, so the worker takes the local-delivery path and never opens
+    /// an SMTP connection. Same shape as the API's accept path.
+    fn queue_local_outbound(
+        store: &SqliteStorage,
+        db: &ApiDb,
+        master_key: &MasterKey,
+        to_addrs: &[EmailAddress],
+    ) -> i64 {
+        let from = EmailAddress::parse("dana@example.com").expect("from");
+        let account_id = store.create_account(&from).expect("account");
+        let message_id = store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{account_id}:message:{message_id}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let wrapped_key = master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
+        let mime = format!(
+            "From: {from}\r\nTo: {}\r\nSubject: local\r\nDate: Fri, 06 Nov 2026 00:00:00 +0000\r\nMessage-ID: <eml_{message_id}@example.com>\r\nMIME-Version: 1.0\r\n\r\nbody\r\n",
+            to_addrs
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        let sealed_body =
+            pigeon_crypto::seal_content(&content_key, mime.as_bytes(), aad.as_bytes())
+                .expect("seal body");
+        store
+            .insert_message(
+                store::NewMessage {
+                    account_id,
+                    direction: pigeon_core::Direction::Out,
+                    from_addr: from,
+                    to_addrs: to_addrs.to_vec(),
+                    subject: "local".to_string(),
+                    sealed_body,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                message_id,
+            )
+            .expect("insert message");
+        db.insert_email(&NewEmail {
+            account_id,
+            message_id,
+            public_id: pigeon_api::ids::gen(pigeon_api::ids::EML),
+            status: "queued".to_string(),
+            to_addrs: to_addrs.iter().map(ToString::to_string).collect(),
+            cc_addrs: Vec::new(),
+            tags: Vec::new(),
+            sandbox: false,
+            e2e: "tls_only".to_string(),
+            wrapped_key,
+        })
+        .expect("insert email row");
+        store.queue_enqueue(message_id, 0).expect("queue");
+        message_id
+    }
+
+    /// A worker whose MX source must never be consulted: every recipient in these
+    /// tests is hosted here, so a lookup would mean the local-delivery split broke.
+    fn local_worker(
+        store: &Arc<SqliteStorage>,
+        db: &Arc<ApiDb>,
+        master_key: &Arc<MasterKey>,
+    ) -> (QueueWorker, Arc<AtomicUsize>) {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let client = OutboundSmtpClient::new(
+            crate::dns::MxResolver::new(CountingMxSource {
+                lookups: Arc::clone(&lookups),
+            }),
+            crate::DeliveryConfig {
+                timeout: Duration::from_secs(5),
+                ..crate::DeliveryConfig::default()
+            },
+        );
+        let worker = QueueWorker::new(
+            Arc::clone(store),
+            Arc::clone(db),
+            Arc::clone(master_key),
+            Arc::new(client),
+            Arc::new(StoreDkimKeys::new(
+                Arc::clone(store),
+                Arc::clone(master_key),
+            )),
+            WorkerConfig {
+                worker_id: "local-worker".to_string(),
+                poll_interval: Duration::from_millis(10),
+                ..WorkerConfig::default()
+            },
+        );
+        (worker, lookups)
+    }
+
+    /// Make `table` reject the inserts `when` selects.
+    ///
+    /// A trigger, not a test-only knob: the failure the code under test sees is a
+    /// real `SQLITE_CONSTRAINT` from the real database, indistinguishable from a
+    /// full disk or a lock that outlived the busy timeout.
+    fn inject_failure(path: &std::path::Path, table: &str, when: &str) {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        conn.execute_batch(&format!(
+            "CREATE TRIGGER injected_failure_{table} BEFORE INSERT ON {table}\n\
+             WHEN {when}\n\
+             BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;"
+        ))
+        .expect("create injection trigger");
+    }
+
+    /// Clear the fault, the way a freed disk or a released lock would.
+    fn clear_failure(path: &std::path::Path, table: &str) {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        conn.execute_batch(&format!("DROP TRIGGER injected_failure_{table}"))
+            .expect("drop injection trigger");
+    }
+
+    /// Expire the claim on `message_id`'s queue row, so the next `drain` reclaims
+    /// the job exactly as it would after a worker died mid-delivery.
+    fn expire_claim(path: &std::path::Path, message_id: i64) {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        conn.execute(
+            "UPDATE queue SET claimed_at = unixepoch() - 99999 WHERE message_id = ?1",
+            [message_id],
+        )
+        .expect("expire claim");
+    }
+
+    /// `(account_id, delivered_for, copies)` for every stored local copy, read
+    /// from the table: exactly-once is a row count, not a return value.
+    fn local_copy_counts(path: &std::path::Path) -> Vec<(i64, String, i64)> {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        let mut statement = conn
+            .prepare(
+                "SELECT account_id, COALESCE(delivered_for, '-'), COUNT(*)\n\
+                   FROM messages WHERE direction = 'in'\n\
+                  GROUP BY 1, 2 ORDER BY 1, 2",
+            )
+            .expect("prepare copy counts");
+        let counts = statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))
+            .expect("query copy counts")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("read copy counts");
+        counts
+    }
+
+    /// Whether the job still has a queue row (a settled job has none).
+    fn queue_row_exists(path: &std::path::Path, message_id: i64) -> bool {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        let count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM queue WHERE message_id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .expect("count queue rows");
+        count > 0
+    }
+
+    /// Domains the queue row already records as delivered.
+    fn delivered_domains(path: &std::path::Path, message_id: i64) -> Vec<String> {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        let raw: Option<String> = conn
+            .query_row(
+                "SELECT delivered_domains FROM queue WHERE message_id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .expect("read delivered domains");
+        raw.map(|value| serde_json::from_str::<Vec<String>>(&value).expect("decode domains"))
+            .unwrap_or_default()
+    }
+
+    /// One local copy per `(account, delivered_for)` group, and no more, after a
+    /// mid-batch failure, a lease expiry and a retry (issue #9).
+    ///
+    /// The two recipients are on **different** hosted domains, so the first
+    /// group's domain is finished before the second group fails: the retry must
+    /// find it already recorded and leave it alone.
+    #[tokio::test]
+    async fn a_retry_after_a_mid_batch_failure_stores_every_group_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = Arc::new(SqliteStorage::open(&path).expect("store"));
+        let db = Arc::new(ApiDb::open(&path).expect("api db"));
+        let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+
+        // Account ids decide the group order (the write loop walks them
+        // ascending), so Alice is written first and Bob second.
+        let alice = store
+            .create_account(&EmailAddress::parse("alice@example.com").expect("addr"))
+            .expect("alice");
+        let bob = store
+            .create_account(&EmailAddress::parse("bob@example.net").expect("addr"))
+            .expect("bob");
+        let job = queue_local_outbound(
+            &store,
+            &db,
+            &master_key,
+            &[
+                EmailAddress::parse("alice@example.com").expect("addr"),
+                EmailAddress::parse("bob@example.net").expect("addr"),
+            ],
+        );
+
+        inject_failure(
+            &path,
+            "messages",
+            &format!("NEW.account_id = {bob} AND NEW.direction = 'in'"),
+        );
+        let (worker, lookups) = local_worker(&store, &db, &master_key);
+        let error = worker
+            .drain(1)
+            .await
+            .expect_err("a mid-batch storage failure must surface as a failed attempt");
+        assert!(
+            error.to_string().contains("injected storage failure"),
+            "the injected failure must be the cause: {error}"
+        );
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1)],
+            "the group that was written must survive, the one that failed must not exist"
+        );
+        assert_eq!(
+            delivered_domains(&path, job),
+            vec!["example.com".to_string()],
+            "a finished domain is terminal as soon as its last group is written: the \
+             retry must not have to revisit it"
+        );
+
+        // The fault clears; the claim expires (the worker died mid-delivery); the
+        // job comes back for a second attempt.
+        clear_failure(&path, "messages");
+        expire_claim(&path, job);
+        assert_eq!(worker.drain(1).await.expect("retry settles"), 1);
+
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1), (bob, "-".to_string(), 1)],
+            "after a retry every (account, delivered_for) group exists exactly once"
+        );
+        assert!(
+            !queue_row_exists(&path, job),
+            "the retry stored the missing group, so the job is settled and its queue row is gone"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            0,
+            "every recipient is hosted here: the worker must not open a connection"
+        );
+    }
+
+    /// The same, for a failure **inside** a group: the sealed message row exists
+    /// but its lifecycle row does not, so the retry re-runs the group's writes.
+    /// Both recipients share one hosted domain, which is what makes the
+    /// per-group idempotency key — not the domain record — the thing that has to
+    /// hold (issue #9).
+    #[tokio::test]
+    async fn a_retry_after_a_mid_group_failure_stores_the_group_once() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = Arc::new(SqliteStorage::open(&path).expect("store"));
+        let db = Arc::new(ApiDb::open(&path).expect("api db"));
+        let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+
+        let alice = store
+            .create_account(&EmailAddress::parse("alice@example.com").expect("addr"))
+            .expect("alice");
+        let bob = store
+            .create_account(&EmailAddress::parse("bob@example.com").expect("addr"))
+            .expect("bob");
+        let job = queue_local_outbound(
+            &store,
+            &db,
+            &master_key,
+            &[
+                EmailAddress::parse("alice@example.com").expect("addr"),
+                EmailAddress::parse("bob@example.com").expect("addr"),
+            ],
+        );
+
+        // Bob's lifecycle row cannot be written: his sealed message row is already
+        // committed when this fails, the half-written group the key must close.
+        inject_failure(&path, "api_messages", &format!("NEW.account_id = {bob}"));
+        let (worker, _lookups) = local_worker(&store, &db, &master_key);
+        worker
+            .drain(1)
+            .await
+            .expect_err("a mid-group storage failure must surface as a failed attempt");
+
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1), (bob, "-".to_string(), 1)],
+            "Bob's message row is committed even though his group failed"
+        );
+        assert!(
+            delivered_domains(&path, job).is_empty(),
+            "example.com still owes Bob his copy, so it must stay outstanding"
+        );
+
+        clear_failure(&path, "api_messages");
+        expire_claim(&path, job);
+        assert_eq!(worker.drain(1).await.expect("retry settles"), 1);
+
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1), (bob, "-".to_string(), 1)],
+            "the replayed group must resolve to the row already stored, never a second copy"
+        );
+        let conn = rusqlite::Connection::open(&path).expect("open db");
+        let lifecycle: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM api_messages WHERE account_id = ?1",
+                [bob],
+                |row| row.get(0),
+            )
+            .expect("count lifecycle rows");
+        assert_eq!(
+            lifecycle, 1,
+            "the retry must complete Bob's half-written group, not fail on it again"
+        );
+        assert!(
+            !queue_row_exists(&path, job),
+            "the retry completed the half-written group, so the job is settled"
+        );
+
+        // The completed copy must be *readable*: the wrapped content key and the
+        // sealed body have to agree on the row id. Completing the half-written
+        // group by keeping the earlier attempt's body while storing this attempt's
+        // key would leave a message nobody can open.
+        let copy_id: i64 = conn
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND direction = 'in'",
+                [bob],
+                |row| row.get(0),
+            )
+            .expect("bob's copy");
+        let stored = db
+            .message_by_public_id(
+                bob,
+                &pigeon_api::ids::derived(pigeon_api::ids::MSG, copy_id),
+            )
+            .expect("load the copy")
+            .expect("the copy has a lifecycle row");
+        let aad = format!("account:{bob}:message:{copy_id}");
+        let content_key = master_key
+            .unwrap_content_key(&stored.wrapped_key.expect("wrapped key"), aad.as_bytes())
+            .expect("the wrapped key belongs to this row");
+        let body = pigeon_crypto::open_content(&content_key, &stored.sealed_body, aad.as_bytes())
+            .expect("the sealed body opens with the stored key");
+        assert!(
+            String::from_utf8_lossy(&body).contains("Subject: local"),
+            "the retried copy must be the delivered message"
+        );
+    }
+
+    // ------------------------ issue #4 (the orphan gate's boundary, not one below it)
+
+    /// An MX source that answers with one loopback exchanger, counting lookups.
+    ///
+    /// Whether that exchanger is listening is the test's choice: a closed port makes
+    /// an attempt fail fast, while a [`FakeMx`] on the resolver's test port makes it
+    /// answer — either way the lookup counter proves the worker got that far.
+    struct UnreachableMxSource {
+        lookups: Arc<AtomicUsize>,
+    }
+
+    impl crate::dns::MxSource for UnreachableMxSource {
+        fn mx_records<'a>(
+            &'a self,
+            _domain: &'a str,
+        ) -> crate::dns::LookupFuture<'a, Vec<crate::dns::MxRecord>> {
+            self.lookups.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(vec![crate::dns::MxRecord::new(0, "127.0.0.1")]) })
+        }
+    }
+
+    /// A loopback port with nothing listening: a connection attempt is refused
+    /// immediately, so a failing delivery fails fast instead of waiting out the
+    /// delivery timeout.
+    fn closed_loopback_port() -> u16 {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a loopback port");
+        let port = listener.local_addr().expect("local addr").port();
+        drop(listener);
+        port
+    }
+
+    /// Make a queued job due now. A failed attempt re-arms `run_after` with the
+    /// backoff schedule (30s for the first), which a test must not sleep through.
+    fn make_due(path: &std::path::Path, message_id: i64) {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        conn.execute(
+            "UPDATE queue SET run_after = 0 WHERE message_id = ?1",
+            [message_id],
+        )
+        .expect("make the job due");
+    }
+
+    /// The attempt budget is exactly `max_attempts` real deliveries.
+    ///
+    /// `queue_claim` increments `attempts` and `RETURNING` reports the
+    /// **post-increment** value, so a healthy job claimed for its final permitted
+    /// attempt comes back with `attempts == max_attempts`. Only a reclaim of an
+    /// expired claim taken at the maximum overspends to `max_attempts + 1`. The
+    /// orphan gate therefore has to be `attempts > max_attempts`: with `>=` every
+    /// job loses its last attempt to a false "worker died holding the final
+    /// attempt" dead letter, without ever reaching the transport.
+    #[tokio::test]
+    async fn the_final_permitted_attempt_still_reaches_the_transport() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = Arc::new(SqliteStorage::open(&path).expect("store"));
+        let db = Arc::new(ApiDb::open(&path).expect("api db"));
+        let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+        let message_id = queue_outbound(&store, &db, &master_key);
+
+        let max_attempts: i64 = {
+            let conn = rusqlite::Connection::open(&path).expect("open db");
+            conn.query_row(
+                "SELECT max_attempts FROM queue WHERE message_id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .expect("read the attempt budget")
+        };
+        assert!(
+            max_attempts >= 2,
+            "the boundary only means something with more than one attempt: {max_attempts}"
+        );
+
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let client = OutboundSmtpClient::new(
+            crate::dns::MxResolver::new(UnreachableMxSource {
+                lookups: Arc::clone(&lookups),
+            })
+            .with_test_port(closed_loopback_port()),
+            crate::DeliveryConfig {
+                timeout: Duration::from_secs(5),
+                ..crate::DeliveryConfig::default()
+            },
+        );
+        let worker = QueueWorker::new(
+            Arc::clone(&store),
+            Arc::clone(&db),
+            Arc::clone(&master_key),
+            Arc::new(client),
+            Arc::new(StoreDkimKeys::new(
+                Arc::clone(&store),
+                Arc::clone(&master_key),
+            )),
+            WorkerConfig {
+                worker_id: "final-attempt-worker".to_string(),
+                poll_interval: Duration::from_millis(10),
+                ..WorkerConfig::default()
+            },
+        );
+
+        for attempt in 1..=max_attempts {
+            let before = lookups.load(Ordering::SeqCst);
+            assert_eq!(
+                worker
+                    .drain(1)
+                    .await
+                    .expect("a deferred attempt is settled by queue_fail"),
+                1,
+                "attempt {attempt} of {max_attempts} must be claimed and settled"
+            );
+            assert_eq!(
+                lookups.load(Ordering::SeqCst),
+                before + 1,
+                "attempt {attempt} of {max_attempts} must reach the transport: a job with budget \
+                 left is delivered, never dead-lettered in advance"
+            );
+            let events = store.list_events(message_id).expect("events");
+            assert!(
+                events
+                    .iter()
+                    .all(|(_, detail, _)| !detail.contains("died holding the final attempt")),
+                "attempt {attempt} of {max_attempts} is a live attempt, not an orphan reclaim: \
+                 {events:?}"
+            );
+            if attempt < max_attempts {
+                assert!(
+                    store.list_dead(10).expect("dead letters").is_empty(),
+                    "attempt {attempt} of {max_attempts} still has budget left: nothing may be \
+                     dead-lettered yet"
+                );
+                make_due(&path, message_id);
+            }
+        }
+
+        // The last permitted failure is the ordinary terminal one: `queue_fail`
+        // flips the row to `dead` because the attempt budget is now spent.
+        let dead = store.list_dead(10).expect("dead letters");
+        assert_eq!(
+            dead.len(),
+            1,
+            "the spent job is dead-lettered exactly once: {dead:?}"
+        );
+        assert_eq!(dead[0].message_id, message_id);
+        assert_eq!(
+            dead[0].attempts, max_attempts,
+            "the dead letter records the budget the job actually spent"
+        );
+        assert!(
+            !dead[0]
+                .last_error
+                .contains("died holding the final attempt"),
+            "the terminal failure is the delivery verdict, not the orphan message: {:?}",
+            dead[0].last_error
+        );
+        let deferred = store
+            .list_events(message_id)
+            .expect("events")
+            .iter()
+            .filter(|(kind, _, _)| kind == "email.deferred")
+            .count();
+        assert_eq!(
+            deferred,
+            usize::try_from(max_attempts).expect("attempt count fits"),
+            "every attempt, the last included, recorded the ordinary deferral"
+        );
+    }
+
+    // ------------- issue #9 (a domain is terminal only once every owed copy is written)
+
+    /// A domain that hosts an account **and** discards its catch-all recipients is
+    /// not terminal until the account's copy is written.
+    ///
+    /// Resolution is per recipient: `alice@example.com` is a mailbox, so a sealed
+    /// copy is owed, while `bob@example.com` falls through to the domain's
+    /// `discard` catch-all. Marking the domain delivered as soon as the discard
+    /// resolves — before the copy exists — makes the retry filter the whole domain
+    /// out, and Alice's copy is lost for good.
+    #[tokio::test]
+    async fn a_mixed_hosted_and_discarded_domain_loses_no_copy_on_a_retry() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = Arc::new(SqliteStorage::open(&path).expect("store"));
+        let db = Arc::new(ApiDb::open(&path).expect("api db"));
+        let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+
+        let alice = store
+            .create_account(&EmailAddress::parse("alice@example.com").expect("addr"))
+            .expect("alice");
+        // `bob@example.com` is nobody's mailbox and no alias holds it, so it falls
+        // through to the domain's catch-all: accepted and deliberately dropped.
+        store
+            .set_catchall("example.com", pigeon_core::types::CatchallAction::Discard)
+            .expect("discard rule");
+        let job = queue_local_outbound(
+            &store,
+            &db,
+            &master_key,
+            &[
+                EmailAddress::parse("alice@example.com").expect("addr"),
+                EmailAddress::parse("bob@example.com").expect("addr"),
+            ],
+        );
+
+        // The first attempt cannot write the copy: a real `SQLITE_CONSTRAINT` from
+        // the real database, in the middle of the batch.
+        inject_failure(&path, "messages", "NEW.direction = 'in'");
+        let (worker, lookups) = local_worker(&store, &db, &master_key);
+        worker
+            .drain(1)
+            .await
+            .expect_err("an unwritable local copy must surface as a failed attempt");
+        assert!(
+            local_copy_counts(&path).is_empty(),
+            "the failed attempt stored nothing: {:?}",
+            local_copy_counts(&path)
+        );
+
+        // The fault clears; the claim expires (the worker died mid-delivery); the
+        // job comes back for a second attempt.
+        clear_failure(&path, "messages");
+        expire_claim(&path, job);
+        assert_eq!(worker.drain(1).await.expect("the retry settles"), 1);
+
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1)],
+            "the retry must write Alice's copy: the domain still owed it, so the discard of \
+             bob@example.com could not make it terminal"
+        );
+        assert!(
+            !queue_row_exists(&path, job),
+            "the retry wrote the copy the domain owed, so the job is settled"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            0,
+            "every recipient is hosted here: the worker must not open a connection"
+        );
+
+        // The copy has to be *openable*: the wrapped content key and the sealed
+        // body must agree on the row id.
+        let conn = rusqlite::Connection::open(&path).expect("open db");
+        let copy_id: i64 = conn
+            .query_row(
+                "SELECT id FROM messages WHERE account_id = ?1 AND direction = 'in'",
+                [alice],
+                |row| row.get(0),
+            )
+            .expect("alice's copy");
+        let stored = db
+            .message_by_public_id(
+                alice,
+                &pigeon_api::ids::derived(pigeon_api::ids::MSG, copy_id),
+            )
+            .expect("load the copy")
+            .expect("the copy has a lifecycle row");
+        let aad = format!("account:{alice}:message:{copy_id}");
+        let content_key = master_key
+            .unwrap_content_key(&stored.wrapped_key.expect("wrapped key"), aad.as_bytes())
+            .expect("the wrapped key belongs to this row");
+        let body = pigeon_crypto::open_content(&content_key, &stored.sealed_body, aad.as_bytes())
+            .expect("the sealed body opens with the stored key");
+        assert!(
+            String::from_utf8_lossy(&body).contains("Subject: local"),
+            "the retried copy must be the delivered message"
+        );
+    }
+
+    // ------------ issue #35 (a domain that owes a remote delivery is never locally terminal)
+
+    /// A fake mail exchanger for one recipient domain.
+    ///
+    /// It speaks just enough ESMTP for [`OutboundSmtpClient`] to complete a
+    /// transaction, records the envelope recipients of every **accepted** message,
+    /// and can temporarily fail (`451` after `DATA`) its first `defer_first`
+    /// transactions — the "deferred now, accepted on the retry" shape the retry has
+    /// to survive. It deliberately does not advertise `STARTTLS`, so the client is
+    /// configured for opportunistic delivery.
+    struct FakeMx {
+        port: u16,
+        accepted: Arc<Mutex<Vec<Vec<String>>>>,
+        handle: tokio::task::JoinHandle<()>,
+    }
+
+    impl FakeMx {
+        async fn start(defer_first: usize) -> Self {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind fake mx");
+            let port = listener.local_addr().expect("fake mx address").port();
+            let accepted = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&accepted);
+            // A mutex, not an atomic: the decrement is a read-modify-write and one
+            // short critical section per connection costs nothing.
+            let pending = Arc::new(Mutex::new(defer_first));
+            let handle = tokio::spawn(async move {
+                loop {
+                    let Ok((stream, _peer)) = listener.accept().await else {
+                        return;
+                    };
+                    let sink = Arc::clone(&sink);
+                    let pending = Arc::clone(&pending);
+                    tokio::spawn(async move {
+                        let defer_this = {
+                            let mut left = pending.lock().expect("lock");
+                            if *left > 0 {
+                                *left -= 1;
+                                true
+                            } else {
+                                false
+                            }
+                        };
+                        serve_fake_session(stream, sink, defer_this).await;
+                    });
+                }
+            });
+            Self {
+                port,
+                accepted,
+                handle,
+            }
+        }
+
+        /// Number of messages accepted.
+        fn count(&self) -> usize {
+            self.accepted.lock().expect("lock").len()
+        }
+
+        /// The envelope recipients of every accepted transaction, in arrival order.
+        fn recipient_sets(&self) -> Vec<Vec<String>> {
+            self.accepted.lock().expect("lock").clone()
+        }
+    }
+
+    impl Drop for FakeMx {
+        fn drop(&mut self) {
+            self.handle.abort();
+        }
+    }
+
+    async fn serve_fake_session(
+        stream: tokio::net::TcpStream,
+        accepted: Arc<Mutex<Vec<Vec<String>>>>,
+        defer_data: bool,
+    ) {
+        use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+
+        let (read_half, mut write_half) = stream.into_split();
+        let mut reader = BufReader::new(read_half);
+        if write_half
+            .write_all(b"220 fake-mx.test ESMTP\r\n")
+            .await
+            .is_err()
+        {
+            return;
+        }
+        let mut recipients: Vec<String> = Vec::new();
+        let mut line = String::new();
+        loop {
+            line.clear();
+            match reader.read_line(&mut line).await {
+                Ok(0) | Err(_) => return,
+                Ok(_) => {}
+            }
+            let command = line.trim_end().to_string();
+            let verb = command
+                .split_once(' ')
+                .map(|(verb, _)| verb)
+                .unwrap_or(command.as_str())
+                .to_ascii_uppercase();
+            let response: String = match verb.as_str() {
+                "EHLO" => String::from("250-fake-mx.test greets you\r\n250 8BITMIME\r\n"),
+                "HELO" | "NOOP" | "MAIL" => "250 2.0.0 Ok\r\n".to_string(),
+                "RCPT" => {
+                    recipients.push(
+                        command
+                            .split_once(':')
+                            .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                            .unwrap_or_default(),
+                    );
+                    "250 2.0.0 Ok\r\n".to_string()
+                }
+                // A temporary failure at the end of the transaction: the peer must
+                // retry later, not bounce.
+                "DATA" if defer_data => "451 4.3.2 try again later\r\n".to_string(),
+                "DATA" => {
+                    if write_half.write_all(b"354 go ahead\r\n").await.is_err() {
+                        return;
+                    }
+                    loop {
+                        let mut data_line = String::new();
+                        match reader.read_line(&mut data_line).await {
+                            Ok(0) | Err(_) => return,
+                            Ok(_) => {}
+                        }
+                        if data_line == ".\r\n" || data_line == ".\n" {
+                            break;
+                        }
+                    }
+                    accepted.lock().expect("lock").push(recipients.clone());
+                    "250 2.0.0 Ok: queued as fake\r\n".to_string()
+                }
+                "QUIT" => {
+                    let _ = write_half.write_all(b"221 2.0.0 Bye\r\n").await;
+                    return;
+                }
+                _ => "500 5.5.2 unrecognized\r\n".to_string(),
+            };
+            if write_half.write_all(response.as_bytes()).await.is_err() {
+                return;
+            }
+        }
+    }
+
+    /// A domain that owes a **remote** delivery is never settled by its local copy
+    /// (issue #35).
+    ///
+    /// Resolution is per recipient, so one domain can mix a hosted recipient (a
+    /// sealed copy is owed) with an unknown one (it belongs in the remote MX flow).
+    /// Marking the domain terminal when its last local copy is written removed it
+    /// from the next attempt's domain-scoped retry filter: the unknown recipient was
+    /// never offered again and the job completed as `email.sent` while it had never
+    /// been delivered. The domain is now terminal only through its SMTP verdict, and
+    /// the retry replays the copies idempotently instead of duplicating them.
+    #[tokio::test]
+    async fn a_mixed_hosted_and_remote_domain_settles_only_after_the_remote_verdict() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = Arc::new(SqliteStorage::open(&path).expect("store"));
+        let db = Arc::new(ApiDb::open(&path).expect("api db"));
+        let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+
+        // One domain, two verdicts: `alice@mixed.test` is a mailbox here, so a sealed
+        // copy is owed; `carol@mixed.test` is nobody's mailbox, no alias holds it and
+        // the domain has **no** catch-all rule, so it is not local.
+        let alice = store
+            .create_account(&EmailAddress::parse("alice@mixed.test").expect("addr"))
+            .expect("alice");
+        let job = queue_local_outbound(
+            &store,
+            &db,
+            &master_key,
+            &[
+                EmailAddress::parse("alice@mixed.test").expect("addr"),
+                EmailAddress::parse("carol@mixed.test").expect("addr"),
+            ],
+        );
+
+        // The remote exchanger defers its first transaction and accepts afterwards,
+        // like a peer that is briefly too busy.
+        let mx = FakeMx::start(1).await;
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let client = OutboundSmtpClient::new(
+            crate::dns::MxResolver::new(UnreachableMxSource {
+                lookups: Arc::clone(&lookups),
+            })
+            .with_test_port(mx.port),
+            crate::DeliveryConfig {
+                starttls: pigeon_core::StartTlsMode::Opportunistic,
+                timeout: Duration::from_secs(5),
+                ..crate::DeliveryConfig::default()
+            },
+        );
+        let worker = QueueWorker::new(
+            Arc::clone(&store),
+            Arc::clone(&db),
+            Arc::clone(&master_key),
+            Arc::new(client),
+            Arc::new(StoreDkimKeys::new(
+                Arc::clone(&store),
+                Arc::clone(&master_key),
+            )),
+            WorkerConfig {
+                worker_id: "mixed-domain-worker".to_string(),
+                poll_interval: Duration::from_millis(10),
+                ..WorkerConfig::default()
+            },
+        );
+
+        // --- attempt 1: the copy is written, the remote transaction defers ------
+        assert_eq!(
+            worker
+                .drain(1)
+                .await
+                .expect("a deferred attempt is settled by queue_fail"),
+            1
+        );
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1)],
+            "alice's copy is written exactly once by the first attempt"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            1,
+            "the remote recipient's domain was resolved and attempted"
+        );
+        assert_eq!(mx.count(), 0, "the deferred transaction stored nothing");
+        assert!(
+            delivered_domains(&path, job).is_empty(),
+            "mixed.test still owes a remote delivery, so it is not terminal: {:?}",
+            delivered_domains(&path, job)
+        );
+        assert!(
+            queue_row_exists(&path, job),
+            "the deferred remote recipient keeps the job queued"
+        );
+        let events = store.list_events(job).expect("events");
+        assert!(
+            !events.iter().any(|(kind, _, _)| kind == "email.sent"),
+            "the job must not be reported sent while carol@mixed.test was never \
+             delivered: {events:?}"
+        );
+
+        // --- attempt 2: the remote transaction succeeds -------------------------
+        make_due(&path, job);
+        assert_eq!(worker.drain(1).await.expect("the retry settles"), 1);
+        assert_eq!(
+            mx.count(),
+            1,
+            "the retry delivered to the remote recipient: {:?}",
+            mx.recipient_sets()
+        );
+        assert_eq!(
+            mx.recipient_sets(),
+            vec![vec!["carol@mixed.test".to_string()]],
+            "only the remote recipient crosses the wire"
+        );
+        assert_eq!(
+            lookups.load(Ordering::SeqCst),
+            2,
+            "the retry re-attempted the domain's remote delivery"
+        );
+        assert_eq!(
+            local_copy_counts(&path),
+            vec![(alice, "-".to_string(), 1)],
+            "the replayed copy must not duplicate alice's mail"
+        );
+        assert!(
+            !queue_row_exists(&path, job),
+            "the copy and the remote delivery are both done: the job is settled"
+        );
+        let conn = rusqlite::Connection::open(&path).expect("open db");
+        let status: String = conn
+            .query_row(
+                "SELECT status FROM api_messages WHERE message_id = ?1",
+                [job],
+                |row| row.get(0),
+            )
+            .expect("lifecycle status");
+        assert_eq!(
+            status, "sent",
+            "the settled job is reported as sent only once both deliveries happened"
+        );
     }
 }

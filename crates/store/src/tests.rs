@@ -18,9 +18,10 @@ use pigeon_crypto::{
 use rusqlite::params;
 use tempfile::TempDir;
 
-use crate::storage::{list_folder_sql, QUEUE_CLAIM_SQL};
+use crate::storage::{list_folder_after_sql, list_folder_sql, QUEUE_CLAIM_SQL};
 use crate::{
-    DeadJob, NewDraft, NewMessage, SqliteStorage, Storage, StoreError, MAX_PAGE_LIMIT, MIGRATIONS,
+    DeadJob, FolderCursor, NewDraft, NewMessage, SqliteStorage, Storage, StoreError,
+    MAX_PAGE_LIMIT, MIGRATIONS,
 };
 
 /// One content key for the whole suite: the store never handles keys, so the
@@ -859,6 +860,39 @@ fn list_folder_uses_the_folder_index() {
     );
 }
 
+/// The export's keyset page must cost the same as the listing it replaced: one
+/// index range on `idx_messages_folder_created`, no table scan and no sort
+/// (issue #12).
+#[test]
+fn list_folder_after_uses_the_folder_index() {
+    let fixture = fixture();
+    let conn = fixture.storage.raw_conn();
+    let mut stmt = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {}", list_folder_after_sql()))
+        .unwrap();
+    let plan: Vec<String> = stmt
+        .query_map(
+            params![1_i64, "inbox", "2026-11-30 10:00:00", 10_i64, 10_i64],
+            |row| row.get::<_, String>(3),
+        )
+        .unwrap()
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .unwrap();
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_messages_folder_created")),
+        "the keyset page must use idx_messages_folder_created: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("SCAN messages")),
+        "the keyset page must not scan the messages table: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "the index must supply the ORDER BY, not a sort: {plan:?}"
+    );
+}
+
 #[test]
 fn received_messages_start_in_the_inbox_unread() {
     let fixture = fixture();
@@ -1051,6 +1085,148 @@ fn list_folder_filters_and_pages_per_folder() {
             .unwrap()
             .len(),
         3
+    );
+}
+
+/// Issue #12: a folder backup pages through the folder while rows are being
+/// deleted underneath it (the trash purge every six hours, a user cleaning up).
+/// OFFSET pagination over that mutating set silently **skips** messages: deleting
+/// a row the backup already archived shifts every later page one position left.
+#[test]
+fn folder_paging_does_not_skip_rows_when_one_is_deleted_between_pages() {
+    let fixture = fixture();
+    let account_id = new_account(&fixture.storage);
+    // Ten rows with distinct creation times, so the order is total and the
+    // expectation does not depend on the id tie-break.
+    let ids: Vec<i64> = (0..10)
+        .map(|_| seed_message(&fixture.storage, account_id))
+        .collect();
+    {
+        let conn = fixture.storage.raw_conn();
+        for (index, id) in ids.iter().enumerate() {
+            conn.execute(
+                "UPDATE messages SET created_at = ?2 WHERE id = ?1",
+                rusqlite::params![id, format!("2026-11-30 10:00:{index:02}")],
+            )
+            .expect("craft created_at");
+        }
+    }
+
+    // Page 1: newest first.
+    let page1 = fixture
+        .storage
+        .list_folder(account_id, MessageFolder::Inbox, 4, 0)
+        .unwrap();
+    assert_eq!(
+        page1.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![ids[9], ids[8], ids[7], ids[6]],
+        "newest first"
+    );
+
+    // The purge deletes a row the backup already streamed, i.e. one from page 1.
+    fixture.storage.delete_message(ids[9]).unwrap();
+
+    // What the old OFFSET page 2 returns: it skips ids[5], because deleting a row
+    // of page 1 shifted the whole listing one position left. This is the silent
+    // data loss the issue reports.
+    let offset_page2: Vec<i64> = fixture
+        .storage
+        .list_folder(account_id, MessageFolder::Inbox, 4, 4)
+        .unwrap()
+        .iter()
+        .map(|row| row.id)
+        .collect();
+    assert_eq!(
+        offset_page2,
+        vec![ids[4], ids[3], ids[2], ids[1]],
+        "OFFSET pagination skips a message that was in the folder the whole time"
+    );
+
+    // What the export does instead: continue after the last row it archived.
+    let cursor = FolderCursor::after(page1.last().expect("page 1 has rows"));
+    let page2 = fixture
+        .storage
+        .list_folder_after(account_id, MessageFolder::Inbox, 4, Some(&cursor))
+        .unwrap();
+    assert_eq!(
+        page2.iter().map(|row| row.id).collect::<Vec<_>>(),
+        vec![ids[5], ids[4], ids[3], ids[2]],
+        "the second page must continue after the last archived row: no message may be skipped"
+    );
+
+    // Paging on to the end (as the export does) yields exactly the surviving set:
+    // nothing skipped, nothing duplicated.
+    let mut seen: Vec<i64> = page1
+        .iter()
+        .map(|row| row.id)
+        .chain(page2.iter().map(|row| row.id))
+        .collect();
+    let mut next = Some(FolderCursor::after(page2.last().expect("page 2 has rows")));
+    while let Some(current) = next.take() {
+        let page = fixture
+            .storage
+            .list_folder_after(account_id, MessageFolder::Inbox, 4, Some(&current))
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        seen.extend(page.iter().map(|row| row.id));
+        next = Some(FolderCursor::after(page.last().expect("non-empty page")));
+    }
+    seen.sort_unstable();
+    let surviving: Vec<i64> = ids.iter().copied().filter(|id| *id != ids[9]).collect();
+    assert!(
+        surviving.iter().all(|id| seen.contains(id)),
+        "every message that was in the folder for the whole export must be archived: {seen:?}"
+    );
+    let mut deduped = seen.clone();
+    deduped.dedup();
+    assert_eq!(deduped, seen, "no message may be archived twice: {seen:?}");
+    assert_eq!(
+        seen.len(),
+        surviving.len() + 1,
+        "the archive holds every surviving message plus the one deleted after it was archived"
+    );
+}
+
+/// The tie-break: rows written in the same second share a `created_at`, so the
+/// cursor must be `(created_at, id)` — an id-only or created_at-only cursor would
+/// loop or skip.
+#[test]
+fn folder_paging_by_cursor_breaks_ties_on_id() {
+    let fixture = fixture();
+    let account_id = new_account(&fixture.storage);
+    let ids: Vec<i64> = (0..7)
+        .map(|_| seed_message(&fixture.storage, account_id))
+        .collect();
+    {
+        let conn = fixture.storage.raw_conn();
+        conn.execute(
+            "UPDATE messages SET created_at = '2026-11-30 10:00:00' WHERE account_id = ?1",
+            rusqlite::params![account_id],
+        )
+        .expect("one timestamp for every row");
+    }
+
+    let mut seen: Vec<i64> = Vec::new();
+    let mut cursor: Option<FolderCursor> = None;
+    loop {
+        let page = fixture
+            .storage
+            .list_folder_after(account_id, MessageFolder::Inbox, 3, cursor.as_ref())
+            .unwrap();
+        if page.is_empty() {
+            break;
+        }
+        seen.extend(page.iter().map(|row| row.id));
+        cursor = Some(FolderCursor::after(page.last().expect("non-empty page")));
+    }
+
+    let mut expected = ids.clone();
+    expected.reverse();
+    assert_eq!(
+        seen, expected,
+        "paging with a cursor must return every row once, newest id first"
     );
 }
 
@@ -1829,6 +2005,87 @@ fn queue_stale_lease_can_be_reclaimed() {
         .queue_fail(&claimed.claim_token, "late failure", 0)
         .unwrap_err();
     assert!(matches!(err, StoreError::QueueClaim(_)), "got {err}");
+}
+
+#[test]
+fn queue_reclaims_a_crashed_final_attempt_and_dead_letters_it() {
+    let fixture = fixture();
+    let account_id = new_account(&fixture.storage);
+    let message_id = seed_message(&fixture.storage, account_id);
+    let job_id = fixture.storage.queue_enqueue(message_id, 0).unwrap();
+    let max_attempts: i64 = fixture
+        .storage
+        .raw_conn()
+        .query_row(
+            "SELECT max_attempts FROM queue WHERE id = ?1",
+            [job_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+
+    // A worker that died holding its **final** attempt: the row has spent every
+    // attempt it had, its claim token belongs to a process that no longer
+    // exists, and the lease has long expired. Written straight to the row so the
+    // test does not sleep through a lease.
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE queue
+                SET attempts = max_attempts,
+                    claim_token = 'orphaned',
+                    claimed_by = 'dead-worker',
+                    claimed_at = unixepoch() - 99999
+              WHERE id = ?1",
+            [job_id],
+        )
+        .unwrap();
+
+    // Lease expiry is the queue's crash recovery, so the orphan must come back:
+    // without that reclaim no live worker can dead-letter it, because
+    // `queue_fail` — the only writer of `status = 'dead'` — needs a live token.
+    let reclaimed = fixture
+        .storage
+        .queue_claim("fresh-worker", 300)
+        .unwrap()
+        .expect("an expired claim at max_attempts must be reclaimable");
+    assert_eq!(reclaimed.id, job_id);
+    assert_eq!(reclaimed.max_attempts, max_attempts);
+    assert_eq!(
+        reclaimed.attempts,
+        max_attempts + 1,
+        "the reclaim is one more attempt, so the row overspends its budget"
+    );
+    assert!(
+        reclaimed.attempts >= reclaimed.max_attempts,
+        "the reclaim carries no delivery budget left, which is how the worker \
+         recognises an orphan and dead-letters it instead of delivering"
+    );
+
+    // Dead-lettering is the only terminal state left for a spent job, and it must
+    // be visible in the operator's replay list.
+    let reason = "worker died holding the final attempt; dead-lettered on reclaim";
+    fixture
+        .storage
+        .queue_fail(&reclaimed.claim_token, reason, 0)
+        .unwrap();
+    assert_eq!(
+        fixture.storage.list_dead(10).unwrap(),
+        vec![DeadJob {
+            message_id,
+            last_error: reason.to_string(),
+            attempts: max_attempts + 1,
+        }],
+        "a crashed final attempt must end in the dead-letter list, never in limbo"
+    );
+    assert!(
+        fixture
+            .storage
+            .queue_claim("fresh-worker", 300)
+            .unwrap()
+            .is_none(),
+        "a dead-lettered job is never claimable again"
+    );
 }
 
 #[test]

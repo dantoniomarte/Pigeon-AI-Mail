@@ -1860,6 +1860,17 @@ async fn export_folder_walks_past_the_first_page() {
             "Content-Type: text/plain\r\nSubject: page walk\r\n\r\nbody\r\n",
         );
     }
+    // Every row written in the same second, so the export's cursor has to break
+    // the tie on the row id: a `created_at`-only cursor would stop after the first
+    // page and silently truncate the archive (issue #12).
+    {
+        let conn = raw_connection(&app.path);
+        conn.execute(
+            "UPDATE messages SET created_at = '2026-11-30 10:00:00' WHERE account_id = ?1",
+            [app.account_id],
+        )
+        .expect("one timestamp for every row");
+    }
     let mbox = app
         .get("/v1/messages/export?folder=inbox", Some(&app.full_key))
         .await;
@@ -4783,4 +4794,140 @@ async fn sent_email_reads_back_its_body_with_sealed_false() {
         response.body["body_html"],
         "<h2>Sent copy</h2><p>render me</p>"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Issue #10: a send that fails after its lifecycle row leaves nothing stranded
+// ---------------------------------------------------------------------------
+
+/// Count rows straight from the database: the assertion is about what is
+/// committed, not about what a handler returned.
+fn row_count(path: &Path, sql: &str) -> i64 {
+    let conn = raw_connection(path);
+    conn.query_row(sql, [], |row| row.get(0)).expect(sql)
+}
+
+/// Make every insert into `table` that `when` selects fail, the way a full disk
+/// or a lock beyond the busy timeout would.
+///
+/// A trigger instead of a test-only knob: the handler sees a real
+/// `SQLITE_CONSTRAINT` from the real database it writes to.
+fn inject_failure(path: &Path, table: &str, when: Option<&str>) {
+    let conn = raw_connection(path);
+    let condition = when.map(|when| format!("WHEN {when} ")).unwrap_or_default();
+    conn.execute_batch(&format!(
+        "CREATE TRIGGER injected_failure_{table} BEFORE INSERT ON {table} \
+         {condition}BEGIN SELECT RAISE(ABORT, 'injected storage failure'); END;"
+    ))
+    .expect("create injection trigger");
+}
+
+/// Clear the fault, the way a freed disk or a released lock would.
+fn clear_failure(path: &Path, table: &str) {
+    let conn = raw_connection(path);
+    conn.execute_batch(&format!("DROP TRIGGER injected_failure_{table}"))
+        .expect("drop injection trigger");
+}
+
+#[tokio::test]
+async fn a_failed_enqueue_strands_nothing_and_the_retry_is_accepted() {
+    let app = TestApp::new();
+    let mut body = valid_send();
+    body["idempotency_key"] = json!("stranded-by-enqueue");
+
+    // The queue write is the last of the three, so the message row and its
+    // lifecycle row are already committed when this fails. Nothing writes to
+    // `queue` in a fresh database except the send path.
+    inject_failure(&app.path, "queue", None);
+
+    let failed = app
+        .post("/v1/emails", Some(&app.full_key), body.clone())
+        .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "the enqueue failure is the client's error to retry: {:?}",
+        failed.body
+    );
+
+    // No ghost: the lifecycle row that would read `queued` forever is gone, and
+    // so is the message row it belonged to (and the queue row that never landed).
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM api_messages"),
+        0,
+        "a failed send must not leave a lifecycle row behind"
+    );
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM messages"),
+        0,
+        "the message row of a failed send must be rolled back too"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+
+    clear_failure(&app.path, "queue");
+
+    // The idempotency key now resolves to nothing, so the standard client remedy
+    // — retry with the same key — is accepted instead of refused with 409.
+    let retried = app
+        .post("/v1/emails", Some(&app.full_key), body.clone())
+        .await;
+    assert_eq!(
+        retried.status,
+        StatusCode::ACCEPTED,
+        "the retry of a rolled-back send must be accepted: {:?}",
+        retried.body
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 1);
+
+    // A send that *did* enqueue keeps the documented replay answer: only rows
+    // that are genuinely tracked are protected from a second copy.
+    let replay = app.post("/v1/emails", Some(&app.full_key), body).await;
+    replay.assert_problem(StatusCode::CONFLICT, "idempotent-replay");
+    assert_eq!(replay.body["id"], retried.body["id"]);
+}
+
+#[tokio::test]
+async fn a_failed_attachment_write_rolls_back_the_whole_send() {
+    let app = TestApp::new();
+    let mut body = valid_send();
+    body["idempotency_key"] = json!("stranded-by-attachment");
+    body["attachments"] = json!([
+        {"filename": "first.bin", "content": "aGVsbG8="},
+        {"filename": "second.bin", "content": "aGVsbG8="},
+        {"filename": "third.bin", "content": "aGVsbG8="},
+    ]);
+
+    // The third attachment is the one that fails: two rows are already written,
+    // which is the partial state a naive retry would inherit.
+    inject_failure(&app.path, "attachments", Some("NEW.filename = 'third.bin'"));
+
+    let failed = app
+        .post("/v1/emails", Some(&app.full_key), body.clone())
+        .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{:?}",
+        failed.body
+    );
+
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM attachments"),
+        0,
+        "the attachments written before the failure must not survive"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM api_messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+
+    clear_failure(&app.path, "attachments");
+
+    let retried = app.post("/v1/emails", Some(&app.full_key), body).await;
+    assert_eq!(
+        retried.status,
+        StatusCode::ACCEPTED,
+        "the retry must start clean: {:?}",
+        retried.body
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 3);
 }

@@ -16,8 +16,8 @@ pub use error::{Result, StoreError};
 pub use migrations::MIGRATIONS;
 pub use storage::{
     AliasAssignmentRow, CatchallAssignmentRow, CatchallRuleRow, ClaimedJob, DeadJob, DraftRow,
-    InvitationRow, MessageRow, NewDraft, NewMessage, OrgAccountRow, OrgRow, PgpKeyRow,
-    PgpPeerKeyRow, SenderAliasRow, SessionRow, SqliteStorage, Storage, TemplateRow,
+    FolderCursor, InvitationRow, MessageRow, NewDraft, NewMessage, OrgAccountRow, OrgRow,
+    PgpKeyRow, PgpPeerKeyRow, SenderAliasRow, SessionRow, SqliteStorage, Storage, TemplateRow,
     TotpEnrollmentRow, INVITATION_TTL_SECS, MAX_INVITATION_SCAN, MAX_LEASE_SECS, MAX_PAGE_LIMIT,
     MAX_SESSION_TTL_SECS, MAX_TRASH_RETENTION_DAYS,
 };

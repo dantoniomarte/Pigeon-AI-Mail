@@ -10,7 +10,7 @@
 //! shifted. Both callers now share this module: one resolver, one storage
 //! path, one behavior.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use pigeon_api::db::ApiDb;
 use pigeon_api::handlers::wkd::INBOUND_E2E;
@@ -152,6 +152,41 @@ pub(crate) struct LocalCopy {
     pub recipient: EmailAddress,
 }
 
+/// The message being delivered locally: the envelope sender, the trace fragment
+/// the `email.received` event carries, and the exact bytes to seal.
+pub(crate) struct LocalDocument<'a> {
+    pub from: &'a EmailAddress,
+    pub origin: &'a str,
+    pub bytes: &'a [u8],
+}
+
+/// What makes a local-delivery **retry** idempotent, and where the per-domain
+/// terminal record is written.
+///
+/// Present only on the worker path: the inbound server has no queue row and no
+/// retry, so it stores each copy under a fresh id (a duplicate SMTP delivery is
+/// still a second message, exactly as before).
+pub(crate) struct LocalRetry<'a> {
+    /// The queue job's message id. It is stable across every attempt of one
+    /// delivery, which is what lets a replayed group resolve to the row an
+    /// earlier attempt already wrote (issue #9).
+    pub job_message_id: i64,
+    /// The live claim token: the domains this delivery finishes are recorded on
+    /// its queue row, so the next attempt targets only what is outstanding.
+    pub claim_token: &'a str,
+    /// The distinct domains that still owe a **remote** delivery in this job.
+    ///
+    /// Resolution is per recipient, so one domain can hold a hosted recipient
+    /// (a sealed copy is owed) *and* an unknown one (it goes to the remote MX
+    /// flow). Such a mixed domain is not locally terminal: marking it here would
+    /// let the next attempt's domain-scoped retry filter drop the remote
+    /// recipient and settle the job as `email.sent` while it was never delivered
+    /// (issue #35). Only the SMTP verdict path marks these domains; a retry
+    /// re-runs the copies, which replay under their idempotency key instead of
+    /// duplicating (issue #9).
+    pub remote_domains: &'a BTreeSet<String>,
+}
+
 /// Seal and store one inbound copy per `(account, delivered_for)` group —
 /// the exact storage path the inbound server uses: the `messages` row, the
 /// `api_messages` row the API read path opens bodies from, and the
@@ -159,16 +194,37 @@ pub(crate) struct LocalCopy {
 /// and marker share one sealed body; the body is the document verbatim (for
 /// the worker: the prepared, DKIM-signed MIME, the same bytes a remote MX
 /// would have received). Returns the stored message ids in group order.
+///
+/// **A retried delivery writes each group exactly once.** Every group carries a
+/// deterministic idempotency key derived from `retry`
+/// (`local:<job>:<account>:<marker>`), and `Storage::insert_message` resolves a
+/// replayed key to the row already stored instead of inserting a second copy, so
+/// a group an earlier attempt finished is recognised and left alone. A group the
+/// earlier attempt only *half* wrote (message row committed, lifecycle row not)
+/// is discarded and written again — that body is sealed under a row id whose
+/// content key never reached `api_messages`, so it could never be opened.
+/// Each domain is marked terminal on the queue row as soon as its **last** group
+/// is written, so a retry normally does not even revisit a finished domain. That
+/// marking is per domain, not per group: the retry filter is domain-scoped, so
+/// marking a domain while one of its recipients is still unwritten would silently
+/// drop that recipient. A domain is locally terminal only when it owes **no**
+/// remote delivery in this job ([`LocalRetry::remote_domains`]): a mixed domain
+/// settles through its SMTP verdict, and its copies are replayed idempotently on
+/// a retry (issue #35).
 pub(crate) fn store_local_copies(
     store: &SqliteStorage,
     db: &ApiDb,
     master_key: &MasterKey,
-    from: EmailAddress,
-    origin: &str,
-    document: &[u8],
+    document: LocalDocument<'_>,
     copies: &[LocalCopy],
+    retry: Option<&LocalRetry<'_>>,
 ) -> Result<Vec<i64>> {
-    let parsed = parse_message(document);
+    let LocalDocument {
+        from,
+        origin,
+        bytes,
+    } = document;
+    let parsed = parse_message(bytes);
     let subject = decode_rfc2047(parsed.header("Subject").unwrap_or_default());
 
     let mut per_account: BTreeMap<(i64, Option<String>), Vec<&LocalCopy>> = BTreeMap::new();
@@ -179,43 +235,98 @@ pub(crate) fn store_local_copies(
             .push(copy);
     }
 
+    // How many groups each hosted domain still owes. A domain becomes terminal
+    // when this reaches zero, i.e. when its last recipient is stored.
+    let mut pending: BTreeMap<String, usize> = BTreeMap::new();
+    for group in per_account.values() {
+        for domain in group_domains(group) {
+            *pending.entry(domain).or_insert(0) += 1;
+        }
+    }
+
     let mut stored_ids = Vec::new();
     for ((account_id, delivered_for), group) in per_account {
         let via = group[0].via;
         let recipients: Vec<EmailAddress> =
             group.iter().map(|copy| copy.recipient.clone()).collect();
-        let message_id = store.reserve_message_id()?;
-        let message_aad = format!("account:{account_id}:message:{message_id}");
-        let content_key = pigeon_crypto::generate_content_key();
-        let wrapped_key = master_key
-            .wrap_content_key(&content_key, message_aad.as_bytes())
-            .map_err(store::StoreError::from)?;
-        let sealed_body =
-            pigeon_crypto::seal_content(&content_key, document, message_aad.as_bytes())
-                .map_err(store::StoreError::from)?;
-        store
-            .insert_message(
-                NewMessage {
-                    account_id,
-                    direction: Direction::In,
-                    from_addr: from.clone(),
-                    to_addrs: recipients.clone(),
-                    subject: subject.clone(),
-                    sealed_body,
-                    idempotency_key: None,
-                    delivered_for,
-                },
-                message_id,
+        // Deterministic per `(job, account, marker)`: a retry of the same job
+        // presents the same key for the same group, so the insert replays instead
+        // of writing a second copy.
+        let idempotency_key = retry.map(|retry| {
+            format!(
+                "local:{}:{}:{}",
+                retry.job_message_id,
+                account_id,
+                delivered_for.as_deref().unwrap_or("-")
             )
-            .map_err(SmtpError::from)?;
+        });
+        let mut copy = insert_sealed_copy(
+            store,
+            master_key,
+            account_id,
+            from,
+            &recipients,
+            &subject,
+            bytes,
+            idempotency_key.clone(),
+            delivered_for.clone(),
+        )?;
+        if copy.wrapped_key.is_none() {
+            // The key replayed: an earlier attempt of this job already wrote this
+            // group's message row.
+            if db
+                .email_status_and_folder_for_message(copy.message_id)
+                .map_err(SmtpError::from)?
+                .is_some()
+            {
+                // The group is complete: message row and lifecycle row are both
+                // there, so a retry writes nothing for it and cannot duplicate it.
+                // (The `email.received` event is written after the lifecycle row;
+                // an attempt that died in between leaves the group complete and
+                // that audit line missing, which is the cheaper loss.)
+                stored_ids.push(copy.message_id);
+                mark_finished_domains(store, retry, &mut pending, &group);
+                continue;
+            }
+            // Half-written: the message row landed, the lifecycle row that holds
+            // the wrapped content key did not. That body is sealed under *its* id
+            // and its content key is gone, so the copy can never be opened — drop
+            // it and write the group again (the key is free once the row is gone).
+            store
+                .delete_message(copy.message_id)
+                .map_err(SmtpError::from)?;
+            copy = insert_sealed_copy(
+                store,
+                master_key,
+                account_id,
+                from,
+                &recipients,
+                &subject,
+                bytes,
+                idempotency_key,
+                delivered_for,
+            )?;
+            if copy.wrapped_key.is_none() {
+                return Err(SmtpError::Protocol(format!(
+                    "local copy for account {account_id} replayed twice: the group cannot be \
+                     completed without duplicating it"
+                )));
+            }
+        }
+        let Some(wrapped_key) = copy.wrapped_key else {
+            unreachable!("both branches above guarantee a fresh insert");
+        };
+        let stored_id = copy.message_id;
 
         // The wrapped content key lives in `api_messages` (the API's read path
         // opens bodies from there). Without this row the body would be
-        // unrecoverable, so a failure here is a failure of the whole copy.
-        db.insert_email(&pigeon_api::db::NewEmail {
+        // unrecoverable, so a failure here is a failure of the whole copy. Written
+        // *if absent*: the group is fresh by construction here, and the tolerant
+        // form keeps a concurrent completion from failing the attempt.
+        db.insert_email_if_absent(&pigeon_api::db::NewEmail {
             account_id,
-            message_id,
-            public_id: pigeon_api::ids::derived(pigeon_api::ids::MSG, message_id),
+            message_id: stored_id,
+            public_id: pigeon_api::ids::derived(pigeon_api::ids::MSG, stored_id),
             status: "received".to_string(),
             to_addrs: recipients.iter().map(ToString::to_string).collect(),
             cc_addrs: Vec::new(),
@@ -236,13 +347,132 @@ pub(crate) fn store_local_copies(
             None => String::new(),
         };
         store.record_event(
-            message_id,
+            stored_id,
             "email.received",
             &format!("from={from} {origin}{via}{delivered}"),
         )?;
-        stored_ids.push(message_id);
+        stored_ids.push(stored_id);
+        mark_finished_domains(store, retry, &mut pending, &group);
     }
     Ok(stored_ids)
+}
+
+/// One stored copy: the row id that now holds the body, and the content key to
+/// store for it.
+struct SealedCopy {
+    message_id: i64,
+    /// `Some` when this call wrote the row. `None` means the idempotency key
+    /// replayed an existing row: the body on disk was sealed under **that** row's
+    /// id by the attempt that wrote it, and its content key belongs to that
+    /// attempt, not to this one.
+    wrapped_key: Option<Vec<u8>>,
+}
+
+/// Reserve an id, seal `document` under it and insert the message row.
+#[allow(clippy::too_many_arguments)]
+fn insert_sealed_copy(
+    store: &SqliteStorage,
+    master_key: &MasterKey,
+    account_id: i64,
+    from: &EmailAddress,
+    recipients: &[EmailAddress],
+    subject: &str,
+    document: &[u8],
+    idempotency_key: Option<String>,
+    delivered_for: Option<String>,
+) -> Result<SealedCopy> {
+    // The id is reserved first so the body can be sealed with it as AAD; the row
+    // then either carries that id or does not exist. A replay burns the reserved id
+    // (`AUTOINCREMENT` never reissues it), which is why the *returned* id — not the
+    // reserved one — is what the caller stores.
+    let message_id = store.reserve_message_id()?;
+    let message_aad = format!("account:{account_id}:message:{message_id}");
+    let content_key = pigeon_crypto::generate_content_key();
+    let wrapped_key = master_key
+        .wrap_content_key(&content_key, message_aad.as_bytes())
+        .map_err(store::StoreError::from)?;
+    let sealed_body = pigeon_crypto::seal_content(&content_key, document, message_aad.as_bytes())
+        .map_err(store::StoreError::from)?;
+    let stored_id = store
+        .insert_message(
+            NewMessage {
+                account_id,
+                direction: Direction::In,
+                from_addr: from.clone(),
+                to_addrs: recipients.to_vec(),
+                subject: subject.to_string(),
+                sealed_body,
+                idempotency_key,
+                delivered_for,
+            },
+            message_id,
+        )
+        .map_err(SmtpError::from)?;
+    Ok(SealedCopy {
+        message_id: stored_id,
+        wrapped_key: (stored_id == message_id).then_some(wrapped_key),
+    })
+}
+
+/// Record `group`'s domains as terminal once no group of theirs is left.
+///
+/// Per **domain**, not per group: the retry filter is domain-scoped, so marking a
+/// domain while one of its recipients is still unwritten would silently drop that
+/// recipient. Failing to record it is not fatal for this attempt — the group key
+/// keeps a replay exactly-once — but it is what makes the next attempt redo work,
+/// so it is an error line.
+///
+/// A domain is locally terminal only when it owes **no** remote delivery in this
+/// job, so a domain in [`LocalRetry::remote_domains`] is never pushed to
+/// `finished`, no matter how many of its copies are done (issue #35). Its pending
+/// count still decrements — the count is only the internal "last copy written"
+/// trigger, not the decision — and the domain settles when the SMTP verdict for
+/// its remote recipients arrives. Marking it here instead would remove it from the
+/// next attempt's domain-scoped retry filter, the remote recipients would never be
+/// offered again, and the job would complete as `email.sent` without them.
+fn mark_finished_domains(
+    store: &SqliteStorage,
+    retry: Option<&LocalRetry<'_>>,
+    pending: &mut BTreeMap<String, usize>,
+    group: &[&LocalCopy],
+) {
+    let Some(retry) = retry else {
+        return;
+    };
+    let mut finished: Vec<String> = Vec::new();
+    for domain in group_domains(group) {
+        let remaining = pending
+            .get_mut(&domain)
+            .expect("every group domain was counted before the loop");
+        *remaining -= 1;
+        // A mixed domain (hosted recipients here, remote ones in the same job)
+        // owes a delivery that only the SMTP verdict can settle.
+        if *remaining == 0 && !retry.remote_domains.contains(&domain) {
+            finished.push(domain);
+        }
+    }
+    if finished.is_empty() {
+        return;
+    }
+    if let Err(error) = store.queue_mark_domains_delivered(retry.claim_token, &finished) {
+        tracing::error!(
+            %error,
+            domains = ?finished,
+            "could not record the locally-delivered domains; the next attempt will replay them \
+             (idempotently) instead of skipping them"
+        );
+    }
+}
+
+/// The distinct recipient domains one group writes a copy for.
+fn group_domains(group: &[&LocalCopy]) -> Vec<String> {
+    let mut domains: Vec<String> = group
+        .iter()
+        .map(|copy| copy.recipient.domain().to_string())
+        .collect();
+    domains.sort();
+    domains.dedup();
+    domains
 }
 
 #[cfg(test)]
