@@ -19,6 +19,7 @@
 //! 10. **account settings** — read and set the trash retention window.
 
 use crate::{admin, aliases, aux, domains, mail, org, McpState};
+use pigeon_core::types::MessageFolder;
 use store::Storage;
 
 /// A tool definition (name, description, JSON Schema for input).
@@ -587,6 +588,26 @@ async fn send_email(args: &serde_json::Value, state: &McpState) -> Result<String
 }
 
 async fn list_messages(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
+    // The listing belongs to the acting account, never to a hardcoded row id
+    // (Gitea #45): the row id `1` only *happens* to be the bootstrap account
+    // today, and a listing that ignored the actor would quietly follow the wrong
+    // mailbox the day the actor is no longer account 1.
+    let actor = aux::actor(state)?;
+    // The schema's `folder` enum says `inbox` and the description says inbox, so
+    // the one supported value is honoured and any other value is refused by name
+    // instead of being silently ignored (Gitea #45). A blank value counts as
+    // absent, the shared rule for optional string arguments.
+    let folder = match aux::optional_str(args, "folder") {
+        None => MessageFolder::Inbox,
+        Some(raw) => match MessageFolder::parse(raw) {
+            Some(MessageFolder::Inbox) => MessageFolder::Inbox,
+            _ => {
+                return Err(format!(
+                    "`folder` must be inbox (the only folder this tool lists), got {raw:?}"
+                ))
+            }
+        },
+    };
     let limit = args
         .get("limit")
         .and_then(|l| l.as_u64())
@@ -594,10 +615,12 @@ async fn list_messages(args: &serde_json::Value, state: &McpState) -> Result<Str
         .min(500) as i64;
     let offset = args.get("offset").and_then(|o| o.as_u64()).unwrap_or(0) as i64;
 
+    // One folder of the actor's mailbox: `store.list_messages` spans every
+    // folder (sent, spam, trash included), so an "inbox" listing cannot use it.
     let messages = state
         .store
-        .list_messages(1, limit, offset)
-        .map_err(|e| format!("store error: {e}"))?;
+        .list_folder(actor.account_id, folder, limit, offset)
+        .map_err(|error| aux::store_error("could not list the inbox", error))?;
 
     let items: Vec<serde_json::Value> = messages
         .iter()
@@ -718,11 +741,21 @@ mod tests {
 
     /// A fresh database with the bootstrap account (`DEFAULT_ACCOUNT_ID`).
     fn state() -> (tempfile::TempDir, McpState) {
+        let (dir, state) = empty_state();
+        let account = pigeon_core::EmailAddress::parse("admin@pigeon.local").expect("address");
+        state
+            .store
+            .create_account(&account)
+            .expect("bootstrap account");
+        (dir, state)
+    }
+
+    /// The same database with no accounts at all: the state a deployment is in
+    /// before `pigeon keygen` created the bootstrap account.
+    fn empty_state() -> (tempfile::TempDir, McpState) {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("pigeon.db");
         let store = store::SqliteStorage::open(&path).expect("store");
-        let account = pigeon_core::EmailAddress::parse("admin@pigeon.local").expect("address");
-        store.create_account(&account).expect("bootstrap account");
         let api_db = pigeon_api::db::ApiDb::open(&path).expect("api db");
         let state = McpState {
             store: Arc::new(store),
@@ -731,6 +764,196 @@ mod tests {
             db_path: path,
         };
         (dir, state)
+    }
+
+    /// Store one sealed message for `account_id`. The folder follows the
+    /// direction: `insert_message` files `In` in the inbox and `Out` in `sent`,
+    /// which is exactly the pair a listing has to tell apart.
+    fn insert_message(
+        state: &McpState,
+        account_id: i64,
+        direction: pigeon_core::Direction,
+        subject: &str,
+    ) -> i64 {
+        let reserved = state.store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{account_id}:message:{reserved}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let document = format!("Subject: {subject}\r\n\r\nbody {subject}\r\n");
+        let sealed = pigeon_crypto::seal_content(&content_key, document.as_bytes(), aad.as_bytes())
+            .expect("seal body");
+        state
+            .store
+            .insert_message(
+                store::NewMessage {
+                    account_id,
+                    direction,
+                    from_addr: pigeon_core::EmailAddress::parse("sender@example.net")
+                        .expect("sender"),
+                    to_addrs: vec![
+                        pigeon_core::EmailAddress::parse("admin@pigeon.local").expect("recipient")
+                    ],
+                    subject: subject.to_string(),
+                    sealed_body: sealed,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                reserved,
+            )
+            .expect("insert message");
+        reserved
+    }
+
+    /// The public ids `list_messages` answered with, in the order it answered.
+    fn listed_ids(listed: &str) -> Vec<String> {
+        let listed: serde_json::Value = serde_json::from_str(listed).expect("json");
+        listed["items"]
+            .as_array()
+            .expect("items array")
+            .iter()
+            .map(|item| item["id"].as_str().expect("id").to_string())
+            .collect()
+    }
+
+    /// Gitea #45: `list_messages` is the inbox listing its schema and
+    /// description advertise. Before this it paged `store.list_messages`, which
+    /// spans **every** folder, so an agent asking for the inbox also got its own
+    /// sent mail (and spam, and the trash).
+    #[tokio::test]
+    async fn list_messages_honors_the_inbox_folder() {
+        let (_dir, state) = state();
+        let actor = aux::actor(&state).expect("bootstrap actor");
+        let inbound = insert_message(
+            &state,
+            actor.account_id,
+            pigeon_core::Direction::In,
+            "inbound",
+        );
+        let outbound = insert_message(
+            &state,
+            actor.account_id,
+            pigeon_core::Direction::Out,
+            "outbound",
+        );
+
+        // No `folder` argument: the documented default is the inbox.
+        let listed = dispatch("list_messages", &serde_json::json!({}), &state)
+            .await
+            .expect("list");
+        let ids = listed_ids(&listed);
+        assert_eq!(
+            ids,
+            vec![aux::message_public_id(inbound)],
+            "the listing must be the inbox alone: {listed}"
+        );
+        assert!(
+            !ids.contains(&aux::message_public_id(outbound)),
+            "a sent row must not appear in an inbox listing: {listed}"
+        );
+
+        // The same answer when the caller names the folder explicitly.
+        let explicit = dispatch(
+            "list_messages",
+            &serde_json::json!({ "folder": "inbox" }),
+            &state,
+        )
+        .await
+        .expect("list inbox");
+        assert_eq!(listed_ids(&explicit), ids, "{explicit}");
+    }
+
+    /// Gitea #45: `folder` was declared by the schema and then ignored. It is
+    /// honoured as a validated parameter now: the one folder this tool lists is
+    /// accepted, anything else is refused by name instead of silently returning
+    /// the inbox.
+    #[tokio::test]
+    async fn list_messages_rejects_a_non_inbox_folder() {
+        let (_dir, state) = state();
+        let actor = aux::actor(&state).expect("bootstrap actor");
+        insert_message(
+            &state,
+            actor.account_id,
+            pigeon_core::Direction::In,
+            "inbound",
+        );
+
+        for folder in ["sent", "spam", "trash", "archive"] {
+            let error = dispatch(
+                "list_messages",
+                &serde_json::json!({ "folder": folder }),
+                &state,
+            )
+            .await
+            .expect_err("only the inbox is listable, so this must be refused");
+            assert!(error.contains("folder"), "{folder}: {error}");
+            assert!(
+                error.contains("inbox"),
+                "the refusal must name the one supported value: {folder}: {error}"
+            );
+        }
+
+        // A blank value counts as absent (the shared argument rule), and the
+        // supported value still lists.
+        let blank = dispatch(
+            "list_messages",
+            &serde_json::json!({ "folder": "  " }),
+            &state,
+        )
+        .await
+        .expect("a blank folder is the documented default");
+        assert_eq!(listed_ids(&blank).len(), 1, "{blank}");
+    }
+
+    /// Gitea #45: the listing belongs to the acting account, never to the row id
+    /// `1` that happened to be the bootstrap account. Another account's inbox is
+    /// invisible here.
+    ///
+    /// Honest limit: `aux::actor` loads [`aux::DEFAULT_ACCOUNT_ID`], so the actor
+    /// *is* account 1 in every deployment today and this assertion holds for the
+    /// hardcoded call too. It is the regression guard for the day the actor
+    /// becomes configurable; `list_messages_resolves_the_acting_account` is the
+    /// runtime pin that the resolution actually happens.
+    #[tokio::test]
+    async fn list_messages_scopes_to_the_actor() {
+        let (_dir, state) = state();
+        let actor = aux::actor(&state).expect("bootstrap actor");
+        let mine = insert_message(&state, actor.account_id, pigeon_core::Direction::In, "mine");
+        let other = pigeon_core::EmailAddress::parse("member@example.org").expect("address");
+        let other_id = state.store.create_account(&other).expect("second account");
+        assert_ne!(
+            other_id, actor.account_id,
+            "the second account is not the actor"
+        );
+        let theirs = insert_message(&state, other_id, pigeon_core::Direction::In, "theirs");
+
+        let listed = dispatch("list_messages", &serde_json::json!({}), &state)
+            .await
+            .expect("list");
+        let ids = listed_ids(&listed);
+        assert_eq!(
+            ids,
+            vec![aux::message_public_id(mine)],
+            "the actor's inbox, and nothing else: {listed}"
+        );
+        assert!(
+            !ids.contains(&aux::message_public_id(theirs)),
+            "another account's inbox must never be listed: {listed}"
+        );
+    }
+
+    /// Gitea #45: the account the tools act as is resolved, not assumed. With no
+    /// bootstrap account there is no actor, and the tool says so — the hardcoded
+    /// `list_messages(1, …)` answered an empty page instead, which reads as "your
+    /// inbox is empty" for a database that has no such account at all.
+    #[tokio::test]
+    async fn list_messages_resolves_the_acting_account() {
+        let (_dir, state) = empty_state();
+        let error = dispatch("list_messages", &serde_json::json!({}), &state)
+            .await
+            .expect_err("without the bootstrap account there is no inbox to list");
+        assert!(
+            error.contains("bootstrap account"),
+            "the refusal must explain which account is missing: {error}"
+        );
     }
 
     /// Gitea #28: an agent-created webhook gets the contract secret, and sees it
