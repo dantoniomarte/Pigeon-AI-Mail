@@ -17,4 +17,7 @@ data:
   PIGEON_MASTER_KEY_FILE: "/etc/pigeon/master.key"
   PIGEON_SMTP_OUT_STARTTLS: "required"
   PIGEON_WEBMAIL: "off"
+  # Set to "true" when TLS terminates in front of the API/webmail so session
+  # cookies carry the Secure attribute (docs/DEPLOY.md, "HTTPS in front of the webmail").
+  PIGEON_SESSION_COOKIE_SECURE: "false"
   PIGEON_LOG: "info,json"

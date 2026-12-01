@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
 import { ApiError, EXPORT_RETRY_DELAY_MS, exportSelectionMbox } from './api';
 
@@ -34,15 +34,15 @@ function response(init: {
 }
 
 describe('selection backup runner (Gitea #20)', () => {
-  let createObjectURL: ReturnType<typeof vi.fn>;
-  let anchorClick: ReturnType<typeof vi.fn>;
+  let createObjectURL: Mock<(blob: Blob) => string>;
+  let anchorClick: Mock<() => void>;
 
   beforeEach(() => {
-    createObjectURL = vi.fn(() => 'blob:selection');
+    createObjectURL = vi.fn<(blob: Blob) => string>(() => 'blob:selection');
     Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
     Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
     // jsdom cannot navigate to a blob: URL; the click is what starts a download.
-    anchorClick = vi.fn();
+    anchorClick = vi.fn<() => void>();
     vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(anchorClick);
   });
 

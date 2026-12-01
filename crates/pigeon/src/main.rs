@@ -138,6 +138,9 @@ fn main() {
 
 fn run() -> Result<(), Box<dyn Error>> {
     let config = Config::from_env()?;
+    // The session cookie's `Secure` attribute is process-wide configuration
+    // (Gitea #25): apply it before any command can issue a session.
+    pigeon_api::session::set_secure_cookies(config.session_cookie_secure);
     let api_config = ApiConfig {
         public_ip: std::env::var("PIGEON_PUBLIC_IP")
             .ok()
@@ -214,7 +217,8 @@ async fn serve(config: Config, api_config: ApiConfig) -> Result<(), Box<dyn Erro
                 app = app.fallback_service(
                     axum::Router::new()
                         .fallback_service(serve_dir)
-                        .layer(axum::middleware::from_fn(webmail_cache_headers)),
+                        .layer(axum::middleware::from_fn(webmail_cache_headers))
+                        .layer(axum::middleware::from_fn(webmail_security_headers)),
                 );
                 tracing::info!(webmail_dir = %dir, "webmail UI enabled");
             }
@@ -608,6 +612,59 @@ async fn shutdown_signal() {
     }
 }
 
+/// Baseline security headers stamped on every webmail response (Gitea #25).
+///
+/// The SPA is the privileged surface — permanent delete, the `pk_` API key in
+/// `localStorage` — so it gets the standard set even though the API itself
+/// answers JSON: `nosniff` stops MIME confusion on served assets, `DENY` +
+/// `frame-ancestors 'none'` stop clickjacking, `no-referrer` keeps mailbox URLs
+/// out of third-party logs.
+///
+/// # Why the CSP allows inline script and inline style
+///
+/// Both allowances are deliberate, not leftovers:
+///
+/// * The **reader** renders message bodies in a sandboxed iframe (`srcdoc`, no
+///   `allow-same-origin`) whose document INHERITS this policy, and that document
+///   ships an inline height-report script plus theme-adapted `<style>` blocks.
+///   Dropping `'unsafe-inline'` would break auto-sizing and dark mode for every
+///   message. The frame's own stricter `default-src 'none'` meta still applies
+///   on top, so this policy is a floor, not the only line of defence.
+/// * `img-src *` is required by the reader's opt-in remote-image feature, which
+///   loads sender images through the inherited policy; the frame's meta policy
+///   (`default-src 'none'`) is what actually blocks them until the user opts in.
+/// * `data:`/`blob:` cover inline images and the client-side mbox/EML downloads.
+const WEBMAIL_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+style-src 'self' 'unsafe-inline'; img-src * data: blob:; connect-src 'self'; \
+font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
+frame-ancestors 'none'";
+
+/// Stamp [`WEBMAIL_CSP`] and the companion headers on a webmail response.
+async fn webmail_security_headers(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut response = next.run(request).await;
+    let headers = response.headers_mut();
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(WEBMAIL_CSP),
+    );
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    response
+}
+
 /// Cache headers for the webmail fallback: `no-store` on the entry point and
 /// any non-hashed file, long-lived immutability on hashed `/assets/*` — a
 /// stale cached index.html keeps serving an old bundle after every deploy.
@@ -713,7 +770,60 @@ mod tests {
     }
 
     #[test]
-    fn api_responses_never_carry_webmail_cache_headers() {
+    fn webmail_security_headers_cover_assets_the_entry_point_and_errors() {
+        use axum::{http::StatusCode, routing::get};
+        use tower::ServiceExt;
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        // The production shape: the cache and security layers sit together on
+        // the webmail fallback, so a response can never get one without the
+        // other.
+        let app = axum::Router::new()
+            .route("/assets/index-abc.js", get(|| async { "js" }))
+            .route("/", get(|| async { "html" }))
+            .layer(axum::middleware::from_fn(webmail_cache_headers))
+            .layer(axum::middleware::from_fn(webmail_security_headers));
+
+        let expected: [(&str, &str); 4] = [
+            ("content-security-policy", WEBMAIL_CSP),
+            ("x-content-type-options", "nosniff"),
+            ("x-frame-options", "DENY"),
+            ("referrer-policy", "no-referrer"),
+        ];
+
+        runtime.block_on(async move {
+            for (uri, status) in [
+                ("/assets/index-abc.js", StatusCode::OK),
+                ("/", StatusCode::OK),
+                // Errors are served by the same layer and must carry the set too.
+                ("/assets/missing.js", StatusCode::NOT_FOUND),
+            ] {
+                let response = app
+                    .clone()
+                    .oneshot(
+                        axum::http::Request::builder()
+                            .uri(uri)
+                            .body(axum::body::Body::empty())
+                            .expect("request"),
+                    )
+                    .await
+                    .expect("webmail response");
+                assert_eq!(response.status(), status, "{uri}");
+                for (name, value) in expected {
+                    assert_eq!(
+                        response.headers().get(name).map(|v| v.to_str().unwrap()),
+                        Some(value),
+                        "{name} missing or wrong on {uri}"
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn api_responses_never_carry_webmail_headers() {
         use axum::{http::StatusCode, routing::get};
         use tower::ServiceExt;
         let runtime = tokio::runtime::Builder::new_current_thread()
@@ -732,7 +842,8 @@ mod tests {
             .fallback_service(
                 axum::Router::new()
                     .route("/", get(|| async { "html" }))
-                    .layer(axum::middleware::from_fn(webmail_cache_headers)),
+                    .layer(axum::middleware::from_fn(webmail_cache_headers))
+                    .layer(axum::middleware::from_fn(webmail_security_headers)),
             );
         runtime.block_on(async move {
             let api = app
@@ -752,6 +863,19 @@ mod tests {
                     .is_none(),
                 "API responses must not be stamped by the webmail middleware"
             );
+            // The security set is scoped to the webmail layer for the same
+            // reason: an API JSON response must not inherit the SPA's policy.
+            for name in [
+                "content-security-policy",
+                "x-content-type-options",
+                "x-frame-options",
+                "referrer-policy",
+            ] {
+                assert!(
+                    api.headers().get(name).is_none(),
+                    "{name} must not be stamped on API responses"
+                );
+            }
             let index = app
                 .oneshot(
                     axum::http::Request::builder()

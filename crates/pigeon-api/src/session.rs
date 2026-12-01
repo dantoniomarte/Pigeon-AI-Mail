@@ -26,6 +26,8 @@
 //! greater than the stored one. Recovery codes are single-use for the same
 //! reason — the hash is removed from the list when it matches.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use axum::http::{header, HeaderMap};
 use base64::Engine;
 use pigeon_crypto::{MasterKey, Totp};
@@ -58,6 +60,28 @@ pub const TOTP_WINDOW: u32 = 1;
 /// profile).
 pub const TOTP_STEP_SECS: u64 = 30;
 
+/// Whether the session cookie carries the `Secure` attribute
+/// (`PIGEON_SESSION_COOKIE_SECURE`, default `false`).
+///
+/// Process-wide because the `Set-Cookie` header is built by [`IssuedSession`]
+/// with no request state in hand; the binary applies the 12-factor value once at
+/// startup with [`set_secure_cookies`]. Off by default so a self-hosted v0.1 on
+/// plain-HTTP localhost keeps working (Gitea #25).
+static SECURE_COOKIE: AtomicBool = AtomicBool::new(false);
+
+/// Apply `PIGEON_SESSION_COOKIE_SECURE` for this process.
+///
+/// Called once by the binary at startup; tests call it directly. Idempotent, so
+/// a later call simply replaces the value.
+pub fn set_secure_cookies(secure: bool) {
+    SECURE_COOKIE.store(secure, Ordering::Relaxed);
+}
+
+/// True when session cookies are marked `Secure` for this process.
+pub fn secure_cookies() -> bool {
+    SECURE_COOKIE.load(Ordering::Relaxed)
+}
+
 /// A freshly minted session, with the plaintext token that must now be set as a
 /// cookie and never stored.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -74,13 +98,16 @@ impl IssuedSession {
     /// The `Set-Cookie` header value for this session.
     ///
     /// `HttpOnly` keeps it away from page scripts, `SameSite=Strict` makes a
-    /// cross-site form post unable to ride the cookie (CSRF), and `Path=/`
-    /// scopes it to the whole dashboard. `Secure` is not set because a
-    /// self-hosted v0.1 may serve plain HTTP on localhost; a deployment behind
-    /// TLS terminates it at the proxy.
+    /// cross-site form post unable to ride the cookie (CSRF), and `Path=`
+    /// scopes it to the whole dashboard. `Secure` is appended only when the
+    /// deployment opts in with `PIGEON_SESSION_COOKIE_SECURE` (see
+    /// [`set_secure_cookies`]): a self-hosted v0.1 may serve plain HTTP on
+    /// localhost, while a TLS-terminating deployment sets the flag so the
+    /// cookie can never travel over an accidental plain-HTTP origin.
     pub fn set_cookie(&self) -> String {
+        let secure = if secure_cookies() { "; Secure" } else { "" };
         format!(
-            "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}",
+            "{SESSION_COOKIE}={}; HttpOnly; SameSite=Strict; Path=/; Max-Age={SESSION_TTL_SECS}{secure}",
             self.token
         )
     }
@@ -418,6 +445,41 @@ mod tests {
         for attribute in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800"] {
             assert!(cookie.contains(attribute), "{attribute} missing: {cookie}");
         }
+    }
+
+    #[test]
+    fn the_secure_attribute_follows_the_configuration_flag() {
+        // Gitea #25: `Secure` is opt-in (PIGEON_SESSION_COOKIE_SECURE) so the
+        // documented localhost-over-HTTP setup keeps working, and mandatory once
+        // the webmail is served over TLS.
+        let session = IssuedSession {
+            session_id: "sess_0000000000000001".to_string(),
+            token: "sess_0000000000000001.secret".to_string(),
+            expires_at: "2026-11-06T00:00:00Z".to_string(),
+        };
+
+        set_secure_cookies(false);
+        assert!(
+            !session.set_cookie().contains("Secure"),
+            "default (flag off) must stay usable on plain-HTTP localhost: {}",
+            session.set_cookie()
+        );
+
+        set_secure_cookies(true);
+        assert!(secure_cookies());
+        let cookie = session.set_cookie();
+        assert!(
+            cookie.contains("; Secure"),
+            "flag on must mark the cookie: {cookie}"
+        );
+        // The rest of the attributes are unchanged by the flag.
+        for attribute in ["HttpOnly", "SameSite=Strict", "Path=/", "Max-Age=604800"] {
+            assert!(cookie.contains(attribute), "{attribute} missing: {cookie}");
+        }
+
+        // Leave the process default as the binary starts it: off.
+        set_secure_cookies(false);
+        assert!(!secure_cookies());
     }
 
     #[test]

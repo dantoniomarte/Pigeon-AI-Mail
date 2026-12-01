@@ -578,6 +578,9 @@ PIGEON_SMTP_HOSTNAME=mail.${DOMAIN}
 PIGEON_SMTP_OUT_STARTTLS=required
 ${PUBLIC_IP:+PIGEON_PUBLIC_IP=$PUBLIC_IP}
 PIGEON_WEBMAIL=${WEBMAIL_VALUE}
+# Set to true when TLS terminates in front (reverse proxy) so session cookies
+# carry the Secure attribute (see docs/DEPLOY.md "HTTPS in front of the webmail").
+PIGEON_SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
 PIGEON_LOG=info,json
 EOF
 chown root:"$SERVICE_USER" "$ENV_FILE"

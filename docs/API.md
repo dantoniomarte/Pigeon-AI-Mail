@@ -277,7 +277,7 @@ Payloads are the `Event` schema (openapi) — field names match the internal con
 
 **The login challenge.** `POST /v1/auth/login` takes `{email, code?}` (`password` accepted but ignored) and has exactly two success shapes:
 
-- `200` + `Set-Cookie: pigeon_session=…; HttpOnly; SameSite=Strict` — 2FA is not enrolled, or a valid `code` was supplied.
+- `200` + `Set-Cookie: pigeon_session=…; HttpOnly; SameSite=Strict` — 2FA is not enrolled, or a valid `code` was supplied. Add `PIGEON_SESSION_COOKIE_SECURE=true` on an HTTPS deployment and the cookie also carries `Secure` (see [DEPLOY.md](DEPLOY.md#https-in-front-of-the-webmail)).
 - **`403` with problem type `mfa-required`** — 2FA is enrolled and the `code` is missing or wrong. That 403 *is* the challenge, not a hard failure: the client re-posts the same body plus `code` (a 6- or 8-digit TOTP, or a one-time recovery code). Recovery codes are accepted at login **and** at `POST /v1/account/2fa/disable`, so a lost authenticator is never a lockout.
 
 **Verify replays.** `POST /v1/account/2fa/verify` is where replay protection lives: `crypto` owns the stateless TOTP check, and the **service layer persists the last-used counter**, refusing a code that was already consumed in the same time step. Codes are rate-limited — 5 failures per 15 minutes → `429` — which bounds online brute force.

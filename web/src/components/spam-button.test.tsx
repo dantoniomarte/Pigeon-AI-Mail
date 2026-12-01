@@ -1,6 +1,6 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it, vi, type Mock } from 'vitest';
 
 import MailView from './MailView';
 import type { MessageDetail } from '../api';
@@ -20,7 +20,10 @@ function baseMessage(): MessageDetail {
   } as unknown as MessageDetail;
 }
 
-function renderMailView(folder: 'inbox' | 'spam' | 'trash', onMove: ReturnType<typeof vi.fn>) {
+function renderMailView(
+  folder: 'inbox' | 'spam' | 'trash',
+  onMove: Mock<(id: string, folder: 'inbox' | 'spam' | 'trash') => void>,
+) {
   return render(
     <MailView
       mode="mail"
@@ -40,7 +43,7 @@ function renderMailView(folder: 'inbox' | 'spam' | 'trash', onMove: ReturnType<t
 
 describe('spam folder button (issue #134)', () => {
   it('shows "Not spam" and moves to inbox when the folder is spam', async () => {
-    const onMove = vi.fn();
+    const onMove = vi.fn<(id: string, folder: 'inbox' | 'spam' | 'trash') => void>();
     renderMailView('spam', onMove);
 
     const button = screen.getByRole('button', { name: /not spam/i });
@@ -51,7 +54,7 @@ describe('spam folder button (issue #134)', () => {
   });
 
   it('shows "Report spam" and moves to spam when the folder is inbox', async () => {
-    const onMove = vi.fn();
+    const onMove = vi.fn<(id: string, folder: 'inbox' | 'spam' | 'trash') => void>();
     renderMailView('inbox', onMove);
 
     const button = screen.getByRole('button', { name: /report spam/i });

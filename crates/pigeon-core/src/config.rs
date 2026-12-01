@@ -32,6 +32,7 @@ pub const KNOWN_ENV_SUFFIXES: &[&str] = &[
     "MASTER_KEY_FILE",
     "SMTP_OUT_STARTTLS",
     "WEBMAIL",
+    "SESSION_COOKIE_SECURE",
     "E2E_PLAINTEXT_DOMAINS",
     "LOG",
     // Deprecated alias for LOG, accepted for one release.
@@ -110,6 +111,15 @@ pub struct Config {
     pub smtp_tls_key: Option<std::path::PathBuf>,
     /// Serve the webmail UI (`PIGEON_WEBMAIL`).
     pub webmail: bool,
+    /// Append `Secure` to the session cookie (`PIGEON_SESSION_COOKIE_SECURE`,
+    /// default `false`).
+    ///
+    /// Off by default because a self-hosted v0.1 may serve plain HTTP on
+    /// localhost, where a `Secure` cookie would never be sent back. A
+    /// deployment that terminates TLS in front of the API sets it to `true` so
+    /// the session cookie cannot travel over an accidental plain-HTTP origin
+    /// (Gitea #25).
+    pub session_cookie_secure: bool,
     /// Recipient domains exempted from end-to-end sealing
     /// (`PIGEON_E2E_PLAINTEXT_DOMAINS`, comma-separated).
     ///
@@ -133,6 +143,7 @@ impl Default for Config {
             smtp_tls_cert: None,
             smtp_tls_key: None,
             webmail: false,
+            session_cookie_secure: false,
             e2e_plaintext_domains: Vec::new(),
             log_filter: "info".to_string(),
         }
@@ -201,6 +212,9 @@ impl Config {
         }
         if let Some(v) = get("WEBMAIL")? {
             cfg.webmail = parse_bool("WEBMAIL", &v)?;
+        }
+        if let Some(v) = get("SESSION_COOKIE_SECURE")? {
+            cfg.session_cookie_secure = parse_bool("SESSION_COOKIE_SECURE", &v)?;
         }
         if let Some(v) = get("E2E_PLAINTEXT_DOMAINS")? {
             cfg.e2e_plaintext_domains = parse_domains("E2E_PLAINTEXT_DOMAINS", &v)?;
@@ -285,6 +299,10 @@ mod tests {
         assert_eq!(cfg.master_key_file, PathBuf::from("/etc/pigeon/master.key"));
         assert_eq!(cfg.smtp_out_starttls, StartTlsMode::Required);
         assert!(!cfg.webmail);
+        assert!(
+            !cfg.session_cookie_secure,
+            "the session cookie keeps today's localhost-friendly default"
+        );
         assert_eq!(cfg.log_filter, "info");
         assert!(
             cfg.e2e_plaintext_domains.is_empty(),
@@ -464,6 +482,31 @@ mod tests {
             let err = from_pairs(&[("PIGEON_E2E_PLAINTEXT_DOMAINS", bad)]).unwrap_err();
             assert!(matches!(err, CoreError::Config(_)), "{bad:?} -> {err}");
         }
+    }
+
+    #[test]
+    fn session_cookie_secure_parses_truthy_and_falsy_values() {
+        // Gitea #25: the flag is documented in docs/DEPLOY.md and parsed here.
+        assert!(KNOWN_ENV_SUFFIXES.contains(&"SESSION_COOKIE_SECURE"));
+        for truthy in ["1", "true", "on", "TRUE", "On"] {
+            let cfg = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", truthy)]).unwrap();
+            assert!(cfg.session_cookie_secure, "{truthy} should set Secure");
+        }
+        for falsy in ["0", "false", "off", "FALSE"] {
+            let cfg = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", falsy)]).unwrap();
+            assert!(!cfg.session_cookie_secure, "{falsy} should not set Secure");
+        }
+        // Unset is the documented default: localhost keeps working over HTTP.
+        assert!(
+            !Config::from_lookup(|_| Ok(None))
+                .unwrap()
+                .session_cookie_secure
+        );
+        // An empty value is unset, not a parse error.
+        let empty = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", "")]).unwrap();
+        assert!(!empty.session_cookie_secure);
+        let err = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", "yes please")]).unwrap_err();
+        assert!(matches!(err, CoreError::Config(_)), "{err}");
     }
 
     #[test]

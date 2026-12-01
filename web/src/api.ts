@@ -1252,18 +1252,28 @@ export function displayName(from: string): string {
 }
 
 /**
- * Strip everything from an HTML fragment that must never reach a
- * `contentEditable` sink: `<script>`, the embedding/plugin elements and every
- * inline `on*` handler.
+ * Elements removed outright before any attribute is inspected.
  *
- * Why: an account is shared by several actors (a human and one or more agents),
- * so template and draft HTML returned by the API is other people's input. A
- * stored `<img onerror=…>` must not run in whichever browser opens that draft
- * next, so the HTML is cleaned where it is injected, not where it is stored.
+ * `svg`, `math` and `template` are namespace-confusion vehicles for mutation
+ * XSS (Gitea #26): their content is parsed by different rules than the HTML
+ * body, so a fragment that looked inert through one parse can re-parse into an
+ * active handler. Nothing in plain HTML email editing needs them — the reader
+ * already renders message bodies in a sandboxed frame, and the compose editor
+ * edits HTML.
  */
-export function sanitizeEmailHtml(html: string): string {
+const DROPPED_ELEMENTS = 'script, iframe, object, embed, svg, math, template, noscript, noembed, xmp, plaintext';
+
+/**
+ * How many parse → walk → serialize rounds a fragment may take before the
+ * sanitizer gives up. Convergence is normally reached in two; the cap only
+ * bounds a pathological input so the function always terminates.
+ */
+const SANITIZE_ROUNDS = 3;
+
+/** One parse → walk → serialize pass. */
+function sanitizeOnce(html: string): string {
   const parsed = new DOMParser().parseFromString(html, 'text/html');
-  parsed.querySelectorAll('script, iframe, object, embed').forEach((node) => {
+  parsed.querySelectorAll(DROPPED_ELEMENTS).forEach((node) => {
     node.remove();
   });
   parsed.querySelectorAll('*').forEach((node) => {
@@ -1289,6 +1299,36 @@ export function sanitizeEmailHtml(html: string): string {
     }
   });
   return parsed.body.innerHTML;
+}
+
+/**
+ * Strip everything from an HTML fragment that must never reach a
+ * `contentEditable` sink: `<script>`, the embedding/plugin elements, the
+ * namespace-confusion elements and every inline `on*` handler.
+ *
+ * Why: an account is shared by several actors (a human and one or more agents),
+ * so template and draft HTML returned by the API is other people's input. A
+ * stored `<img onerror=…>` must not run in whichever browser opens that draft
+ * next, so the HTML is cleaned where it is injected, not where it is stored.
+ *
+ * The returned string is re-parsed by the browser at the sink, so a single
+ * pass is not enough: sanitizing, serializing and re-parsing can resurrect a
+ * construct the first walk removed (mutation XSS, Gitea #26). The output is
+ * therefore re-sanitized until it stops changing, with [`SANITIZE_ROUNDS`] as
+ * the termination bound — a fragment that never stabilizes still returns the
+ * most recently walked serialization instead of looping forever.
+ */
+export function sanitizeEmailHtml(html: string): string {
+  let current = html;
+  for (let round = 0; round < SANITIZE_ROUNDS; round += 1) {
+    const next = sanitizeOnce(current);
+    if (next === current) {
+      // A fixed point: re-parsing this string cannot change it again.
+      return next;
+    }
+    current = next;
+  }
+  return current;
 }
 
 /** Whether the (sanitized) html references remote content: drives the
