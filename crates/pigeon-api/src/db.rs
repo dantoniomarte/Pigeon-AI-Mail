@@ -287,28 +287,14 @@ pub enum SendReservation {
     QuotaExceeded { used: i64 },
 }
 
-/// The fast-fail pre-check of the daily quota ([`ApiDb::daily_outbound_count`]).
+/// The daily-quota count, run by **both** quota paths ([`ApiDb::daily_outbound_count`]
+/// and [`ApiDb::insert_email_within_quota`]).
 ///
-/// Public so the EXPLAIN test in `tests/api_test.rs` runs the **same** statement
-/// the hot path runs instead of a copy that can drift (Gitea #15).
-pub const QUOTA_PRECHECK_SQL: &str = "\
-SELECT COUNT(*) FROM messages \
-  WHERE account_id = ?1 AND direction = 'out' \
-    AND created_at >= datetime('now', 'start of day')";
-
-/// Outbound mail this account has accepted **today** (UTC): the set the daily
-/// quota is spent on.
-///
-/// `direction = 'out'` and `created_at >= start of day` are exactly
-/// [`ApiDb::daily_outbound_count`]'s predicate; the join adds "and it owns a
-/// lifecycle row", i.e. it was actually accepted. Counting bare `messages` rows
-/// would count this send's own row (committed before the reservation) and every
-/// concurrent send's in-flight row, which is what makes a burst reject more than
-/// the quota allows.
-///
-/// Both halves are served by `idx_messages_account_direction_created`
-/// (`(account_id, direction, created_at)`, migration `0019`): without it SQLite
-/// walks every row of the account through `idx_messages_account` on every send.
+/// One statement, one `used` semantics: *outbound messages created today (UTC)
+/// that own a lifecycle row*. The pre-check and the reservation therefore cannot
+/// report different numbers for the same account (Gitea #34). Public so the
+/// EXPLAIN test in `tests/api_test.rs` runs the **same** statement the hot path
+/// runs instead of a copy that can drift (Gitea #15).
 pub const QUOTA_COUNT_SQL: &str = "\
 SELECT COUNT(*) FROM messages m JOIN api_messages a ON a.message_id = m.id \
   WHERE m.account_id = ?1 AND m.direction = 'out' \
@@ -560,16 +546,18 @@ impl ApiDb {
     /// quota and both insert. The pre-check in the handler stays as the fast-fail
     /// a client sees early; this is the reservation that decides (issue #18).
     ///
-    /// What is counted is [`QUOTA_COUNT_SQL`]: outbound messages created today
-    /// (UTC) that own a lifecycle row. Two consequences worth naming:
+    /// What is counted is [`QUOTA_COUNT_SQL`], the **same** statement
+    /// [`ApiDb::daily_outbound_count`] runs: outbound messages created today (UTC)
+    /// that own a lifecycle row. Two consequences worth naming:
     ///
     /// * a send's **own** `messages` row is already committed when this runs, and
     ///   the join is what keeps it (and any concurrent send's in-flight row) out of
     ///   the count — otherwise a burst would reject sends the quota allows;
-    /// * cancelled and failed sends keep their `messages` row and therefore keep
-    ///   counting, exactly as they do for [`ApiDb::daily_outbound_count`]. A draft
-    ///   never reaches this table (`drafts` is its own table) and a send rolled
-    ///   back by the compensation path leaves no row at all.
+    /// * a send that was compensated (or a bare row with no lifecycle row) does
+    ///   **not** count on either path, so a pre-check `402` and this `402` report
+    ///   the same `used` (Gitea #34). Cancelled and failed sends keep their
+    ///   lifecycle row and therefore keep counting. A draft never reaches this
+    ///   table (`drafts` is its own table).
     pub fn insert_email_within_quota(
         &self,
         email: &NewEmail,
@@ -607,16 +595,18 @@ impl ApiDb {
         Ok(SendReservation::Reserved)
     }
 
-    /// Number of outbound emails queued today (UTC), for the daily quota.
+    /// Number of outbound emails this account has **accepted** today (UTC), for
+    /// the daily quota.
     ///
     /// A fast-fail pre-check only: the authoritative reservation is
     /// [`ApiDb::insert_email_within_quota`], which counts and inserts atomically
-    /// (issue #18). This count is a superset of the one that method uses — it also
-    /// counts a message row that has no lifecycle row yet — so it can refuse a send
-    /// the reservation would have admitted, never the other way round.
+    /// (issue #18). It runs the **same** statement the reservation does
+    /// ([`QUOTA_COUNT_SQL`]), so both quota paths answer the same `used` for the
+    /// same account and a client never sees the number go backwards between a
+    /// pre-check `402` and a reservation `402` (Gitea #34).
     pub fn daily_outbound_count(&self, account_id: i64) -> store::Result<i64> {
         let conn = self.lock();
-        Ok(conn.query_row(QUOTA_PRECHECK_SQL, [account_id], |row| row.get(0))?)
+        Ok(conn.query_row(QUOTA_COUNT_SQL, [account_id], |row| row.get(0))?)
     }
 
     /// Public id already bound to an idempotency key, if any.
@@ -2270,13 +2260,57 @@ mod tests {
         );
         assert_eq!(
             db.daily_outbound_count(owner).expect("count"),
-            2,
-            "both message rows exist; only one of them was accepted"
+            1,
+            "the pre-check counts the same set the reservation does: both message \
+             rows exist, only one of them was accepted"
         );
         assert_eq!(
             accepted_send_count(&db, owner),
             1,
             "the reservation counts accepted sends, not bare message rows"
+        );
+    }
+
+    /// Gitea #34: the pre-check and the reservation count the same set, so the two
+    /// `402` paths can never report different `used` values.
+    ///
+    /// The fixture holds one accepted send (message + lifecycle) and one outbound
+    /// message row with **no** lifecycle row — a compensated or still in-flight
+    /// send. The reservation's `JOIN` has always excluded that row; the pre-check
+    /// counted it, which is what made `used` jump between the two refusals.
+    #[test]
+    fn the_precheck_and_the_reservation_report_the_same_used() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("api.db");
+        let store = SqliteStorage::open(&path).expect("store");
+        let owner = store
+            .create_account(&EmailAddress::parse("owner@example.com").expect("address"))
+            .expect("owner");
+        let accepted = pending_outbound(&store, owner);
+        let db = ApiDb::open(&path).expect("api db");
+        db.insert_email(&lifecycle(accepted, owner))
+            .expect("seed accepted send");
+        let bare = pending_outbound(&store, owner);
+
+        // One accepted send spends the whole (limit = 1) quota.
+        let limit = 1;
+        let precheck = db.daily_outbound_count(owner).expect("count");
+        assert_eq!(
+            precheck, 1,
+            "a bare message row with no lifecycle row is not an accepted send"
+        );
+        assert_eq!(
+            precheck,
+            accepted_send_count(&db, owner),
+            "the pre-check must count exactly what the reservation counts"
+        );
+
+        // Both refusal paths report the number the pre-check reported.
+        assert_eq!(
+            db.insert_email_within_quota(&lifecycle(bare, owner), limit)
+                .expect("reservation"),
+            SendReservation::QuotaExceeded { used: precheck },
+            "the reservation's 402 must report the same used as the pre-check's"
         );
     }
 

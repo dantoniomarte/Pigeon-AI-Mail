@@ -28,9 +28,9 @@
 //!
 //! # Failure accounting
 //!
-//! Every failed step — unknown address, missing code, wrong code, replayed code,
-//! burned recovery code, rejected bootstrap token — is one failure against two
-//! budgets, checked *before* any database work or Argon2id hashing:
+//! Every failed step — unknown address, wrong code, replayed code, burned recovery
+//! code, rejected bootstrap token — is one failure against two budgets, checked
+//! *before* any database work or Argon2id hashing:
 //!
 //! * the **account** budget ([`MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`]):
 //!   what makes guessing a 6-digit TOTP code impractical, and what keeps five
@@ -42,7 +42,20 @@
 //!   `X-Forwarded-For` is believed only from a configured trusted proxy
 //!   (`auth::resolve_client_ip`).
 //!
-//! A successful login consumes nothing.
+//! The **`403 mfa-required` challenge is exempt from the account budget**, and only
+//! from that one: it is the documented first step of an enrolled login (right
+//! password, no code yet), not a guessed credential, so charging it would lock a
+//! mailbox out for *asking* — five code-less submissions with the correct password
+//! would exhaust the account budget with nothing guessed and emit a false
+//! `signal = "account_lockout"` page. It still costs the address ceiling, so the
+//! challenge is not free to hammer. Every other failure charges both budgets.
+//!
+//! A successful login consumes nothing — and **clears** the account's failure
+//! bucket (Gitea #39): the owner just proved the mailbox is theirs, so a lockout
+//! an attacker triggered ends here instead of holding for the rest of the window.
+//! The failure that exhausts the account bucket emits a structured
+//! `signal = "account_lockout"` warning, the operator-visible signature of one
+//! mailbox being guessed at from many addresses.
 
 use axum::extract::{Extension, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -96,13 +109,31 @@ pub async fn login(
     let work = state.clone();
     let issued = blocking(move || login_blocking(&work, &email, code.as_deref())).await;
     match issued {
-        Ok(session) => session_response(&session),
+        Ok(session) => {
+            // Gitea #39: a real login ends any lockout an attacker caused, so the
+            // bucket is cleared on the success path (after the session is issued
+            // and before the response is built).
+            state.auth.clear_login_account(&account);
+            session_response(&session)
+        }
         Err(problem) => {
             // Count the failure before answering: the budgets are what make
             // guessing a 6-digit TOTP code (10^6 space) impractical, and what stop
             // one address from spraying many accounts.
             state.auth.record_login_failure(ip);
-            state.auth.record_login_account_failure(&account);
+            // The `403 mfa-required` challenge is the documented first step of an
+            // enrolled login (right password, no code yet), not a guessed
+            // credential: charging the account bucket for it would lock the mailbox
+            // out for asking — five code-less submissions would spend the budget
+            // with nothing guessed and page the operator with a false
+            // multi-address-abuse signal. The address ceiling above still counts it,
+            // so the challenge is not free to hammer; every other failure charges
+            // both buckets.
+            if problem.type_ != ProblemType::MfaRequired.as_str()
+                && state.auth.record_login_account_failure(&account)
+            {
+                warn_account_lockout(&account);
+            }
             problem.into_response()
         }
     }
@@ -219,6 +250,26 @@ fn session_response(session: &IssuedSession) -> Response {
             internal(format!("could not build the session cookie: {error}")).into_response()
         }
     }
+}
+
+/// The operator-visible signal that one mailbox's login budget is exhausted.
+///
+/// Emitted on the **transition** only: the failure that takes the account bucket to
+/// its limit, after which every attempt for that mailbox answers `429`. Reaching it
+/// from rotating source addresses is the multi-address-abuse / targeted-lockout
+/// signature (Gitea #39) — the address ceilings are what a botnet rotates past, so
+/// this line is the only place an operator sees it. The account is named by its
+/// normalized address (never a credential); `signal` is the stable field to alert
+/// on.
+pub(crate) fn warn_account_lockout(account: &str) {
+    tracing::warn!(
+        signal = "account_lockout",
+        account = %account,
+        max_failures = MAX_LOGIN_FAILURES,
+        window_minutes = LOGIN_FAILURE_WINDOW.as_secs() / 60,
+        "the login failure budget of one account is exhausted; further attempts for it answer \
+         429 until the window expires or a successful login clears it"
+    );
 }
 
 /// The `429` for a client that spent a login budget.

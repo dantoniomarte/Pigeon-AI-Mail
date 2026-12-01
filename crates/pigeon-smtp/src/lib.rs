@@ -45,6 +45,7 @@ pub mod worker;
 
 pub use client::{
     DeliveryConfig, DeliveryGroup, DeliveryResult, DeliveryStatus, OutboundSmtpClient,
+    DELIVERY_ATTEMPT_BUDGET_SECS,
 };
 pub use dns::{HickoryMxSource, MxRecord, MxResolver, MxSource, DEFAULT_SMTP_PORT};
 pub use error::{Result, SmtpError};

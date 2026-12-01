@@ -2471,6 +2471,12 @@ paths:
           $ref: '#/components/responses/Problem'
         '429':
           $ref: '#/components/responses/RateLimited'
+          description: 'Failed logins are budgeted in a 15-minute window, counted per failure: at most
+            5 per account (whatever address they come from) and at most 25 per source address (whatever
+            account it tries). Both numbers bound the same login/second-factor budget, `Retry-After`
+            carries the window length, and a successful login clears that account''s count. A code-less
+            403 mfa-required challenge is the documented first step, not a guess: it counts against the
+            source address only, so asking for the code can never lock the account out.'
         '403':
           description: Every login requires a code — missing, invalid, or replayed code, or 2FA challenge; problem type mfa-required for missing code, unauthorized (401) for wrong/replayed
           content:
@@ -2620,7 +2626,9 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
       description: 'Replay protection: the service layer persists the last-used TOTP counter (crypto crate
-        owns stateless verify; the service owes consume-once). Attempt limiting: 5 failures/15 min → 429.'
+        owns stateless verify; the service owes consume-once). Attempt limiting: at most 5 failures per
+        account per 15 minutes and at most 25 per source address per 15 minutes → 429 (the same budget
+        the login charges).'
 components:
   securitySchemes:
     bearerKey:
@@ -2803,7 +2811,9 @@ components:
           maxLength: 255
       description: 'Total recipients across to+cc+bcc ≤ 50. Attachments ≤ 25 MB total (base64-inflated
         ≤ 35 MB request body → 413 beyond). Idempotency dedup: the key is held until the send completes
-        AND for 24 h after — scheduled sends are covered for their whole horizon.
+        AND for 24 h after — scheduled sends are covered for their whole horizon. The `local:` prefix is
+        reserved for local-delivery retry keys: a client key starting with it is a `422` (`code:
+        reserved`).
 
         '
     Attachment:

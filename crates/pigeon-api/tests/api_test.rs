@@ -442,6 +442,31 @@ async fn unknown_request_fields_are_rejected_not_ignored() {
 }
 
 #[tokio::test]
+async fn idempotency_keys_in_the_local_delivery_namespace_are_refused() {
+    let app = TestApp::new();
+    let mut body = valid_send();
+    body["idempotency_key"] = json!("local:1:1:-");
+
+    let refused = app.post("/v1/emails", Some(&app.full_key), body).await;
+    refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    assert_eq!(refused.body["errors"][0]["field"], "idempotency_key");
+    assert_eq!(
+        refused.body["errors"][0]["code"], "reserved",
+        "the error names the reservation: {:?}",
+        refused.body
+    );
+    // Nothing was written: the refusal happens before any row is stored.
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+
+    // A key outside the reserved namespace is still accepted.
+    let mut body = valid_send();
+    body["idempotency_key"] = json!("client-key-1");
+    let accepted = app.post("/v1/emails", Some(&app.full_key), body).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+}
+
+#[tokio::test]
 async fn a_replayed_idempotency_key_returns_the_original_id() {
     let app = TestApp::new();
     let mut body = valid_send();
@@ -3100,12 +3125,79 @@ async fn bootstrap_token_burns_on_login_and_replay_is_rejected() {
 }
 
 #[tokio::test]
-async fn mfa_required_charges_the_login_budget() {
-    // The 403 mfa-required path must count as a login failure (JD-A-009):
-    // otherwise the enumeration challenge is free to hammer.
+async fn the_mfa_required_challenge_does_not_lock_the_account_out() {
+    // The documented first step of an enrolled login is the right password with no
+    // code: a `403 mfa-required` challenge, not a guessed credential. Charging it to
+    // the account bucket locked a mailbox out for *asking* — five code-less
+    // submissions exhausted the budget with nothing guessed and emitted a false
+    // `signal="account_lockout"` page (multi-address abuse that never happened).
     let app = TestApp::new();
-    for attempt in 1..=5 {
-        let challenged = app.login(json!({"email": "owner@example.com"})).await;
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+    let enroll = app
+        .post_with_session("/v1/account/2fa/enroll", &cookie, json!({}))
+        .await;
+    assert_eq!(enroll.status, StatusCode::OK, "{:?}", enroll.body);
+    let secret = enrolled_secret(&enroll.body);
+    let activate = app
+        .post_with_session(
+            "/v1/account/2fa/activate",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(activate.status, StatusCode::OK, "{:?}", activate.body);
+
+    // The documented first step, five times: the right password, no code. Each one
+    // is a challenge, never a spent budget. (`password` is accepted and ignored —
+    // v0.1 has no password realm, see the handler docs — so this is the shape a
+    // real client sends, not a checked credential.)
+    for _ in 1..=MAX_LOGIN_FAILURES {
+        let challenged = app
+            .login(json!({"email": "owner@example.com", "password": "correct horse"}))
+            .await;
+        challenged.assert_problem(StatusCode::FORBIDDEN, "mfa-required");
+    }
+
+    // Real guesses start from zero, not from five: the challenges charged the
+    // account bucket nothing, so this many wrong codes still all fit in it.
+    for attempt in 1..MAX_LOGIN_FAILURES {
+        let failed = app
+            .login(json!({"email": "owner@example.com", "code": "000000"}))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "guess {attempt} must be counted from zero, not from the challenges: {:?}",
+            failed.body
+        );
+    }
+
+    // The owner completes the login with a valid code: no lockout, no 429.
+    let success = app
+        .login(json!({"email": "owner@example.com", "code": code_now(&secret)}))
+        .await;
+    assert_eq!(
+        success.status,
+        StatusCode::OK,
+        "asking for the code must never lock the mailbox out: {:?}",
+        success.body
+    );
+}
+
+#[tokio::test]
+async fn the_mfa_required_challenge_still_charges_the_address_budget() {
+    // The exemption is about the *account* bucket only: the challenge is not free
+    // to hammer from one address, so the anti-spray ceiling still counts it.
+    let app = TestApp::new();
+    for attempt in 0..MAX_LOGIN_FAILURES_PER_ADDRESS {
+        let challenged = app
+            .login_from(TEST_PEER, None, json!({"email": "owner@example.com"}))
+            .await;
         assert_eq!(
             challenged.status,
             StatusCode::FORBIDDEN,
@@ -3113,7 +3205,9 @@ async fn mfa_required_charges_the_login_budget() {
             challenged.body
         );
     }
-    let limited = app.login(json!({"email": "owner@example.com"})).await;
+    let limited = app
+        .login_from(TEST_PEER, None, json!({"email": "owner@example.com"}))
+        .await;
     limited.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
 }
 
@@ -5338,6 +5432,54 @@ async fn login_failures_are_budgeted_per_account_not_only_per_address() {
 }
 
 // ---------------------------------------------------------------------------
+// Gitea #39: the account budget is cleared by a successful login
+// ---------------------------------------------------------------------------
+
+/// A lockout that a real login ends: the account bucket is charged per failure,
+/// and a **successful** login clears it (Gitea #39). Without the reset an
+/// attacker's five guesses keep the mailbox locked for the rest of the window
+/// even after the owner logged in successfully.
+#[tokio::test]
+async fn a_successful_login_clears_the_account_failure_budget() {
+    let app = TestApp::new();
+    // One failure short of the account budget.
+    for attempt in 0..MAX_LOGIN_FAILURES - 1 {
+        let failed = app
+            .login(json!({ "email": "owner@example.com", "code": "000000" }))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+
+    // The owner logs in for real: this must clear the bucket.
+    let token = app.bootstrap_token();
+    let success = app
+        .login(json!({ "email": "owner@example.com", "code": token }))
+        .await;
+    assert_eq!(success.status, StatusCode::OK, "{:?}", success.body);
+
+    // Four more failures must all be answered `401`: the count restarted at zero
+    // with the successful login. Without the reset the bucket would already hold
+    // four, so the second of these would be the fifth and answer `429`.
+    for attempt in 0..MAX_LOGIN_FAILURES - 1 {
+        let after = app
+            .login(json!({ "email": "owner@example.com", "code": "000000" }))
+            .await;
+        assert_eq!(
+            after.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt} after the successful login: a successful login resets the \
+             account budget, got {:?}",
+            after.body
+        );
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Gitea #14: alias / catch-all listings batch their reads
 // ---------------------------------------------------------------------------
 
@@ -5507,21 +5649,18 @@ fn query_plan(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
 fn the_daily_quota_count_is_served_by_the_direction_index() {
     let app = TestApp::new();
     let conn = raw_connection(&app.path);
-    for sql in [
-        pigeon_api::db::QUOTA_PRECHECK_SQL,
-        pigeon_api::db::QUOTA_COUNT_SQL,
-    ] {
-        let plan = query_plan(&conn, sql);
-        assert!(
-            plan.iter()
-                .any(|step| step.contains("idx_messages_account_direction_created")),
-            "the quota count must use the (account_id, direction, created_at) index: {plan:?}"
-        );
-        assert!(
-            !plan.iter().any(|step| step.contains("SCAN messages")),
-            "the quota count must not scan the messages table: {plan:?}"
-        );
-    }
+    // One statement serves both quota paths (Gitea #34), so one plan is the whole
+    // plan.
+    let plan = query_plan(&conn, pigeon_api::db::QUOTA_COUNT_SQL);
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_messages_account_direction_created")),
+        "the quota count must use the (account_id, direction, created_at) index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("SCAN messages")),
+        "the quota count must not scan the messages table: {plan:?}"
+    );
 
     // The assertion is index-sensitive: without the index the plan falls back to
     // walking the account's rows, which is the defect.

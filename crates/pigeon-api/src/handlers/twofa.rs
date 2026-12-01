@@ -39,7 +39,7 @@ use pigeon_crypto::Totp;
 use store::Storage;
 
 use crate::auth::{ClientIp, SessionContext, LOGIN_FAILURE_WINDOW};
-use crate::handlers::sessions::rate_limited;
+use crate::handlers::sessions::{rate_limited, warn_account_lockout};
 use crate::handlers::{blocking, ProblemJson};
 use crate::models::{CodeVerified, RecoveryCodesIssued, TotpCodeRequest, TotpEnrollmentView};
 use crate::problem::{internal, not_found, unauthorized, validation, FieldError, Problem};
@@ -272,7 +272,11 @@ async fn consume(
         })();
         if outcome.is_err() {
             work.auth.record_login_failure(ip);
-            work.auth.record_login_account_failure(&account);
+            // The step-up path charges the same per-account bucket the login does,
+            // so it reports the same lockout edge (Gitea #39).
+            if work.auth.record_login_account_failure(&account) {
+                warn_account_lockout(&account);
+            }
         }
         outcome
     })

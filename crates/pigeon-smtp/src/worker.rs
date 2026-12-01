@@ -15,6 +15,29 @@
 //! | `Bounced` (hard) | `queue_complete` + suppression | `email.bounced` |
 //! | local failure | `queue_complete` | `email.failed` |
 //!
+//! # The claim lease provably outlives one attempt
+//!
+//! The lease ([`DEFAULT_LEASE_SECS`], 300 s) only protects a live worker if no
+//! attempt can outlive it: past the lease the job is reclaimable, and the orphan
+//! arm settles a reclaim as a **dead letter** — while the original worker is still
+//! mid-transaction and its eventual settlement is token-rejected. A per-command
+//! timeout does not bound an attempt (one attempt speaks many commands, and a
+//! multi-domain message runs one transaction per domain), so the client enforces an
+//! overall attempt budget instead
+//! ([`crate::client::DELIVERY_ATTEMPT_BUDGET_SECS`], 240 s) over **every** operation
+//! that can block — each MX lookup, the connect, the TLS handshake and every command
+//! — and this module asserts `DEFAULT_LEASE_SECS > DELIVERY_ATTEMPT_BUDGET_SECS`
+//! (`tests::the_claim_lease_outlives_a_whole_delivery_attempt`, derived from the
+//! two constants the code uses). The invariant is checked, not assumed (Gitea
+//! #33).
+//!
+//! This **changes attempt semantics for a stalled peer**: previously one command
+//! could hold the attempt for the per-command timeout (120 s) and the attempt as a
+//! whole was unbounded across commands and domains; now the whole attempt is capped
+//! at 240 s. A peer (or an MX resolver) that runs the budget out yields the same
+//! transient timeout a slow command does, so the job **defers and retries** with
+//! backoff — it is never bounced and never hangs.
+//!
 //! # Why a bounce completes the job instead of failing it
 //!
 //! `Storage::queue_fail` re-arms a job until `max_attempts` is spent, because its
@@ -113,6 +136,15 @@ use crate::server::parse_message;
 /// How long to wait between polls when the queue is empty.
 pub const DEFAULT_POLL_INTERVAL: Duration = Duration::from_secs(5);
 /// Claim lease: a worker that dies holding a job blocks it for at most this long.
+///
+/// It must exceed one whole delivery attempt
+/// ([`crate::client::DELIVERY_ATTEMPT_BUDGET_SECS`]), otherwise a live worker can
+/// still be mid-attempt when its claim expires: the job is reclaimed, the orphan
+/// arm dead-letters it, and the original worker's settlement is token-rejected —
+/// a premature dead letter of a delivery that may succeed moments later (Gitea
+/// #33). The relation is asserted by
+/// `tests::the_claim_lease_outlives_a_whole_delivery_attempt`, from these two
+/// constants, so it cannot silently invert.
 pub const DEFAULT_LEASE_SECS: u64 = 300;
 
 /// Retry schedule in seconds, indexed by attempts already spent:
@@ -589,9 +621,14 @@ impl QueueWorker {
         // deployment toward whatever DNS names as the hosted domain's MX; the
         // local-delivery integration tests (recipient_hosted_locally…,
         // mixed_recipients…) pin that this never happens.
+        // One attempt, one deadline: the client bounds the MX lookup, every command
+        // and the TLS handshake by what is left of it, so an attempt can never
+        // outlive `DELIVERY_ATTEMPT_BUDGET_SECS` — and therefore never the claim
+        // lease, which the invariant test below asserts is larger (Gitea #33).
+        let deadline = self.client.attempt_deadline();
         let result = self
             .client
-            .deliver(&prepared.from, &remote, &prepared.mime)
+            .deliver(&prepared.from, &remote, &prepared.mime, deadline)
             .await;
 
         let result = match result {
@@ -952,6 +989,30 @@ pub(crate) fn sign_mime(key: &DkimKeyPair, mime: &[u8]) -> Result<Vec<u8>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Gitea #33: the claim lease outlives a whole delivery attempt.
+    ///
+    /// This is the provable invariant the issue asks for, derived from the two
+    /// constants the code actually uses: the client bounds one attempt by
+    /// [`crate::client::DELIVERY_ATTEMPT_BUDGET_SECS`], so a live worker can never
+    /// still be mid-attempt when [`DEFAULT_LEASE_SECS`] expires. Move either number
+    /// the wrong way and this fails.
+    #[test]
+    fn the_claim_lease_outlives_a_whole_delivery_attempt() {
+        // Read through bindings rather than the constants themselves: the invariant
+        // is about the numbers the code uses, and this keeps the assertion a
+        // runtime check with a readable failure message.
+        let lease = DEFAULT_LEASE_SECS;
+        let attempt = crate::client::DELIVERY_ATTEMPT_BUDGET_SECS;
+        assert!(
+            lease > attempt,
+            "the claim lease ({lease}s) must exceed one delivery attempt ({attempt}s), \
+             otherwise a live attempt can be reclaimed and dead-lettered mid-flight"
+        );
+        // The worker actually claims with this value; a config that drifts from the
+        // constant would make the assertion above about the wrong number.
+        assert_eq!(WorkerConfig::default().lease_secs, lease);
+    }
 
     #[test]
     fn backoff_follows_the_documented_schedule() {

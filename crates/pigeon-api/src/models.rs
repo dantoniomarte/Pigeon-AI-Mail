@@ -30,6 +30,8 @@ pub const MAX_ATTACHMENTS: usize = 10;
 pub const MAX_ATTACHMENT_BYTES: u64 = 25 * 1024 * 1024;
 /// Longest accepted idempotency key.
 pub const MAX_IDEMPOTENCY_KEY_LEN: usize = 255;
+/// Idempotency-key namespace reserved for local-delivery retry keys.
+pub const RESERVED_IDEMPOTENCY_KEY_PREFIX: &str = "local:";
 /// Items allowed in one batch call.
 pub const MAX_BATCH_ITEMS: usize = 100;
 /// Test-send recipients.
@@ -494,6 +496,22 @@ impl SendRequest {
                         format!(
                             "idempotency_key is {} characters, above the {MAX_IDEMPOTENCY_KEY_LEN} limit",
                             key.len()
+                        ),
+                    ));
+                    None
+                } else if key.starts_with(RESERVED_IDEMPOTENCY_KEY_PREFIX) {
+                    // The `local:` namespace is where local delivery stores its
+                    // own retry keys (`local:<job message id>:<account>:<marker>`,
+                    // `crates/pigeon-smtp/src/local.rs`) in the same
+                    // `(account_id, idempotency_key)` index a client key lives in.
+                    // A client key planted under that prefix would collide with a
+                    // future retry and silently suppress the inbound copy (Gitea
+                    // #32), so the namespace is reserved here.
+                    errors.push(FieldError::with_code(
+                        "idempotency_key",
+                        "reserved",
+                        format!(
+                            "idempotency_key must not start with {RESERVED_IDEMPOTENCY_KEY_PREFIX:?}: that namespace is reserved for local-delivery retry keys"
                         ),
                     ));
                     None
@@ -2022,6 +2040,24 @@ mod tests {
         json["scheduled_at"] = serde_json::json!("tomorrow");
         let errors = request(json).validate(None).unwrap_err();
         assert!(errors.iter().any(|e| e.field == "scheduled_at"));
+    }
+
+    #[test]
+    fn idempotency_keys_in_the_local_delivery_namespace_are_reserved() {
+        let mut json = valid();
+        json["idempotency_key"] = serde_json::json!("local:1:1:-");
+        let errors = request(json).validate(None).unwrap_err();
+        assert!(
+            errors.iter().any(|error| error.field == "idempotency_key"
+                && error.code.as_deref() == Some("reserved")),
+            "a `local:` key must be refused as reserved: {errors:?}"
+        );
+
+        // A client key outside the reserved namespace is untouched.
+        let mut json = valid();
+        json["idempotency_key"] = serde_json::json!("client-key-1");
+        let accepted = request(json).validate(None).expect("a client key is valid");
+        assert_eq!(accepted.idempotency_key.as_deref(), Some("client-key-1"));
     }
 
     #[test]

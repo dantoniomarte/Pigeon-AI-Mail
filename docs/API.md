@@ -57,7 +57,7 @@ Queues a message for delivery. Returns **202** (not 201, and not Resend's 200 �
 | `tags` | ≤ 10, each `[a-z0-9-]{1,40}`. |
 | `template_id` + `variables` | Render a stored template; `{{variables}}` substituted in subject/html/text. |
 | `scheduled_at` | Future ISO 8601; message stays `scheduled` until then. |
-| `idempotency_key` | ≤ 255 chars; also via `Idempotency-Key` header. **Dedup holds until the send completes plus 24 h** — so scheduled sends are covered for their whole horizon. A repeat returns `409` (problem type `idempotent-replay`) with the **original** email id in `id`. |
+| `idempotency_key` | ≤ 255 chars; also via `Idempotency-Key` header. The `local:` prefix is **reserved** for local-delivery retry keys (a client key starting with it is a `422`, `code: reserved`). **Dedup holds until the send completes plus 24 h** — so scheduled sends are covered for their whole horizon. A repeat returns `409` (problem type `idempotent-replay`) with the **original** email id in `id`. |
 
 **Response 202**
 
@@ -284,7 +284,7 @@ Payloads are the `Event` schema (openapi) — field names match the internal con
 - `200` + `Set-Cookie: pigeon_session=…; HttpOnly; SameSite=Strict` — 2FA is not enrolled, or a valid `code` was supplied. Add `PIGEON_SESSION_COOKIE_SECURE=true` on an HTTPS deployment and the cookie also carries `Secure` (see [DEPLOY.md](DEPLOY.md#https-in-front-of-the-webmail)).
 - **`403` with problem type `mfa-required`** — 2FA is enrolled and the `code` is missing or wrong. That 403 *is* the challenge, not a hard failure: the client re-posts the same body plus `code` (a 6- or 8-digit TOTP, or a one-time recovery code). Recovery codes are accepted at login **and** at `POST /v1/account/2fa/disable`, so a lost authenticator is never a lockout.
 
-**Verify replays.** `POST /v1/account/2fa/verify` is where replay protection lives: `crypto` owns the stateless TOTP check, and the **service layer persists the last-used counter**, refusing a code that was already consumed in the same time step. Codes are rate-limited — 5 failures per 15 minutes → `429` — which bounds online brute force.
+**Verify replays.** `POST /v1/account/2fa/verify` is where replay protection lives: `crypto` owns the stateless TOTP check, and the **service layer persists the last-used counter**, refusing a code that was already consumed in the same time step. Codes and logins are rate-limited — **at most 5 failed attempts per account per 15 minutes, and at most 25 per source address per 15 minutes** → `429 rate-limited` with `Retry-After` — which bounds online brute force. A code-less `403 mfa-required` challenge counts against the source address only: it is the documented first step (right password, no code yet), not a guess, so asking for the code can never lock the mailbox out. A successful login clears that account's failure count, so a lockout caused by an attacker ends when the owner gets in; the attempt that exhausts an account's budget is logged with `signal="account_lockout"` (the signature of one mailbox being guessed at from many addresses).
 
 Holding a `full` API key does **not** grant or bypass 2FA enrollment — keys and sessions are separate realms.
 

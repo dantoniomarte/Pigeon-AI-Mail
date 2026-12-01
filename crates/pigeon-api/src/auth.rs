@@ -53,6 +53,21 @@
 //! (empty by default), and the login budget is additionally charged to the
 //! account being guessed at, so one mailbox's failures cannot lock out another
 //! (Gitea #6).
+//!
+//! # The per-account login bucket is a lockout surface, so it self-heals
+//!
+//! Charging failures to the *account* is what makes a distributed TOTP guess
+//! impractical, but it also lets five wrong codes from anywhere lock a known
+//! mailbox for the rest of the window (Gitea #39). Two properties bound that:
+//!
+//! * a **successful login clears the account's bucket**
+//!   ([`AuthState::clear_login_account`]), so an attacker's lockout ends the
+//!   moment the owner gets in;
+//! * the failure that **exhausts** the bucket is reported back to the caller
+//!   ([`AuthState::record_login_account_failure`]), which emits the
+//!   `signal = "account_lockout"` warning — a mailbox filling its budget from
+//!   rotating addresses is the multi-address-abuse signature an operator wants to
+//!   see.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -226,6 +241,32 @@ impl FailureBudget {
 
     /// Charge one failure to `bucket`.
     fn record(&self, bucket: &str) {
+        let _ = self.charge(bucket);
+    }
+
+    /// Charge one failure to `bucket`, reporting the transition into exhaustion:
+    /// `true` exactly once per bucket, on the failure that takes it to `max` (the
+    /// false→true edge of [`Self::over_budget`]). The caller turns that edge into
+    /// the operator-visible lockout signal (Gitea #39).
+    fn record_exhausting(&self, bucket: &str) -> bool {
+        self.charge(bucket)
+    }
+
+    /// Forget every failure recorded for `bucket`.
+    ///
+    /// Used by the login success path: a real login proves the account holder is
+    /// present, so the guesses that piled up against their mailbox stop counting
+    /// (Gitea #39). The window is the only other thing that clears a bucket.
+    fn clear(&self, bucket: &str) {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        attempts.remove(bucket);
+    }
+
+    /// The shared charge: `true` when this failure exhausted the bucket.
+    fn charge(&self, bucket: &str) -> bool {
         let mut attempts = self
             .attempts
             .lock()
@@ -242,6 +283,7 @@ impl FailureBudget {
         let entries = attempts.entry(bucket.to_string()).or_default();
         entries.retain(|at| at.elapsed() < self.window);
         entries.push(Instant::now());
+        entries.len() == self.max
     }
 }
 
@@ -400,10 +442,27 @@ impl AuthState {
             .over_budget(&account_bucket(email))
     }
 
-    /// Charge one failed login to the account being guessed at.
-    pub fn record_login_account_failure(&self, email: &str) {
+    /// Charge one failed login to the account being guessed at, reporting whether
+    /// **this** failure exhausted the account's budget (the false→true edge of
+    /// [`AuthState::over_login_account_budget`]).
+    ///
+    /// The edge is what the login handler turns into the operator-visible
+    /// `signal = "account_lockout"` warning: a mailbox whose budget fills up from
+    /// rotating addresses is the distributed-guessing / targeted-lockout signature
+    /// (Gitea #39). It fires once per window, not on every refused attempt.
+    pub fn record_login_account_failure(&self, email: &str) -> bool {
         self.login_failures_per_account
-            .record(&account_bucket(email));
+            .record_exhausting(&account_bucket(email))
+    }
+
+    /// Forget every login failure recorded against `email`.
+    ///
+    /// Called on a successful login (Gitea #39): the owner proved the account is
+    /// theirs, so a lockout an attacker caused ends here instead of holding the
+    /// mailbox for the rest of the window.
+    pub fn clear_login_account(&self, email: &str) {
+        self.login_failures_per_account
+            .clear(&account_bucket(email));
     }
 }
 
@@ -927,5 +986,57 @@ mod tests {
             !state.over_login_budget(Some(IpAddr::from([198, 51, 100, 8]))),
             "another address keeps its own ceiling"
         );
+    }
+
+    /// Gitea #39: a successful login clears the account's bucket, so an attacker's
+    /// lockout ends when the owner gets in.
+    #[test]
+    fn a_successful_login_clears_the_account_bucket() {
+        let state = AuthState::new(Duration::from_secs(1));
+        for _ in 0..MAX_LOGIN_FAILURES - 1 {
+            assert!(!state.record_login_account_failure("a@example.org"));
+        }
+        assert!(!state.over_login_account_budget("a@example.org"));
+
+        // Without the clear, one more failure is the fifth and locks the account.
+        state.clear_login_account("a@example.org");
+        assert!(!state.over_login_account_budget("a@example.org"));
+
+        // The count restarts at zero: the next failure is not the fifth.
+        assert!(
+            !state.record_login_account_failure("a@example.org"),
+            "the first failure after a successful login must not exhaust the bucket"
+        );
+        assert!(
+            !state.over_login_account_budget("a@example.org"),
+            "four failures were cleared, so one new failure is nowhere near the budget"
+        );
+    }
+
+    /// Gitea #39: the failure that **crosses** the threshold reports it, exactly
+    /// once — that edge is what the login handler turns into the
+    /// `signal = "account_lockout"` warning.
+    #[test]
+    fn the_failure_that_exhausts_the_account_budget_is_signalled_once() {
+        let state = AuthState::new(Duration::from_secs(1));
+        for failure in 1..MAX_LOGIN_FAILURES {
+            assert!(
+                !state.record_login_account_failure("a@example.org"),
+                "failure {failure} of {MAX_LOGIN_FAILURES} is below the budget"
+            );
+            assert!(!state.over_login_account_budget("a@example.org"));
+        }
+        assert!(
+            state.record_login_account_failure("a@example.org"),
+            "the {MAX_LOGIN_FAILURES}th failure crosses the threshold and must signal"
+        );
+        assert!(state.over_login_account_budget("a@example.org"));
+        assert!(
+            !state.record_login_account_failure("a@example.org"),
+            "the edge fires once, not on every further failure"
+        );
+
+        // The signal is per account: another mailbox is untouched.
+        assert!(!state.record_login_account_failure("b@example.org"));
     }
 }

@@ -30,7 +30,7 @@
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use pigeon_core::{EmailAddress, StartTlsMode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
@@ -54,6 +54,33 @@ pub const SMTP_OUT_ADDR_ENV: &str = "PIGEON_SMTP_OUT_ADDR";
 
 /// How long a single command may take before the attempt is abandoned.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Wall-clock budget for one whole delivery attempt (every domain, every
+/// exchanger, every MX lookup, every command).
+///
+/// A per-command timeout does not bound an attempt: one attempt speaks many
+/// commands (banner, `EHLO`, `STARTTLS`, handshake, `MAIL`, one `RCPT` per
+/// recipient, `DATA`, the message, `QUIT`) and a multi-domain message runs one
+/// transaction per domain. A peer that answers just fast enough never trips a
+/// per-command timeout while the attempt as a whole drifts past the queue's claim
+/// lease ([`crate::worker::DEFAULT_LEASE_SECS`]) — and a worker past its lease has
+/// its job reclaimed and dead-lettered while it is still mid-transaction (Gitea
+/// #33). This budget closes that: the attempt ends at the budget with a
+/// **retryable deferral**, and the lease is asserted larger than it by a test in
+/// [`crate::worker`], so the invariant is checked, not assumed.
+///
+/// The budget covers **every** operation of the attempt that can block, MX
+/// resolution included: a lookup that stalls is bounded by what is left of the
+/// budget exactly like a command, so a resolver cannot push the attempt past the
+/// budget before the first byte of SMTP is spoken. How a resolver bounds its own
+/// queries stays its own implementation detail — the outer bound here is what
+/// makes the invariant true.
+///
+/// The attempt is therefore bounded, not the lease. A stalled peer (or resolver)
+/// that used to hold one command for up to [`DEFAULT_COMMAND_TIMEOUT`] — and the
+/// whole attempt for far longer — now costs at most this budget per attempt, which
+/// is the deliberate behavior change.
+pub const DELIVERY_ATTEMPT_BUDGET_SECS: u64 = 240;
 
 /// The name announced in `EHLO` (never used for authentication).
 pub const DEFAULT_EHLO_NAME: &str = "pigeon-mail";
@@ -248,6 +275,15 @@ impl OutboundSmtpClient {
         &self.config
     }
 
+    /// The deadline for an attempt starting **now**:
+    /// [`DELIVERY_ATTEMPT_BUDGET_SECS`] from the current instant.
+    ///
+    /// The worker passes this to [`Self::deliver`]. A test injects a smaller
+    /// deadline instead of waiting four minutes for the real budget.
+    pub fn attempt_deadline(&self) -> Instant {
+        Instant::now() + Duration::from_secs(DELIVERY_ATTEMPT_BUDGET_SECS)
+    }
+
     /// Deliver `mime` (the exact bytes stored for the message) to every
     /// recipient, **one SMTP transaction per recipient domain**.
     ///
@@ -272,11 +308,19 @@ impl OutboundSmtpClient {
     /// With a smarthost ([`DeliveryConfig::relay`]) MX records do not apply at
     /// all: the relay receives the whole recipient set in one transaction, as
     /// before.
+    ///
+    /// `deadline` is the overall wall-clock budget of this attempt
+    /// ([`Self::attempt_deadline`] in production): every operation that can block —
+    /// each MX lookup, the connect, the TLS handshake, and every command — is capped
+    /// by what is left of it, and once it is spent the attempt ends with the
+    /// transient timeout verdict a stalled peer produces — a deferral the queue
+    /// retries, never a hang and never a bounce.
     pub async fn deliver(
         &self,
         from: &EmailAddress,
         recipients: &[EmailAddress],
         mime: &[u8],
+        deadline: Instant,
     ) -> Result<DeliveryResult> {
         if let Some((host, port)) = &self.config.relay {
             // A relay is a single destination: one transaction, every recipient,
@@ -286,7 +330,7 @@ impl OutboundSmtpClient {
                 exchange: host.clone(),
             }];
             let result = self
-                .deliver_candidates(host, *port, from, recipients, mime, &candidates)
+                .deliver_candidates(host, *port, from, recipients, mime, &candidates, deadline)
                 .await;
             return Ok(DeliveryResult {
                 groups: vec![DeliveryGroup {
@@ -300,7 +344,9 @@ impl OutboundSmtpClient {
 
         let mut groups: Vec<DeliveryGroup> = Vec::new();
         for (domain, group) in group_by_domain(recipients) {
-            let result = self.deliver_to_domain(&domain, from, &group, mime).await;
+            let result = self
+                .deliver_to_domain(&domain, from, &group, mime, deadline)
+                .await;
             groups.push(DeliveryGroup {
                 domain,
                 result,
@@ -317,23 +363,52 @@ impl OutboundSmtpClient {
         from: &EmailAddress,
         recipients: &[EmailAddress],
         mime: &[u8],
+        deadline: Instant,
     ) -> DeliveryResult {
-        let candidates = match self.resolver.resolve(domain).await {
-            Ok(candidates) => candidates,
-            // A failed lookup is this domain's problem only, and it is
-            // retryable: report it as deferred instead of dropping the other
-            // domains' deliveries.
-            Err(error) => {
-                return DeliveryResult::new(
-                    DeliveryStatus::Deferred,
-                    domain,
-                    421,
-                    format!("MX lookup failed: {error}"),
-                )
-            }
-        };
+        // MX resolution belongs to the attempt, not to a prelude before it: a
+        // resolver that stalls would otherwise let a live attempt outlive the budget
+        // — and with it the claim lease — before the first byte of SMTP is spoken.
+        // The lookup is therefore bounded by what is left of the budget exactly like
+        // a command; how the resolver bounds its own queries is its own business.
+        let resolve_budget =
+            match self.remaining_budget(deadline, &format!("resolving MX for {domain}")) {
+                Ok(left) => left,
+                Err(error) => {
+                    return DeliveryResult::new(
+                        DeliveryStatus::Deferred,
+                        domain,
+                        421,
+                        error.to_string(),
+                    )
+                }
+            };
+        let candidates =
+            match tokio::time::timeout(resolve_budget, self.resolver.resolve(domain)).await {
+                Ok(Ok(candidates)) => candidates,
+                // A failed lookup is this domain's problem only, and it is
+                // retryable: report it as deferred instead of dropping the other
+                // domains' deliveries.
+                Ok(Err(error)) => {
+                    return DeliveryResult::new(
+                        DeliveryStatus::Deferred,
+                        domain,
+                        421,
+                        format!("MX lookup failed: {error}"),
+                    )
+                }
+                // The budget, not the resolver, ended the lookup: the same transient
+                // shape an exhausted command produces, so this domain defers.
+                Err(_elapsed) => {
+                    return DeliveryResult::new(
+                        DeliveryStatus::Deferred,
+                        domain,
+                        421,
+                        budget_exhausted(&format!("resolving MX for {domain}")).to_string(),
+                    )
+                }
+            };
         let port = self.resolver.port_for(domain);
-        self.deliver_candidates(domain, port, from, recipients, mime, &candidates)
+        self.deliver_candidates(domain, port, from, recipients, mime, &candidates, deadline)
             .await
     }
 
@@ -341,6 +416,11 @@ impl OutboundSmtpClient {
     ///
     /// `target` only names what is being delivered to — a recipient domain, or the
     /// relay host — for the log line and for the "nothing answered" verdict.
+    ///
+    /// The argument list is the attempt's envelope (sender, recipients, bytes) plus
+    /// its routing and its deadline; bundling the envelope into a struct would only
+    /// move the plumbing without making any call site clearer.
+    #[allow(clippy::too_many_arguments)]
     async fn deliver_candidates(
         &self,
         target: &str,
@@ -349,11 +429,15 @@ impl OutboundSmtpClient {
         recipients: &[EmailAddress],
         mime: &[u8],
         candidates: &[MxRecord],
+        deadline: Instant,
     ) -> DeliveryResult {
         let mut last_error: Option<(String, String)> = None;
+        // The budget's own text when the budget is what ended the last attempt, so
+        // the verdict can lead with it instead of with a refusal the peer never gave.
+        let mut budget_ended: Option<String> = None;
         for candidate in candidates {
             match self
-                .deliver_to(&candidate.exchange, port, from, recipients, mime)
+                .deliver_to(&candidate.exchange, port, from, recipients, mime, deadline)
                 .await
             {
                 Ok(result) => return result,
@@ -366,24 +450,31 @@ impl OutboundSmtpClient {
                         %error,
                         "delivery attempt failed, trying the next mail exchanger"
                     );
+                    // Only the last failure describes the verdict, so this is
+                    // assigned rather than accumulated.
+                    budget_ended = budget_exhaustion_text(&error).map(str::to_string);
                     last_error = Some((candidate.exchange.clone(), error.to_string()));
                 }
             }
         }
 
-        let (host, message) = last_error.unwrap_or_else(|| {
+        let (host, failure) = last_error.unwrap_or_else(|| {
             (
                 target.to_string(),
                 "no mail exchanger available".to_string(),
             )
         });
         // Nothing answered anywhere: defer so the queue retries with backoff.
-        DeliveryResult::new(
-            DeliveryStatus::Deferred,
-            host,
-            421,
-            format!("no mail exchanger accepted the connection: {message}"),
-        )
+        //
+        // When the attempt budget is what ended the attempt, the verdict leads with
+        // that instead of "no mail exchanger accepted the connection": the peer was
+        // never given a verdict, the attempt ran out of time, and an operator reading
+        // the deferral must see the difference (Gitea #33).
+        let message = match budget_ended {
+            Some(budget) => format!("{budget} (last exchanger tried: {host})"),
+            None => format!("no mail exchanger accepted the connection: {failure}"),
+        };
+        DeliveryResult::new(DeliveryStatus::Deferred, host, 421, message)
     }
 
     /// One complete attempt against one host. `Err` means "transport failure,
@@ -395,13 +486,15 @@ impl OutboundSmtpClient {
         from: &EmailAddress,
         recipients: &[EmailAddress],
         mime: &[u8],
+        deadline: Instant,
     ) -> Result<DeliveryResult> {
-        let stream = tokio::time::timeout(self.config.timeout, TcpStream::connect((host, port)))
+        let connect_budget = self.command_budget(deadline, host)?;
+        let stream = tokio::time::timeout(connect_budget, TcpStream::connect((host, port)))
             .await
             .map_err(|_| SmtpError::Timeout(format!("connecting to {host}:{port}")))??;
         let _ = stream.set_nodelay(true);
 
-        let mut wire = Wire::new(Stream::Plain(stream), self.config.timeout);
+        let mut wire = Wire::new(Stream::Plain(stream), self.config.timeout, deadline);
         let banner = wire.read_reply().await?;
         if banner.code != 220 {
             return Err(SmtpError::Protocol(format!(
@@ -477,8 +570,29 @@ impl OutboundSmtpClient {
                 ));
             }
             let stream = wire.into_stream();
-            let tls = upgrade(stream, host).await?;
-            let mut secure = Wire::new(Stream::Tls(Box::new(tls)), self.config.timeout);
+            // The handshake had no timeout of its own; the attempt budget is what
+            // keeps a peer that opens a socket and then goes quiet from holding the
+            // claim forever.
+            let handshake_left = self.remaining_budget(
+                deadline,
+                &format!("waiting for the TLS handshake with {host}"),
+            )?;
+            // Naming the budget when it is the smaller of the two bounds keeps the
+            // deferral readable: an exhausted attempt is not a slow handshake.
+            let budget_capped = handshake_left < self.config.timeout;
+            let tls = tokio::time::timeout(
+                handshake_left.min(self.config.timeout),
+                upgrade(stream, host),
+            )
+            .await
+            .map_err(|_| {
+                if budget_capped {
+                    budget_exhausted(&format!("waiting for the TLS handshake with {host}"))
+                } else {
+                    SmtpError::Timeout(format!("the TLS handshake with {host} took too long"))
+                }
+            })??;
+            let mut secure = Wire::new(Stream::Tls(Box::new(tls)), self.config.timeout, deadline);
             let again = secure
                 .command(&format!("EHLO {}", self.config.ehlo_name))
                 .await?;
@@ -538,6 +652,29 @@ impl OutboundSmtpClient {
         ))
     }
 
+    /// What is left of the attempt budget, or the **transient** timeout that says it
+    /// is spent. `what` names the operation the budget ran out on, so an operator
+    /// reading the deferral knows which step consumed it.
+    ///
+    /// `Err` is the shape a per-command timeout already produces, so an exhausted
+    /// attempt defers (and the queue retries) exactly like a slow peer — it is never
+    /// mistaken for a bounce and never hangs.
+    fn remaining_budget(&self, deadline: Instant, what: &str) -> Result<Duration> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(budget_exhausted(what));
+        }
+        Ok(left)
+    }
+
+    /// The budget for one operation against `host`: the per-command timeout capped
+    /// by what is left of the attempt.
+    fn command_budget(&self, deadline: Instant, host: &str) -> Result<Duration> {
+        Ok(self
+            .remaining_budget(deadline, &format!("talking to {host}"))?
+            .min(self.config.timeout))
+    }
+
     fn starttls_missing(&self, host: &str, code: u16, text: &str) -> DeliveryResult {
         DeliveryResult::new(
             DeliveryStatus::Failed,
@@ -547,6 +684,28 @@ impl OutboundSmtpClient {
                 "STARTTLS is required but unavailable: {text} (PIGEON_SMTP_OUT_STARTTLS=required)"
             ),
         )
+    }
+}
+
+/// The transient timeout for an attempt that spent its whole budget on `what`.
+///
+/// One constructor keeps every "the budget ended this" error spelled the same way,
+/// which is what lets [`budget_exhaustion_text`] recognize it.
+fn budget_exhausted(what: &str) -> SmtpError {
+    SmtpError::Timeout(format!(
+        "delivery attempt budget of {DELIVERY_ATTEMPT_BUDGET_SECS}s exhausted while {what}"
+    ))
+}
+
+/// The text of the transient timeout the **attempt budget** produced, as opposed to
+/// a per-command timeout, a DNS failure or a refused connection.
+///
+/// The verdict headline depends on it: an attempt the budget ended never heard a
+/// refusal from the peer, so it must not be reported as one.
+fn budget_exhaustion_text(error: &SmtpError) -> Option<&str> {
+    match error {
+        SmtpError::Timeout(message) if message.contains("delivery attempt budget") => Some(message),
+        _ => None,
     }
 }
 
@@ -703,21 +862,57 @@ impl AsyncWrite for Stream {
     }
 }
 
-/// Line-oriented SMTP transport with per-operation timeouts.
+/// Line-oriented SMTP transport with per-operation timeouts **and** the attempt
+/// budget of the delivery it belongs to.
 struct Wire {
     stream: Stream,
     buffer: Vec<u8>,
+    /// Per-command timeout (`DeliveryConfig::timeout`).
     timeout: Duration,
+    /// Deadline of the whole attempt; every operation is capped by what is left.
+    deadline: Instant,
 }
 
 const MAX_REPLY_BYTES: usize = 16 * 1024;
 
 impl Wire {
-    fn new(stream: Stream, timeout: Duration) -> Self {
+    fn new(stream: Stream, timeout: Duration, deadline: Instant) -> Self {
         Self {
             stream,
             buffer: Vec::with_capacity(256),
             timeout,
+            deadline,
+        }
+    }
+
+    /// Budget for one operation: the per-command timeout capped by what is left of
+    /// the attempt budget.
+    ///
+    /// An exhausted attempt is the same transient timeout a slow command produces,
+    /// so the verdict is a deferral (retry), never a bounce and never a hang. The
+    /// check happens **before** every command, write and read, which is what makes
+    /// a drip-feeding peer (each read succeeding quickly) unable to outlive the
+    /// budget.
+    fn budget(&self) -> Result<Duration> {
+        let left = self.deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            return Err(SmtpError::Timeout(
+                "delivery attempt budget exhausted".to_string(),
+            ));
+        }
+        Ok(left.min(self.timeout))
+    }
+
+    /// The transient timeout error for an operation that ran out of time: named as
+    /// the **attempt budget** when the budget is what ended it, and as the
+    /// per-command timeout otherwise. The distinction matters to an operator
+    /// reading a deferral: one is a slow peer, the other is an attempt that spent
+    /// its whole allowance.
+    fn timeout_error(&self, what: &str) -> SmtpError {
+        if Instant::now() >= self.deadline {
+            budget_exhausted(what)
+        } else {
+            SmtpError::Timeout(what.to_string())
         }
     }
 
@@ -734,12 +929,13 @@ impl Wire {
     }
 
     async fn write_block(&mut self, bytes: &[u8]) -> Result<()> {
-        tokio::time::timeout(self.timeout, async {
+        let budget = self.budget()?;
+        tokio::time::timeout(budget, async {
             self.stream.write_all(bytes).await?;
             self.stream.flush().await
         })
         .await
-        .map_err(|_| SmtpError::Timeout("writing to the peer".to_string()))??;
+        .map_err(|_| self.timeout_error("writing to the peer"))??;
         Ok(())
     }
 
@@ -779,9 +975,10 @@ impl Wire {
                 ));
             }
             let mut chunk = [0u8; 1024];
-            let read = tokio::time::timeout(self.timeout, self.stream.read(&mut chunk))
+            let budget = self.budget()?;
+            let read = tokio::time::timeout(budget, self.stream.read(&mut chunk))
                 .await
-                .map_err(|_| SmtpError::Timeout("waiting for a reply".to_string()))??;
+                .map_err(|_| self.timeout_error("waiting for a reply"))??;
             if read == 0 {
                 return Ok(None);
             }
