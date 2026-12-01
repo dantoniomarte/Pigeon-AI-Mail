@@ -31,8 +31,9 @@ import {
   storeFrom,
   storeKey,
   textToHtml,
+  type PageMeta,
 } from './api';
-import { LANGUAGE_STORAGE_KEY, detectLanguage, isLanguageCode } from './i18n';
+import { LANGUAGE_STORAGE_KEY, detectLanguage, ensureLanguage, isLanguageCode } from './i18n';
 import { type BulkOutcome, nextSurvivor, runBulk } from './bulk';
 import Compose from './components/Compose';
 import AdminPanel from './components/AdminPanel';
@@ -150,6 +151,19 @@ export default function App(): JSX.Element {
   const [inbox, setInbox] = useState<InboxMessage[]>([]);
   const [sent, setSent] = useState<SentMessage[]>([]);
   const [drafts, setDrafts] = useState<DraftView[]>([]);
+  // Server paging for each listing (Gitea #7): the first page carries the true
+  // total and the cursor for the next one, so the list can offer the rest of a
+  // large folder without fetching it up front.
+  const [inboxPage, setInboxPage] = useState<PageMeta | null>(null);
+  const [sentPage, setSentPage] = useState<PageMeta | null>(null);
+  const [draftsPage, setDraftsPage] = useState<PageMeta | null>(null);
+  // Which listing is appending a page right now (`null` when idle).
+  const [loadingMore, setLoadingMore] = useState<'inbox' | 'sent' | 'drafts' | null>(null);
+  // A new listing generation starts on every folder/filter/refresh change: a
+  // page that arrives afterwards belongs to the previous list and must not be
+  // appended to the rows now on screen (same cancellation rule as the effects).
+  const inboxGeneration = useRef(0);
+  const draftsGeneration = useRef(0);
   // Drafts are fetched on their own so a failure there is visible in the Drafts
   // view instead of being folded into an empty list.
   const [draftsState, setDraftsState] = useState<LoadState>('idle');
@@ -225,9 +239,28 @@ export default function App(): JSX.Element {
 
   useEffect(() => {
     document.documentElement.lang = lang;
-    if (i18nInstance.language !== lang) {
-      void i18nInstance.changeLanguage(lang);
-    }
+    // A non-English bundle is a separate chunk (Gitea #21): load it before
+    // switching, so the new language renders translated instead of falling back.
+    void (async () => {
+      try {
+        if (isLanguageCode(lang)) {
+          await ensureLanguage(lang);
+        }
+        if (i18nInstance.language !== lang) {
+          await i18nInstance.changeLanguage(lang);
+        }
+      } catch {
+        // A failed chunk load (offline, stale deploy) or a rejected language
+        // change must never surface as an unhandled rejection. English is
+        // imported statically, so the attempt still leaves readable copy on
+        // screen; the document language stays as the user chose it.
+        try {
+          await i18nInstance.changeLanguage(lang);
+        } catch {
+          // Nothing left to fall back to: the loaded resources still render.
+        }
+      }
+    })();
     try {
       localStorage.setItem(LANGUAGE_STORAGE_KEY, lang);
     } catch {
@@ -240,10 +273,20 @@ export default function App(): JSX.Element {
     if (apiKey === null && !sessionActive) {
       setInbox([]);
       setSent([]);
+      setInboxPage(null);
+      setSentPage(null);
       setListState('idle');
       return;
     }
     let cancelled = false;
+    // Inbox and sent share one request pair, so they share one generation: a
+    // folder switch invalidates an in-flight "load more" for either list.
+    inboxGeneration.current += 1;
+    // The previous listing's paging cursor is gone the moment its replacement
+    // starts loading: kept around, a click during the switch asks the *new*
+    // folder for the *old* listing's offset.
+    setInboxPage(null);
+    setSentPage(null);
     setListState('loading');
     void Promise.all([
       activeFolder !== null
@@ -257,6 +300,8 @@ export default function App(): JSX.Element {
         }
         setInbox(inboxResult.data);
         setSent(sentResult.data);
+        setInboxPage(inboxResult.page ?? null);
+        setSentPage(sentResult.page ?? null);
         setDemo(inboxResult.demo || sentResult.demo);
         setListState('ready');
         setCounts(inboxResult.counts ?? null);
@@ -291,17 +336,20 @@ export default function App(): JSX.Element {
   useEffect(() => {
     if (apiKey === null && !sessionActive) {
       setDrafts([]);
+      setDraftsPage(null);
       setDraftsState('idle');
       return;
     }
     let cancelled = false;
+    draftsGeneration.current += 1;
     setDraftsState('loading');
     void fetchDrafts(apiKey)
-      .then((list) => {
+      .then((listing) => {
         if (cancelled) {
           return;
         }
-        setDrafts(list);
+        setDrafts(listing.items);
+        setDraftsPage(listing.page ?? null);
         setDraftsState('ready');
       })
       .catch((error: unknown) => {
@@ -316,6 +364,101 @@ export default function App(): JSX.Element {
   }, [apiKey, reloadToken, sessionActive]);
 
   const refresh = useCallback(() => setReloadToken((token) => token + 1), []);
+
+  /* Paging (Gitea #7): a folder shows its first page and offers the rest. The
+     next page is fetched only when the user asks for it — a 350-message folder
+     must not become four automatic requests — and a page that arrives after the
+     listing was replaced (folder switch, filter, refresh) is dropped instead of
+     being appended to rows it does not belong to. */
+  const loadMoreInbox = useCallback(() => {
+    const page = inboxPage;
+    // A page may only be appended to a listing that is fully on screen: while a
+    // folder or filter switch is loading, the cursor on hand belongs to the
+    // listing it is replacing.
+    if (
+      listState !== 'ready' ||
+      page === null ||
+      !page.has_more ||
+      page.next_offset === null ||
+      loadingMore !== null
+    ) {
+      return;
+    }
+    const generation = inboxGeneration.current;
+    setLoadingMore('inbox');
+    void fetchFolder(apiKey, activeFolder ?? 'inbox', deliveredFilter, page.next_offset)
+      .then((result) => {
+        if (generation !== inboxGeneration.current) {
+          return;
+        }
+        setInbox((current) => {
+          // Newest-first paging over an offset window: a message that arrived
+          // between the two requests shifts the window and repeats a row. The
+          // id already on screen wins; the archive is a list, not a log.
+          const seen = new Set(current.map((message) => message.id));
+          return [...current, ...result.data.filter((message) => !seen.has(message.id))];
+        });
+        setInboxPage(result.page ?? null);
+      })
+      .catch(() => notify('error', t('mail.loadMoreFailed')))
+      .finally(() => setLoadingMore(null));
+  }, [apiKey, activeFolder, deliveredFilter, inboxPage, listState, loadingMore, notify, t]);
+
+  const loadMoreSent = useCallback(() => {
+    const page = sentPage;
+    if (
+      listState !== 'ready' ||
+      page === null ||
+      !page.has_more ||
+      page.next_offset === null ||
+      loadingMore !== null
+    ) {
+      return;
+    }
+    const generation = inboxGeneration.current;
+    setLoadingMore('sent');
+    void fetchSent(apiKey, page.next_offset)
+      .then((result) => {
+        if (generation !== inboxGeneration.current) {
+          return;
+        }
+        setSent((current) => {
+          const seen = new Set(current.map((message) => message.id));
+          return [...current, ...result.data.filter((message) => !seen.has(message.id))];
+        });
+        setSentPage(result.page ?? null);
+      })
+      .catch(() => notify('error', t('mail.loadMoreFailed')))
+      .finally(() => setLoadingMore(null));
+  }, [apiKey, listState, loadingMore, notify, sentPage, t]);
+
+  const loadMoreDrafts = useCallback(() => {
+    const page = draftsPage;
+    if (
+      draftsState !== 'ready' ||
+      page === null ||
+      !page.has_more ||
+      page.next_offset === null ||
+      loadingMore !== null
+    ) {
+      return;
+    }
+    const generation = draftsGeneration.current;
+    setLoadingMore('drafts');
+    void fetchDrafts(apiKey, 100, page.next_offset)
+      .then((listing) => {
+        if (generation !== draftsGeneration.current) {
+          return;
+        }
+        setDrafts((current) => {
+          const seen = new Set(current.map((draft) => draft.id));
+          return [...current, ...listing.items.filter((draft) => !seen.has(draft.id))];
+        });
+        setDraftsPage(listing.page ?? null);
+      })
+      .catch(() => notify('error', t('mail.loadMoreFailed')))
+      .finally(() => setLoadingMore(null));
+  }, [apiKey, draftsPage, draftsState, loadingMore, notify, t]);
 
   // These actions only render inside the authenticated mailbox view, where
   // apiKey is non-null; the guard keeps TypeScript honest.
@@ -456,19 +599,22 @@ export default function App(): JSX.Element {
       });
   }, [demo, view, key, notify, refresh, t]);
 
-  const notifyExport = useCallback(
-    (promise: Promise<void>) => {
-      void promise
-        .then(() => notify('success', t('mail.exportDone')))
-        .catch((error: unknown) => {
-          if (error instanceof ApiError && error.status === 403) {
-            notify('error', t('mail.exportForbidden'));
-            return;
-          }
-          notify('error', t('common.error'));
-        });
+  const notifyExportError = useCallback(
+    (error: unknown) => {
+      if (error instanceof ApiError && error.status === 403) {
+        notify('error', t('mail.exportForbidden'));
+        return;
+      }
+      notify('error', t('common.error'));
     },
     [notify, t],
+  );
+
+  const notifyExport = useCallback(
+    (promise: Promise<void>) => {
+      void promise.then(() => notify('success', t('mail.exportDone'))).catch(notifyExportError);
+    },
+    [notify, notifyExportError, t],
   );
 
   // Folder backup: the server builds the whole mbox archive.
@@ -480,15 +626,28 @@ export default function App(): JSX.Element {
   // selected messages' original documents (server escapes shared per file).
   const handleExportSelection = useCallback(
     (ids: string[]) => {
-      notifyExport(
-        exportSelectionMbox(key, ids).then((failed) => {
-          if (failed > 0) {
-            notify('info', t('mail.exportPartial', { failed }));
+      void exportSelectionMbox(key, ids)
+        .then((result) => {
+          if (result.failed.length === 0) {
+            notify('success', t('mail.exportDone'));
+            return;
           }
-        }),
-      );
+          // Name what is missing instead of a bare count: a partial archive
+          // the user cannot audit is worse than a visible failure. A partial
+          // archive is never also reported as a complete one.
+          console.warn('[pigeon] selection backup could not export', result.failed);
+          notify(
+            'info',
+            t('mail.exportPartial', {
+              done: result.exported,
+              total: ids.length,
+              failed: result.failed.length,
+            }),
+          );
+        })
+        .catch(notifyExportError);
     },
-    [key, notifyExport, t],
+    [key, notify, notifyExportError, t],
   );
 
   const handleEmptyTrash = useCallback(() => {
@@ -650,6 +809,12 @@ export default function App(): JSX.Element {
   // Same rule for Sent, which also fixes the badge's silent cap: the listing is
   // one page of `/v1/emails`, `counts.sent` is every outbound row.
   const sentCount = counts?.sent ?? sent.length;
+
+  // Rows the server still holds beyond the ones loaded (Gitea #7). The badge
+  // keeps showing the true total; the list says how much of it it is showing.
+  const listPage = view === 'sent' ? sentPage : inboxPage;
+  const listRemaining = listPage === null ? 0 : Math.max(0, listPage.total - items.length);
+  const draftsRemaining = draftsPage === null ? 0 : Math.max(0, draftsPage.total - drafts.length);
 
   const handleSignOut = useCallback(() => {
     void logout().catch(() => { /* offline sign-out still completes locally */ });
@@ -857,7 +1022,7 @@ export default function App(): JSX.Element {
           view={view}
           unreadCount={unreadCount}
           sentCount={sentCount}
-          draftsCount={drafts.length}
+          draftsCount={draftsPage?.total ?? drafts.length}
           onSelect={handleSelectView}
           onCompose={startCompose}
           open={sidebarOpen}
@@ -874,6 +1039,10 @@ export default function App(): JSX.Element {
             onDelete={removeDraft}
             onRefresh={refresh}
             onCompose={startCompose}
+            remaining={draftsRemaining}
+            hasMore={draftsPage?.has_more}
+            loadingMore={loadingMore === 'drafts'}
+            onLoadMore={loadMoreDrafts}
           />
         ) : view === 'settings' ? (
           <Settings
@@ -919,6 +1088,10 @@ export default function App(): JSX.Element {
               onVisibleIds={handleVisibleIds}
               onRetry={() => setReloadToken((token) => token + 1)}
               onCompose={startCompose}
+              remaining={listRemaining}
+              hasMore={listPage?.has_more}
+              loadingMore={loadingMore === (view === 'sent' ? 'sent' : 'inbox')}
+              onLoadMore={view === 'sent' ? loadMoreSent : loadMoreInbox}
             />
 <MailView
               apiKey={key}

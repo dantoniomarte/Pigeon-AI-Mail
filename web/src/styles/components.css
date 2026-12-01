@@ -740,6 +740,25 @@ body {
   gap: 1px;
 }
 
+/* "Load more" tail (Gitea #7): the folder's remaining rows stay reachable. */
+.mail-list__more {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 14px 8px 6px;
+}
+
+.mail-list__more-btn {
+  min-width: 180px;
+  justify-content: center;
+}
+
+.mail-list__more-count {
+  color: var(--muted);
+  font-size: 11px;
+}
+
 .mail-row {
   position: relative;
   display: flex;
@@ -1334,6 +1353,37 @@ body {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-2);
+}
+
+/* The whole row downloads the file (Gitea #27): a real button, so it is a tab
+   stop and Enter/Space work like any other control. */
+.attachment__button {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  border-radius: 6px;
+}
+
+.attachment__button:hover .attachment__name {
+  color: var(--accent);
+  text-decoration: underline;
+}
+
+.attachment__button:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 3px;
+}
+
+.attachment__button:disabled {
+  cursor: progress;
+  opacity: 0.65;
 }
 
 .attachment__icon {

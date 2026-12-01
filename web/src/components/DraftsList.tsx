@@ -14,6 +14,15 @@ export interface DraftsListProps {
   onDelete: (draft: DraftView) => void;
   onRefresh: () => void;
   onCompose: () => void;
+  /** Drafts the server still holds beyond the loaded ones (Gitea #7). */
+  remaining?: number;
+  /**
+   * The server's own `has_more` for the loaded page: `false` means there is no
+   * next page whatever `remaining` says, so the control must not be offered.
+   */
+  hasMore?: boolean;
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
 }
 
 /** `Intl.RelativeTimeFormat` buckets, largest unit first. */
@@ -56,6 +65,10 @@ export default function DraftsList({
   onDelete,
   onRefresh,
   onCompose,
+  remaining = 0,
+  hasMore,
+  loadingMore = false,
+  onLoadMore,
 }: DraftsListProps): JSX.Element {
   const { t, i18n } = useTranslation();
   const [confirmingId, setConfirmingId] = useState<string | null>(null);
@@ -120,44 +133,64 @@ export default function DraftsList({
       );
     }
     return (
-      <ul className="draft-list">
-        {drafts.map((draft) => {
-          const confirming = confirmingId === draft.id;
-          return (
-            <li className="draft-row" key={draft.id}>
-              <span className="draft-row__glyph" aria-hidden="true">
-                <FileText size={16} />
-              </span>
-              <div className="draft-row__main">
-                <b className="draft-row__subject">{draft.subject ?? t('drafts.noSubject')}</b>
-                <span className="draft-row__recipients" title={recipients(draft, t('mail.noRecipients'))}>
-                  {recipients(draft, t('mail.noRecipients'))}
+      // One container for the list and its tail: the drafts pane is a single
+      // grid child, and the "load more" control belongs inside it.
+      <div className="draft-list-wrap">
+        <ul className="draft-list">
+          {drafts.map((draft) => {
+            const confirming = confirmingId === draft.id;
+            return (
+              <li className="draft-row" key={draft.id}>
+                <span className="draft-row__glyph" aria-hidden="true">
+                  <FileText size={16} />
                 </span>
-              </div>
-              <span className="draft-row__time">{stamps.get(draft.id) ?? ''}</span>
-              <div className="draft-row__actions">
-                <button
-                  type="button"
-                  className="btn btn--ghost btn--small"
-                  onClick={() => onContinue(draft)}
-                >
-                  <PencilLine size={13} aria-hidden="true" />
-                  {t('drafts.continue')}
-                </button>
-                <button
-                  type="button"
-                  className={`btn btn--ghost btn--small${confirming ? ' btn--danger' : ''}`}
-                  onClick={() => remove(draft)}
-                  aria-label={`${t('drafts.delete')}: ${draft.subject ?? t('drafts.noSubject')}`}
-                >
-                  <Trash2 size={13} aria-hidden="true" />
-                  {confirming ? t('drafts.confirmDelete') : t('drafts.delete')}
-                </button>
-              </div>
-            </li>
-          );
-        })}
-      </ul>
+                <div className="draft-row__main">
+                  <b className="draft-row__subject">{draft.subject ?? t('drafts.noSubject')}</b>
+                  <span className="draft-row__recipients" title={recipients(draft, t('mail.noRecipients'))}>
+                    {recipients(draft, t('mail.noRecipients'))}
+                  </span>
+                </div>
+                <span className="draft-row__time">{stamps.get(draft.id) ?? ''}</span>
+                <div className="draft-row__actions">
+                  <button
+                    type="button"
+                    className="btn btn--ghost btn--small"
+                    onClick={() => onContinue(draft)}
+                  >
+                    <PencilLine size={13} aria-hidden="true" />
+                    {t('drafts.continue')}
+                  </button>
+                  <button
+                    type="button"
+                    className={`btn btn--ghost btn--small${confirming ? ' btn--danger' : ''}`}
+                    onClick={() => remove(draft)}
+                    aria-label={`${t('drafts.delete')}: ${draft.subject ?? t('drafts.noSubject')}`}
+                  >
+                    <Trash2 size={13} aria-hidden="true" />
+                    {confirming ? t('drafts.confirmDelete') : t('drafts.delete')}
+                  </button>
+                </div>
+              </li>
+            );
+          })}
+        </ul>
+        {/* Gitea #7: the same "load more" affordance the folders have. */}
+        {onLoadMore !== undefined && remaining > 0 && hasMore !== false ? (
+          <div className="mail-list__more">
+            <button
+              type="button"
+              className="btn btn--ghost mail-list__more-btn"
+              onClick={onLoadMore}
+              disabled={loadingMore}
+            >
+              {loadingMore ? t('common.loading') : t('mail.loadMore', { count: remaining })}
+            </button>
+            <span className="mail-list__more-count">
+              {t('mail.showingOf', { loaded: drafts.length, total: drafts.length + remaining })}
+            </span>
+          </div>
+        ) : null}
+      </div>
     );
   };
 

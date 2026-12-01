@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -20,11 +20,14 @@ import {
 import type { CSSProperties } from 'react';
 
 import {
+  type AttachmentMeta,
   type AuthVerdict,
   type MessageDetail,
   avatarHue,
   buildEmailFrame,
   decodeMimeWords,
+  downloadBlob,
+  fetchAttachment,
   fetchMessage,
   hasRemoteContent,
   displayName,
@@ -332,6 +335,53 @@ export default function MailView({
     return { ...message, read: override };
   }, [message, readOverride]);
 
+  /* Gitea #19: the frame document is a DOMParser parse plus two full tree walks
+     (dark adaptation + sanitization) and string assembly. It was rebuilt on
+     every render — each reported frame height, each image load, each read-state
+     toggle — so it is computed once per (html, images, scheme) change. */
+  const mailHtml =
+    message !== null && message.body_html !== undefined && message.body_html.trim().length > 0
+      ? message.body_html
+      : null;
+  const mailFrame = useMemo(
+    () => (mailHtml === null ? '' : buildEmailFrame(mailHtml, remoteImages, scheme)),
+    [mailHtml, remoteImages, scheme],
+  );
+  const sentHtml =
+    isSent &&
+    sentBody !== null &&
+    sentBody.body_html !== undefined &&
+    sentBody.body_html.trim().length > 0
+      ? sentBody.body_html
+      : null;
+  const sentFrame = useMemo(
+    () => (sentHtml === null ? '' : buildEmailFrame(sentHtml, remoteImages, scheme)),
+    [sentHtml, remoteImages, scheme],
+  );
+
+  /* Attachment download (Gitea #27): the reader used to render the attachment
+     metadata as inert spans, so a received file could not be opened at all. */
+  const [downloadingAttachment, setDownloadingAttachment] = useState<string | null>(null);
+  const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  useEffect(() => {
+    setDownloadingAttachment(null);
+    setAttachmentError(null);
+  }, [message?.id]);
+  const downloadAttachment = useCallback(
+    (attachment: AttachmentMeta) => {
+      if (message === null || downloadingAttachment !== null) {
+        return;
+      }
+      setDownloadingAttachment(attachment.id);
+      setAttachmentError(null);
+      void fetchAttachment(apiKey, message.id, attachment.id)
+        .then((blob) => downloadBlob(blob, attachment.filename))
+        .catch(() => setAttachmentError(t('mail.attachmentError')))
+        .finally(() => setDownloadingAttachment(null));
+    },
+    [apiKey, downloadingAttachment, message, t],
+  );
+
   const fullDate =
     message?.created_at !== undefined
       ? new Intl.DateTimeFormat(i18n.language, { dateStyle: 'long', timeStyle: 'short' }).format(
@@ -466,7 +516,7 @@ export default function MailView({
                 title={t('mail.messageBody')}
                 sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts"
                 style={frameHeight !== null ? { height: `${frameHeight}px` } : undefined}
-                srcDoc={buildEmailFrame(sentBody.body_html, remoteImages, scheme)}
+                srcDoc={sentFrame}
               />
             </>
           ) : isSent && sentBody !== null && sentBody.body_text !== undefined && sentBody.body_text.trim().length > 0 ? (
@@ -497,7 +547,7 @@ export default function MailView({
                 title={t('mail.messageBody')}
                 sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts"
                 style={frameHeight !== null ? { height: `${frameHeight}px` } : undefined}
-                srcDoc={buildEmailFrame(body.html, remoteImages, scheme)}
+                srcDoc={mailFrame}
               />
             </>
           ) : body !== null && 'text' in body ? (
@@ -517,16 +567,34 @@ export default function MailView({
               <Paperclip size={14} aria-hidden="true" />
               {t('mail.attachments')}
             </h2>
+            {attachmentError !== null ? (
+              <p className="reader__note" role="alert">
+                {attachmentError}
+              </p>
+            ) : null}
             <ul className="attachment-list">
               {message.attachments.map((attachment) => (
                 <li className="attachment" key={attachment.id}>
-                  <span className="attachment__icon" aria-hidden="true">
-                    <Paperclip size={15} />
-                  </span>
-                  <span className="attachment__meta">
-                    <span className="attachment__name">{attachment.filename}</span>
-                    <span className="attachment__size">{formatSize(attachment.size, i18n.language)}</span>
-                  </span>
+                  {/* A real button: Enter/Space download, and the row is a
+                      normal tab stop (Gitea #27). Every row is disabled while
+                      any download runs: the shared guard rejects a second
+                      click, so a clickable-looking row would just do nothing. */}
+                  <button
+                    type="button"
+                    className="attachment__button"
+                    onClick={() => downloadAttachment(attachment)}
+                    disabled={downloadingAttachment !== null}
+                    aria-label={t('mail.downloadAttachment', { filename: attachment.filename })}
+                    title={t('mail.downloadAttachment', { filename: attachment.filename })}
+                  >
+                    <span className="attachment__icon" aria-hidden="true">
+                      <Paperclip size={15} />
+                    </span>
+                    <span className="attachment__meta">
+                      <span className="attachment__name">{attachment.filename}</span>
+                      <span className="attachment__size">{formatSize(attachment.size, i18n.language)}</span>
+                    </span>
+                  </button>
                 </li>
               ))}
             </ul>

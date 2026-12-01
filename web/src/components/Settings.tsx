@@ -125,6 +125,9 @@ export default function Settings({
   const [webhooksToken, setWebhooksToken] = useState(0);
 
   const [sentStats, setSentStats] = useState<SentMessage[]>([]);
+  // The listing is one page; `page.total` is every outbound row, so the
+  // overview's "total" does not stop at the first hundred sends.
+  const [sentStatsTotal, setSentStatsTotal] = useState(0);
   const [sentStatsState, setSentStatsState] = useState<LoadState>('idle');
 
   const [keyName, setKeyName] = useState('');
@@ -184,6 +187,7 @@ export default function Settings({
           return;
         }
         setSentStats(result.data);
+        setSentStatsTotal(result.page?.total ?? result.data.length);
         setSentStatsState('ready');
       })
       .catch(() => {
@@ -635,7 +639,7 @@ export default function Settings({
           id="settings-panel-overview"
           aria-labelledby="settings-tab-overview"
         >
-          <OverviewPanel sent={sentStats} state={sentStatsState} />
+          <OverviewPanel sent={sentStats} total={sentStatsTotal} state={sentStatsState} />
         </div>
       ) : null}
 
@@ -1131,9 +1135,12 @@ function computeOverview(sent: SentMessage[]): OverviewStats {
 
 function OverviewPanel({
   sent,
+  total,
   state,
 }: {
   sent: SentMessage[];
+  /** Every outbound row on the server, not just the loaded page. */
+  total: number;
   state: LoadState;
 }): JSX.Element {
   const { t } = useTranslation();
@@ -1164,7 +1171,7 @@ function OverviewPanel({
     {
       label: t('admin.sent24h', 'Sent · 24h'),
       value: String(stats.sent24h),
-      detail: `${t('admin.total', { count: sent.length, defaultValue: `${sent.length} total` })}`,
+      detail: `${t('admin.total', { count: total, defaultValue: `${total} total` })}`,
       tone: 'up',
     },
     {

@@ -271,7 +271,20 @@ export interface DraftPayload {
 
 interface DraftPage {
   items: DraftView[];
-  page: { total: number; has_more: boolean; next_offset: number | null };
+  page: PageMeta;
+}
+
+/**
+ * Paging metadata of a list endpoint (the `page` member of the response).
+ *
+ * `total` is the server's true row count for the listing, so the sidebar badge
+ * and the list can never tell two different stories: the list shows what it
+ * loaded and offers the rest through `next_offset`.
+ */
+export interface PageMeta {
+  total: number;
+  has_more: boolean;
+  next_offset: number | null;
 }
 
 /** A demo (offline) read result: the UI labels it so nobody mistakes it for real mail. */
@@ -282,6 +295,8 @@ export interface ReadResult<T> {
   counts?: FolderCounts;
   /** Inbox counts per shared address, present on folder listings. */
   deliveredForCounts?: DeliveredForCount[];
+  /** Server paging for the listing; absent on the offline demo listing. */
+  page?: PageMeta;
 }
 
 /**
@@ -375,14 +390,14 @@ export interface FolderCounts {
 
 interface MessagePage {
   items: InboxMessage[];
-  page: { total: number; has_more: boolean; next_offset: number | null };
+  page: PageMeta;
   counts?: FolderCounts;
   delivered_for_counts?: DeliveredForCount[];
 }
 
 interface EmailPage {
   items: SentMessage[];
-  page: { total: number; has_more: boolean; next_offset: number | null };
+  page: PageMeta;
 }
 
 export function getStoredKey(): string | null {
@@ -667,6 +682,7 @@ export async function fetchFolder(
   key: string | null,
   folder: MailFolder,
   deliveredFor?: string | null,
+  offset = 0,
 ): Promise<ReadResult<InboxMessage[]>> {
   // `delivered_for` narrows the inbox to the copies that arrived for one shared
   // address (an alias or a catch-all local part); the message never leaves `inbox`.
@@ -674,16 +690,20 @@ export async function fetchFolder(
     deliveredFor !== undefined && deliveredFor !== null && deliveredFor.length > 0
       ? `&delivered_for=${encodeURIComponent(deliveredFor)}`
       : '';
+  // The list loads one page at a time on purpose: a large folder must not turn
+  // folder selection into a burst of requests (Gitea #7).
+  const paging = offset > 0 ? `&offset=${offset}` : '';
   try {
-    const page = await request<MessagePage>(
+    const listing = await request<MessagePage>(
       key,
-      `/v1/messages?folder=${folder}&limit=100${marker}`,
+      `/v1/messages?folder=${folder}&limit=100${marker}${paging}`,
     );
     return {
-      data: page.items,
+      data: listing.items,
       demo: false,
-      counts: page.counts,
-      deliveredForCounts: page.delivered_for_counts,
+      counts: listing.counts,
+      deliveredForCounts: listing.delivered_for_counts,
+      page: listing.page,
     };
   } catch (error) {
     if (isNetworkError(error) && folder === 'inbox') {
@@ -704,10 +724,11 @@ export async function fetchFolder(
   }
 }
 
-export async function fetchSent(key: string | null): Promise<ReadResult<SentMessage[]>> {
+export async function fetchSent(key: string | null, offset = 0): Promise<ReadResult<SentMessage[]>> {
+  const paging = offset > 0 ? `&offset=${offset}` : '';
   try {
-    const page = await request<EmailPage>(key, '/v1/emails?limit=100');
-    return { data: page.items, demo: false };
+    const listing = await request<EmailPage>(key, `/v1/emails?limit=100${paging}`);
+    return { data: listing.items, demo: false, page: listing.page };
   } catch (error) {
     if (isNetworkError(error)) {
       return { ...offline(DEMO_SENT), counts: demoCounts() };
@@ -1479,10 +1500,14 @@ export async function testSendTemplate(
 
 // ------------------------------------------------------------- Drafts
 
-/** Drafts of the account, newest save first. */
-export async function fetchDrafts(key: string | null, limit = 100): Promise<DraftView[]> {
-  const page = await request<DraftPage>(key, `/v1/drafts?limit=${limit}`);
-  return page.items;
+/** Drafts of the account, newest save first, one page at a time. */
+export async function fetchDrafts(
+  key: string | null,
+  limit = 100,
+  offset = 0,
+): Promise<DraftPage> {
+  const paging = offset > 0 ? `&offset=${offset}` : '';
+  return request<DraftPage>(key, `/v1/drafts?limit=${limit}${paging}`);
 }
 
 export async function createDraft(key: string | null, draft: DraftPayload): Promise<DraftView> {
@@ -1998,6 +2023,37 @@ export async function emptyTrash(key: string | null): Promise<number> {
   return result.deleted;
 }
 
+/**
+ * Fetch one attachment's bytes from the authenticated message route.
+ *
+ * The route is session- or key-authenticated like every other read, and the
+ * caller hands the blob to `downloadBlob` with the filename the server stored.
+ *
+ * `?sealed=false` is what makes the download usable: the route defaults to the
+ * sealed envelope, so without the flag the browser saves the ciphertext. It is
+ * the same flag the message reader uses for bodies, and it needs a `full`-scope
+ * key or session — which is what the webmail carries.
+ */
+export async function fetchAttachment(
+  key: string | null,
+  messageId: string,
+  attachmentId: string,
+): Promise<Blob> {
+  const response = await fetch(
+    `/v1/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}?sealed=false`,
+    { headers: key !== null && key.length > 0 ? { Authorization: `Bearer ${key}` } : {} },
+  );
+  if (!response.ok) {
+    throw new ApiError(
+      'attachment failed',
+      response.status,
+      'http-error',
+      parseRetryAfter(response.headers.get('Retry-After')),
+    );
+  }
+  return response.blob();
+}
+
 /* Backups ---------------------------------------------------------- */
 
 /**
@@ -2009,13 +2065,41 @@ export async function fetchMessageEml(key: string | null, id: string): Promise<U
     headers: key !== null && key.length > 0 ? { Authorization: `Bearer ${key}` } : {},
   });
   if (!response.ok) {
-    throw new ApiError('export failed', response.status, 'http-error');
+    // `Retry-After` rides along: the selection runner waits out a rate-limit
+    // window instead of walking straight back into it.
+    throw new ApiError(
+      'export failed',
+      response.status,
+      'http-error',
+      parseRetryAfter(response.headers.get('Retry-After')),
+    );
   }
   return new Uint8Array(await response.arrayBuffer()) as Uint8Array<ArrayBuffer>;
 }
 
+/**
+ * Selection backup throttle: three requests in flight, matched to the
+ * documented 10 req/s limiter (a burst of 100 is mostly 429s).
+ */
+export const EXPORT_CONCURRENCY = 3;
+
+/** One retry for a rate-limited export, after the limiter's window refills. */
+export const EXPORT_RETRY_DELAY_MS = 1200;
+
+export interface SelectionExportOptions {
+  concurrency?: number;
+  retryDelayMs?: number;
+}
+
+export interface SelectionExportResult {
+  /** Documents that made it into the archive. */
+  exported: number;
+  /** Ids the server never handed over, in selection order. */
+  failed: string[];
+}
+
 /** Hand bytes to the browser as a file download. */
-function downloadBlob(blob: Blob, filename: string): void {
+export function downloadBlob(blob: Blob, filename: string): void {
   const url = URL.createObjectURL(blob);
   const anchor = document.createElement('a');
   anchor.href = url;
@@ -2059,32 +2143,37 @@ export async function exportFolderMbox(
  * documents are fetched through the export endpoint and concatenated with
  * `From ` separators — one file, like a folder backup, but exactly the
  * selection.
+ *
+ * The fetches are throttled (Gitea #20): the server's per-account limiter is
+ * 10 req/s with a burst of 50, so a select-all page fired at once was mostly
+ * 429s, and the failures were only counted, never named.
  */
 export async function exportSelectionMbox(
   key: string | null,
   ids: string[],
-): Promise<number> {
-  const documents = await Promise.allSettled(ids.map((id) => fetchMessageEml(key, id)));
+  options: SelectionExportOptions = {},
+): Promise<SelectionExportResult> {
+  const { documents, failed } = await collectSelectionDocuments(key, ids, options);
   // Byte parts all the way: the stored documents' exact bytes are concatenated
   // with From_ separators and mboxrd-escaped at the byte level, so 8-bit mail
   // round-trips identically (no lossy text decode on this path).
   const parts: Uint8Array<ArrayBuffer>[] = [];
-  let failed = 0;
   const encoder = new TextEncoder();
   const fromLine = encoder.encode(`From backup@pigeon.local ${new Date().toUTCString()}\n`);
   const newline = encoder.encode('\n');
-  for (const result of documents) {
-    if (result.status === 'fulfilled') {
-      parts.push(fromLine);
-      parts.push(mboxEscapeBytes(result.value));
-      const last = parts[parts.length - 1];
-      if (last !== undefined && last[last.length - 1] !== 0x0a) {
-        parts.push(newline);
-      }
-      parts.push(newline);
-    } else {
-      failed += 1;
+  // Selection order, not completion order: the archive must read like the list.
+  for (const id of ids) {
+    const document = documents.get(id);
+    if (document === undefined) {
+      continue;
     }
+    parts.push(fromLine);
+    parts.push(mboxEscapeBytes(document));
+    const last = parts[parts.length - 1];
+    if (last !== undefined && last[last.length - 1] !== 0x0a) {
+      parts.push(newline);
+    }
+    parts.push(newline);
   }
   if (parts.length === 0) {
     throw new ApiError('all exports failed', 500, 'http-error');
@@ -2092,7 +2181,72 @@ export async function exportSelectionMbox(
   const blob = new Blob(parts, { type: 'application/mbox' });
   const stamp = new Date().toISOString().slice(0, 10);
   downloadBlob(blob, `pigeon-selection-${stamp}.mbox`);
-  return failed;
+  return { exported: ids.length - failed.length, failed };
+}
+
+/**
+ * Fetch the selected messages' documents with bounded concurrency.
+ *
+ * Three requests in flight keeps a selection well inside the documented limiter;
+ * a rate-limited (429/503) or network-failed id is retried once. A 429/503 that
+ * carries `Retry-After` is retried no sooner than the server asked. Documents are
+ * keyed by id and returned in selection order by the caller, whatever order the
+ * workers finished in.
+ */
+export async function collectSelectionDocuments(
+  key: string | null,
+  ids: string[],
+  options: SelectionExportOptions = {},
+): Promise<{ documents: Map<string, Uint8Array<ArrayBuffer>>; failed: string[] }> {
+  const concurrency = Math.max(1, options.concurrency ?? EXPORT_CONCURRENCY);
+  const retryDelayMs = options.retryDelayMs ?? EXPORT_RETRY_DELAY_MS;
+  const documents = new Map<string, Uint8Array<ArrayBuffer>>();
+  let next = 0;
+
+  const fetchOne = async (id: string): Promise<void> => {
+    let waitMs = retryDelayMs;
+    try {
+      documents.set(id, await fetchMessageEml(key, id));
+      return;
+    } catch (error) {
+      // A rate-limit refusal or a dropped connection is worth a second attempt;
+      // a real failure (403/404/500) would just repeat. `fetch` rejects with a
+      // TypeError when the request never reached the server.
+      const retryable =
+        error instanceof ApiError ? error.isRateLimited || error.isNetwork : error instanceof TypeError;
+      if (!retryable) {
+        return;
+      }
+      // The limiter already said how long to wait: walking back in before its
+      // window refills just earns another 429.
+      if (error instanceof ApiError && error.retryAfterMs !== null) {
+        waitMs = Math.max(error.retryAfterMs, retryDelayMs);
+      }
+    }
+    await new Promise<void>((resolve) => {
+      setTimeout(resolve, waitMs);
+    });
+    try {
+      documents.set(id, await fetchMessageEml(key, id));
+    } catch {
+      // Reported through `failed` below.
+    }
+  };
+
+  const worker = async (): Promise<void> => {
+    for (;;) {
+      const index = next;
+      next += 1;
+      const id = ids[index];
+      if (id === undefined) {
+        return;
+      }
+      await fetchOne(id);
+    }
+  };
+
+  await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, () => worker()));
+  return { documents, failed: ids.filter((id) => !documents.has(id)) };
 }
 
 /** mboxrd escape on bytes (client twin of the server's mbox_escape_bytes). */

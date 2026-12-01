@@ -69,6 +69,21 @@ export interface MailListProps {
   /** Backup the selected rows as .eml files. */
   onExportSelection?: (ids: string[]) => void;
   onEmptyTrash?: () => void;
+  /**
+   * Rows the server still holds beyond the loaded ones (Gitea #7). The list
+   * offers them through a "load more" control instead of truncating the folder
+   * silently; `0` hides the control.
+   */
+  remaining?: number;
+  /**
+   * The server's own `has_more` for the loaded page. `false` means there is no
+   * next page whatever `remaining` says, so the control must not be offered;
+   * `undefined` (no page metadata, e.g. the offline demo listing) keeps it.
+   */
+  hasMore?: boolean;
+  /** A page is being appended right now. */
+  loadingMore?: boolean;
+  onLoadMore?: () => void;
   onSelect: (id: string) => void;
   /** Reports the ids on screen, in display order, so the reader can walk the
    *  very same list without refetching anything. */
@@ -145,6 +160,10 @@ export default function MailList({
   onExportFolder,
   onExportSelection,
   onEmptyTrash,
+  remaining = 0,
+  hasMore,
+  loadingMore = false,
+  onLoadMore,
   onSelect,
   onVisibleIds,
   onRetry,
@@ -905,6 +924,23 @@ export default function MailList({
                 </ul>
               </div>
             ))}
+            {/* Gitea #7: the folder is not truncated — the rows the server still
+                holds are one click away, and the count says how many. */}
+            {onLoadMore !== undefined && remaining > 0 && hasMore !== false ? (
+              <div className="mail-list__more">
+                <button
+                  type="button"
+                  className="btn btn--ghost mail-list__more-btn"
+                  onClick={onLoadMore}
+                  disabled={loadingMore}
+                >
+                  {loadingMore ? t('common.loading') : t('mail.loadMore', { count: remaining })}
+                </button>
+                <span className="mail-list__more-count">
+                  {t('mail.showingOf', { loaded: items.length, total: items.length + remaining })}
+                </span>
+              </div>
+            ) : null}
           </div>
         )}
       </div>
