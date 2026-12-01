@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import type { TFunction } from 'i18next';
 
 import {
   ApiError,
   type DraftView,
   type InboxMessage,
   type MessageDetail,
+  type SelectionExportResult,
   type SentMessage,
   type SentStatus,
   type Theme,
@@ -24,6 +26,7 @@ import {
   emptyTrash,
   exportFolderMbox,
   exportSelectionMbox,
+  formatSize,
   logout,
   type FolderCounts,
   getStoredFrom,
@@ -93,6 +96,56 @@ function readMotion(): boolean {
 
 function emptySeed(accountEmail: string): ComposeSeed {
   return { from: accountEmail, to: '', subject: '', body: '' };
+}
+
+/** One toast the selection backup hands to `notify`. */
+export interface SelectionNotice {
+  kind: ToastKind;
+  message: string;
+}
+
+/**
+ * Toasts for one selection backup (Gitea #29).
+ *
+ * A capped archive is a *partial* archive: it is reported as capped and never as
+ * a complete backup, so the user knows the rest still has to be exported. It
+ * says how much of the selection made it and what the archive really weighs —
+ * the cap can be overshot by up to one document per in-flight worker, so a hard
+ * "capped at 512 MB" would be a number the file does not have. The ids the
+ * server refused keep their own notice, exactly as before.
+ */
+export function selectionBackupNotices(
+  t: TFunction,
+  result: SelectionExportResult,
+  total: number,
+  lang?: string,
+): SelectionNotice[] {
+  const notices: SelectionNotice[] = [];
+  if (result.capped) {
+    notices.push({
+      kind: 'info',
+      message: t('mail.exportCapped', {
+        done: result.exported,
+        total,
+        size: formatSize(result.bytesRetained, lang),
+      }),
+    });
+  }
+  if (result.failed.length > 0) {
+    // Name what is missing instead of a bare count: a partial archive the user
+    // cannot audit is worse than a visible failure.
+    notices.push({
+      kind: 'info',
+      message: t('mail.exportPartial', {
+        done: result.exported,
+        total,
+        failed: result.failed.length,
+      }),
+    });
+  } else if (!result.capped) {
+    notices.push({ kind: 'success', message: t('mail.exportDone') });
+  }
+  return notices;
 }
 
 export default function App(): JSX.Element {
@@ -628,26 +681,16 @@ export default function App(): JSX.Element {
     (ids: string[]) => {
       void exportSelectionMbox(key, ids)
         .then((result) => {
-          if (result.failed.length === 0) {
-            notify('success', t('mail.exportDone'));
-            return;
+          if (result.failed.length > 0) {
+            console.warn('[pigeon] selection backup could not export', result.failed);
           }
-          // Name what is missing instead of a bare count: a partial archive
-          // the user cannot audit is worse than a visible failure. A partial
-          // archive is never also reported as a complete one.
-          console.warn('[pigeon] selection backup could not export', result.failed);
-          notify(
-            'info',
-            t('mail.exportPartial', {
-              done: result.exported,
-              total: ids.length,
-              failed: result.failed.length,
-            }),
-          );
+          for (const notice of selectionBackupNotices(t, result, ids.length, i18nInstance.language)) {
+            notify(notice.kind, notice.message);
+          }
         })
         .catch(notifyExportError);
     },
-    [key, notify, notifyExportError, t],
+    [i18nInstance.language, key, notify, notifyExportError, t],
   );
 
   const handleEmptyTrash = useCallback(() => {

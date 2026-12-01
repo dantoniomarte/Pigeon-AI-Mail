@@ -40,6 +40,20 @@ import type { SentStatus } from '../api';
 import type { LoadState } from '../App';
 import { PigeonArt } from './MailList';
 
+/**
+ * Size above which a download asks for confirmation first (Gitea #30): the
+ * attachment's size is known before the transfer, so the user can decide
+ * whether an 84 MB file is worth the wait instead of finding out mid-download.
+ */
+export const ATTACHMENT_WARNING_BYTES = 25 * 1024 * 1024;
+
+/** The one attachment transfer in flight: which row, how much arrived. */
+interface AttachmentProgress {
+  id: string;
+  received: number;
+  total: number | null;
+}
+
 export interface MailViewProps {
   mode: 'mail' | 'sent';
   /** Active folder — when 'spam', the spam button becomes 'Not spam' (issue #134). */
@@ -360,27 +374,129 @@ export default function MailView({
   );
 
   /* Attachment download (Gitea #27): the reader used to render the attachment
-     metadata as inert spans, so a received file could not be opened at all. */
+     metadata as inert spans, so a received file could not be opened at all.
+     Gitea #30 adds what the opaque `await fetchAttachment(...)` lacked: a size
+     warning before a large transfer, streamed progress, and a way to cancel. */
   const [downloadingAttachment, setDownloadingAttachment] = useState<string | null>(null);
+  /** The row asking for confirmation before a large download (id, or null). */
+  const [confirmingAttachment, setConfirmingAttachment] = useState<string | null>(null);
+  const [attachmentProgress, setAttachmentProgress] = useState<AttachmentProgress | null>(null);
   const [attachmentError, setAttachmentError] = useState<string | null>(null);
+  // The transfer's abort handle: the row's Cancel control aborts through it.
+  // It belongs to exactly one transfer at a time — the transfer that stored it
+  // is the only one allowed to release it (see `startAttachmentDownload`).
+  const attachmentAbort = useRef<AbortController | null>(null);
   useEffect(() => {
+    // Leaving the message cancels its transfer: the bytes are for a reader the
+    // user already left, and the next message must start from idle.
+    attachmentAbort.current?.abort();
+    attachmentAbort.current = null;
     setDownloadingAttachment(null);
+    setConfirmingAttachment(null);
+    setAttachmentProgress(null);
     setAttachmentError(null);
+    // Closing the reader is the same cancellation, but the body above does not
+    // run on unmount — only a cleanup does.
+    return () => {
+      attachmentAbort.current?.abort();
+      attachmentAbort.current = null;
+    };
   }, [message?.id]);
-  const downloadAttachment = useCallback(
+
+  const startAttachmentDownload = useCallback(
     (attachment: AttachmentMeta) => {
       if (message === null || downloadingAttachment !== null) {
         return;
       }
+      const controller = new AbortController();
+      attachmentAbort.current = controller;
+      setConfirmingAttachment(null);
       setDownloadingAttachment(attachment.id);
+      // The stored size is the first estimate; Content-Length corrects it once
+      // the response headers arrive.
+      setAttachmentProgress({
+        id: attachment.id,
+        received: 0,
+        total: attachment.size > 0 ? attachment.size : null,
+      });
       setAttachmentError(null);
-      void fetchAttachment(apiKey, message.id, attachment.id)
-        .then((blob) => downloadBlob(blob, attachment.filename))
-        .catch(() => setAttachmentError(t('mail.attachmentError')))
-        .finally(() => setDownloadingAttachment(null));
+      void fetchAttachment(apiKey, message.id, attachment.id, {
+        signal: controller.signal,
+        onProgress: (received, total) => {
+          // Progress belongs to the transfer that owns the handle too: a stale
+          // transfer reporting after a message switch used to overwrite the
+          // live row's progress, which is what renders its Cancel control.
+          if (attachmentAbort.current !== controller) {
+            return;
+          }
+          setAttachmentProgress({ id: attachment.id, received, total });
+        },
+      })
+        .then((blob) => {
+          // A transfer cancelled after its bytes arrived (a message switch) must
+          // not hand the browser a file the user walked away from.
+          if (controller.signal.aborted) {
+            return;
+          }
+          downloadBlob(blob, attachment.filename);
+        })
+        .catch(() => {
+          // A cancelled download is not a failure: no error, just back to idle.
+          if (controller.signal.aborted) {
+            return;
+          }
+          setAttachmentError(t('mail.attachmentError'));
+        })
+        .finally(() => {
+          // Only the transfer that owns the handle releases it: a stale
+          // transfer finishing after a message switch used to null the *new*
+          // transfer's controller, which silently disabled its Cancel button.
+          if (attachmentAbort.current !== controller) {
+            return;
+          }
+          attachmentAbort.current = null;
+          setDownloadingAttachment((current) => (current === attachment.id ? null : current));
+          setAttachmentProgress((current) => (current !== null && current.id === attachment.id ? null : current));
+        });
     },
     [apiKey, downloadingAttachment, message, t],
   );
+
+  const handleAttachmentClick = useCallback(
+    (attachment: AttachmentMeta) => {
+      // Either branch starts something new, so the previous failure is stale:
+      // "could not be downloaded" must not sit above a row that is only asking
+      // for confirmation now.
+      setAttachmentError(null);
+      // Above the warning size the first click only asks (Gitea #30): an 84 MB
+      // transfer is not something a stray click should start.
+      if (attachment.size > ATTACHMENT_WARNING_BYTES) {
+        setConfirmingAttachment(attachment.id);
+        return;
+      }
+      startAttachmentDownload(attachment);
+    },
+    [startAttachmentDownload],
+  );
+
+  const cancelAttachmentDownload = useCallback(() => {
+    attachmentAbort.current?.abort();
+  }, []);
+
+  /** Progress copy for one row, or null when it is not the active transfer. */
+  const attachmentProgressLabel = (attachment: AttachmentMeta): string | null => {
+    if (attachmentProgress === null || attachmentProgress.id !== attachment.id) {
+      return null;
+    }
+    const total = attachmentProgress.total ?? (attachment.size > 0 ? attachment.size : null);
+    if (total !== null && total > 0) {
+      const percent = Math.min(100, Math.round((attachmentProgress.received / total) * 100));
+      return t('mail.attachmentProgress', { percent });
+    }
+    return t('mail.attachmentProgressSize', {
+      size: formatSize(attachmentProgress.received, i18n.language),
+    });
+  };
 
   const fullDate =
     message?.created_at !== undefined
@@ -573,30 +689,75 @@ export default function MailView({
               </p>
             ) : null}
             <ul className="attachment-list">
-              {message.attachments.map((attachment) => (
-                <li className="attachment" key={attachment.id}>
-                  {/* A real button: Enter/Space download, and the row is a
-                      normal tab stop (Gitea #27). Every row is disabled while
-                      any download runs: the shared guard rejects a second
-                      click, so a clickable-looking row would just do nothing. */}
-                  <button
-                    type="button"
-                    className="attachment__button"
-                    onClick={() => downloadAttachment(attachment)}
-                    disabled={downloadingAttachment !== null}
-                    aria-label={t('mail.downloadAttachment', { filename: attachment.filename })}
-                    title={t('mail.downloadAttachment', { filename: attachment.filename })}
-                  >
-                    <span className="attachment__icon" aria-hidden="true">
-                      <Paperclip size={15} />
-                    </span>
-                    <span className="attachment__meta">
-                      <span className="attachment__name">{attachment.filename}</span>
-                      <span className="attachment__size">{formatSize(attachment.size, i18n.language)}</span>
-                    </span>
-                  </button>
-                </li>
-              ))}
+              {message.attachments.map((attachment) => {
+                const confirming = confirmingAttachment === attachment.id && downloadingAttachment === null;
+                const progressLabel = attachmentProgressLabel(attachment);
+                const rowLabel = t('mail.downloadAttachment', { filename: attachment.filename });
+                return (
+                  <li className="attachment" key={attachment.id}>
+                    {/* A real button: Enter/Space download, and the row is a
+                        normal tab stop (Gitea #27). Every row is disabled while
+                        any download runs: the shared guard rejects a second
+                        click, so a clickable-looking row would just do nothing. */}
+                    <button
+                      type="button"
+                      className="attachment__button"
+                      onClick={() => handleAttachmentClick(attachment)}
+                      disabled={downloadingAttachment !== null}
+                      aria-label={rowLabel}
+                      title={rowLabel}
+                    >
+                      <span className="attachment__icon" aria-hidden="true">
+                        <Paperclip size={15} />
+                      </span>
+                      <span className="attachment__meta">
+                        <span className="attachment__name">{attachment.filename}</span>
+                        <span className="attachment__size">{formatSize(attachment.size, i18n.language)}</span>
+                      </span>
+                    </button>
+                    {/* Size warning (Gitea #30): the first click on a large
+                        attachment only arms these two buttons. */}
+                    {confirming ? (
+                      <span className="attachment__actions">
+                        <span className="attachment__confirm">
+                          {t('mail.attachmentConfirm', {
+                            size: formatSize(attachment.size, i18n.language),
+                          })}
+                        </span>
+                        <button
+                          type="button"
+                          className="attachment__action"
+                          onClick={() => startAttachmentDownload(attachment)}
+                        >
+                          {t('mail.attachmentConfirmStart')}
+                        </button>
+                        <button
+                          type="button"
+                          className="attachment__action"
+                          onClick={() => setConfirmingAttachment(null)}
+                        >
+                          {t('common.cancel')}
+                        </button>
+                      </span>
+                    ) : null}
+                    {/* In-flight progress and the way out of it. */}
+                    {progressLabel !== null ? (
+                      <span className="attachment__actions">
+                        <span className="attachment__progress" aria-live="polite">
+                          {progressLabel}
+                        </span>
+                        <button
+                          type="button"
+                          className="attachment__action"
+                          onClick={cancelAttachmentDownload}
+                        >
+                          {t('common.cancel')}
+                        </button>
+                      </span>
+                    ) : null}
+                  </li>
+                );
+              })}
             </ul>
           </div>
         ) : null}

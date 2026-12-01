@@ -2073,15 +2073,32 @@ export async function emptyTrash(key: string | null): Promise<number> {
  * sealed envelope, so without the flag the browser saves the ciphertext. It is
  * the same flag the message reader uses for bodies, and it needs a `full`-scope
  * key or session — which is what the webmail carries.
+ *
+ * The response is read as a stream (Gitea #30): the old single `blob()` await
+ * left a large attachment behind an inert row with no progress and no way out.
+ * `onProgress` ticks per chunk, `signal` cancels the transfer, and an abort
+ * rejects with the runtime's `AbortError` unchanged so the caller can tell a
+ * cancel from a failure.
  */
+export interface AttachmentFetchOptions {
+  /** Called per chunk with the bytes so far; `totalBytes` is null without a Content-Length. */
+  onProgress?: (bytesReceived: number, totalBytes: number | null) => void;
+  /** Cancels the transfer; the rejection keeps the `AbortError` name. */
+  signal?: AbortSignal;
+}
+
 export async function fetchAttachment(
   key: string | null,
   messageId: string,
   attachmentId: string,
+  options: AttachmentFetchOptions = {},
 ): Promise<Blob> {
   const response = await fetch(
     `/v1/messages/${encodeURIComponent(messageId)}/attachments/${encodeURIComponent(attachmentId)}?sealed=false`,
-    { headers: key !== null && key.length > 0 ? { Authorization: `Bearer ${key}` } : {} },
+    {
+      headers: key !== null && key.length > 0 ? { Authorization: `Bearer ${key}` } : {},
+      signal: options.signal,
+    },
   );
   if (!response.ok) {
     throw new ApiError(
@@ -2091,7 +2108,35 @@ export async function fetchAttachment(
       parseRetryAfter(response.headers.get('Retry-After')),
     );
   }
-  return response.blob();
+  const declared = response.headers.get('Content-Length');
+  const parsed = declared === null ? Number.NaN : Number.parseInt(declared, 10);
+  const totalBytes = Number.isFinite(parsed) ? parsed : null;
+  const stream = response.body;
+  if (stream === null || stream === undefined) {
+    // A response without a stream (a test double, an older runtime): the blob is
+    // the only way in and progress degrades to a single final tick.
+    const blob = await response.blob();
+    options.onProgress?.(blob.size, totalBytes ?? blob.size);
+    return blob;
+  }
+  const reader = stream.getReader();
+  const chunks: BlobPart[] = [];
+  let received = 0;
+  for (;;) {
+    // An abort makes this read reject with `AbortError`; it is deliberately not
+    // caught — the caller decides that a cancelled download is not a failure.
+    const { done, value } = await reader.read();
+    if (done) {
+      break;
+    }
+    if (value === undefined) {
+      continue;
+    }
+    chunks.push(value);
+    received += value.byteLength;
+    options.onProgress?.(received, totalBytes);
+  }
+  return new Blob(chunks, { type: response.headers.get('Content-Type') ?? '' });
 }
 
 /* Backups ---------------------------------------------------------- */
@@ -2126,9 +2171,25 @@ export const EXPORT_CONCURRENCY = 3;
 /** One retry for a rate-limited export, after the limiter's window refills. */
 export const EXPORT_RETRY_DELAY_MS = 1200;
 
+/**
+ * How many archive bytes a selection backup keeps in memory (Gitea #29).
+ *
+ * The documents are escaped into their mbox parts as they arrive and the raw
+ * response bytes are dropped, so this cap bounds the RETAINED archive bytes —
+ * one copy of the archive. It is not the whole footprint of the run: the mboxrd
+ * escape transposes each document through a transient buffer of its own, and
+ * `new Blob(parts)` copies the retained bytes once more when the file is
+ * assembled. Both are per-document and bounded by the largest selected message,
+ * not by this cap. Above it the export stops fetching and hands back the
+ * partial archive instead of growing until the tab dies.
+ */
+export const EXPORT_MAX_RETAINED_BYTES = 512 * 1024 * 1024;
+
 export interface SelectionExportOptions {
   concurrency?: number;
   retryDelayMs?: number;
+  /** Bytes the archive may retain; tests pass a tiny cap to exercise it. */
+  maxRetainedBytes?: number;
 }
 
 export interface SelectionExportResult {
@@ -2136,6 +2197,10 @@ export interface SelectionExportResult {
   exported: number;
   /** Ids the server never handed over, in selection order. */
   failed: string[];
+  /** True when the cap stopped the run before every selected id was fetched. */
+  capped: boolean;
+  /** Bytes the archive holds — the only document bytes retained at the end. */
+  bytesRetained: number;
 }
 
 /** Hand bytes to the browser as a file download. */
@@ -2193,60 +2258,100 @@ export async function exportSelectionMbox(
   ids: string[],
   options: SelectionExportOptions = {},
 ): Promise<SelectionExportResult> {
-  const { documents, failed } = await collectSelectionDocuments(key, ids, options);
-  // Byte parts all the way: the stored documents' exact bytes are concatenated
-  // with From_ separators and mboxrd-escaped at the byte level, so 8-bit mail
-  // round-trips identically (no lossy text decode on this path).
-  const parts: Uint8Array<ArrayBuffer>[] = [];
-  const encoder = new TextEncoder();
-  const fromLine = encoder.encode(`From backup@pigeon.local ${new Date().toUTCString()}\n`);
-  const newline = encoder.encode('\n');
-  // Selection order, not completion order: the archive must read like the list.
-  for (const id of ids) {
-    const document = documents.get(id);
-    if (document === undefined) {
-      continue;
-    }
-    parts.push(fromLine);
-    parts.push(mboxEscapeBytes(document));
-    const last = parts[parts.length - 1];
-    if (last !== undefined && last[last.length - 1] !== 0x0a) {
-      parts.push(newline);
-    }
-    parts.push(newline);
-  }
+  const { parts, exported, failed, capped, bytesRetained } = await collectSelectionDocuments(key, ids, options);
   if (parts.length === 0) {
     throw new ApiError('all exports failed', 500, 'http-error');
   }
+  // The parts are already escaped mbox messages in selection order. Assembling
+  // the Blob copies the retained bytes once more (the browser owns that copy);
+  // no other document bytes are kept alive past this point.
   const blob = new Blob(parts, { type: 'application/mbox' });
   const stamp = new Date().toISOString().slice(0, 10);
   downloadBlob(blob, `pigeon-selection-${stamp}.mbox`);
-  return { exported: ids.length - failed.length, failed };
+  return { exported, failed, capped, bytesRetained };
 }
 
 /**
- * Fetch the selected messages' documents with bounded concurrency.
+ * One document's mbox part: its `From ` separator, the mboxrd-escaped bytes and
+ * the single blank separator line before the next message. Byte-level all the
+ * way, so 8-bit mail round-trips identically (no lossy text decode).
+ */
+function mboxPart(document: Uint8Array): Uint8Array<ArrayBuffer>[] {
+  const encoder = new TextEncoder();
+  const fromLine = encoder.encode(`From backup@pigeon.local ${new Date().toUTCString()}\n`);
+  const escaped = mboxEscapeBytes(document);
+  const parts: Uint8Array<ArrayBuffer>[] = [fromLine, escaped];
+  // Exactly one blank separator line: a document that already ends in LF gets
+  // only the separator, anything else gets its terminator first.
+  if (escaped.length === 0 || escaped[escaped.length - 1] !== 0x0a) {
+    parts.push(encoder.encode('\n'));
+  }
+  parts.push(encoder.encode('\n'));
+  return parts;
+}
+
+/** What one selection pass retained: the archive parts, nothing else. */
+export interface SelectionCollectResult {
+  /** mbox parts in selection order (From_ line, escaped bytes, blank line). */
+  parts: Uint8Array<ArrayBuffer>[];
+  /** Documents that made it into the archive. */
+  exported: number;
+  /** Ids the server never handed over, in selection order. */
+  failed: string[];
+  /** True when some selected id was never fetched because the cap was reached. */
+  capped: boolean;
+  /** Sum of the retained part lengths. */
+  bytesRetained: number;
+}
+
+/**
+ * Fetch the selected messages' documents with bounded concurrency and turn each
+ * one into its mbox part immediately (Gitea #29).
  *
  * Three requests in flight keeps a selection well inside the documented limiter;
  * a rate-limited (429/503) or network-failed id is retried once. A 429/503 that
- * carries `Retry-After` is retried no sooner than the server asked. Documents are
- * keyed by id and returned in selection order by the caller, whatever order the
- * workers finished in.
+ * carries `Retry-After` is retried no sooner than the server asked.
+ *
+ * The raw document is escaped into its part and dropped as soon as it arrives:
+ * the parts array is the only copy of the archive retained between documents
+ * (the escape itself needs one transient buffer per document). One slot per
+ * selected message keeps selection order whatever order the workers finish in.
+ * A cumulative byte cap bounds that array; once it is reached no further fetch
+ * starts and the caller gets the partial archive plus `capped: true`. Nothing
+ * already fetched is discarded.
  */
 export async function collectSelectionDocuments(
   key: string | null,
   ids: string[],
   options: SelectionExportOptions = {},
-): Promise<{ documents: Map<string, Uint8Array<ArrayBuffer>>; failed: string[] }> {
+): Promise<SelectionCollectResult> {
   const concurrency = Math.max(1, options.concurrency ?? EXPORT_CONCURRENCY);
   const retryDelayMs = options.retryDelayMs ?? EXPORT_RETRY_DELAY_MS;
-  const documents = new Map<string, Uint8Array<ArrayBuffer>>();
+  const maxRetainedBytes = options.maxRetainedBytes ?? EXPORT_MAX_RETAINED_BYTES;
+  const slots: (Uint8Array<ArrayBuffer>[] | null)[] = ids.map(() => null);
+  const attempted: boolean[] = ids.map(() => false);
+  let bytesRetained = 0;
+  let capped = false;
   let next = 0;
 
-  const fetchOne = async (id: string): Promise<void> => {
+  const retain = (index: number, document: Uint8Array<ArrayBuffer>): void => {
+    const parts = mboxPart(document);
+    slots[index] = parts;
+    for (const part of parts) {
+      bytesRetained += part.byteLength;
+    }
+    // Checked after retaining: the document that crossed the cap stays in the
+    // archive (its bytes are already here), but the next one never starts.
+    if (bytesRetained >= maxRetainedBytes) {
+      capped = true;
+    }
+  };
+
+  const fetchOne = async (index: number, id: string): Promise<void> => {
+    attempted[index] = true;
     let waitMs = retryDelayMs;
     try {
-      documents.set(id, await fetchMessageEml(key, id));
+      retain(index, await fetchMessageEml(key, id));
       return;
     } catch (error) {
       // A rate-limit refusal or a dropped connection is worth a second attempt;
@@ -2267,7 +2372,7 @@ export async function collectSelectionDocuments(
       setTimeout(resolve, waitMs);
     });
     try {
-      documents.set(id, await fetchMessageEml(key, id));
+      retain(index, await fetchMessageEml(key, id));
     } catch {
       // Reported through `failed` below.
     }
@@ -2275,18 +2380,43 @@ export async function collectSelectionDocuments(
 
   const worker = async (): Promise<void> => {
     for (;;) {
+      // No new request once the cap is reached: the remaining ids stay
+      // unrequested rather than being fetched and thrown away.
+      if (capped) {
+        return;
+      }
       const index = next;
       next += 1;
       const id = ids[index];
       if (id === undefined) {
         return;
       }
-      await fetchOne(id);
+      await fetchOne(index, id);
     }
   };
 
   await Promise.all(Array.from({ length: Math.min(concurrency, ids.length) }, () => worker()));
-  return { documents, failed: ids.filter((id) => !documents.has(id)) };
+
+  const parts: Uint8Array<ArrayBuffer>[] = [];
+  const failed: string[] = [];
+  let exported = 0;
+  ids.forEach((id, index) => {
+    const slot = slots[index];
+    if (slot !== null) {
+      parts.push(...slot);
+      exported += 1;
+    } else if (attempted[index] === true) {
+      // Only an attempted id can have failed: an id the cap kept out was never
+      // refused by the server, and `capped` is what reports it.
+      failed.push(id);
+    }
+  });
+  // `capped` means "some selected id was never fetched", not "the byte total
+  // reached the cap": a cap crossed by the very last document retained
+  // everything the user selected, and reporting that as capped would hide a
+  // complete backup behind an "export the rest separately" notice. `attempted`
+  // is the honest source — an id is archived, refused, or never requested.
+  return { parts, exported, failed, capped: capped && attempted.includes(false), bytesRetained };
 }
 
 /** mboxrd escape on bytes (client twin of the server's mbox_escape_bytes). */

@@ -1,6 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi, type Mock } from 'vitest';
 
-import { ApiError, EXPORT_RETRY_DELAY_MS, exportSelectionMbox } from './api';
+import {
+  ApiError,
+  EXPORT_MAX_RETAINED_BYTES,
+  EXPORT_RETRY_DELAY_MS,
+  collectSelectionDocuments,
+  exportSelectionMbox,
+} from './api';
 
 /**
  * Gitea #20: the selection backup used to fire one `export` request per selected
@@ -198,5 +204,109 @@ describe('selection backup runner (Gitea #20)', () => {
     expect(text.match(/body\r\n\nFrom backup@pigeon\.local /g)).toHaveLength(1);
     expect(text).not.toContain('body\r\n\n\n');
     expect(text.endsWith('body\r\n\n')).toBe(true);
+  });
+});
+
+/**
+ * Gitea #29: the runner kept every fetched document in a `Map<id, Uint8Array>`
+ * and the archive assembly then copied those bytes again — a 100 × 10 MB
+ * selection held ~1 GB before anything was written. The fix keeps one copy of
+ * the archive bytes and caps how much the tab retains at once.
+ */
+describe('selection backup memory (Gitea #29)', () => {
+  let createObjectURL: Mock<(blob: Blob) => string>;
+  let anchorClick: Mock<() => void>;
+
+  beforeEach(() => {
+    createObjectURL = vi.fn<(blob: Blob) => string>(() => 'blob:selection');
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: createObjectURL });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    anchorClick = vi.fn<() => void>();
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(anchorClick);
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  const readBlob = (blob: Blob): Promise<string> =>
+    new Promise<string>((resolve, reject) => {
+      const reader = new FileReader();
+      reader.onload = () => resolve(String(reader.result));
+      reader.onerror = () => reject(reader.error as Error);
+      reader.readAsText(blob);
+    });
+
+  it('stops fetching at the retention cap and reports the partial archive as capped', async () => {
+    // A 1-byte cap is the deterministic version of "the next document would
+    // exceed the cap": the workers already in flight finish, nothing else starts.
+    const ids = ['msg_a', 'msg_b', 'msg_c', 'msg_d', 'msg_e', 'msg_f'];
+    const fetchMock = vi.fn(async () => {
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      return response({ bytes: MESSAGE_BODY });
+    });
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await exportSelectionMbox('pk_test_key', ids, { maxRetainedBytes: 1 });
+
+    // Bounded concurrency 3 means three fetches had already started; the cap
+    // stops every fetch after them, so the remaining ids are never requested.
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result.capped).toBe(true);
+    // Ids the cap kept out are not "failures": the server never refused them.
+    expect(result.failed).toEqual([]);
+    expect(result.exported).toBe(3);
+
+    const blob = createObjectURL.mock.calls[0]?.[0] as Blob;
+    // The archive is what was retained: the partial download is still produced.
+    expect(result.bytesRetained).toBe(blob.size);
+    const text = await readBlob(blob);
+    expect(text.match(/^From backup@pigeon\.local /gm)).toHaveLength(3);
+  });
+
+  it('does not report capped when the cap was crossed by the last selected document', async () => {
+    // Concurrency 3 means all three fetches are already in flight when the first
+    // document is retained: the cap is crossed, but no selected id was left
+    // out, so the archive is complete and `capped` would be a lie.
+    const fetchMock = vi.fn(async () => response({ bytes: MESSAGE_BODY }));
+    vi.stubGlobal('fetch', fetchMock);
+
+    const result = await exportSelectionMbox('pk_test_key', ['msg_a', 'msg_b', 'msg_c'], {
+      maxRetainedBytes: 1,
+    });
+
+    expect(fetchMock).toHaveBeenCalledTimes(3);
+    expect(result.exported).toBe(3);
+    expect(result.failed).toEqual([]);
+    expect(result.capped).toBe(false);
+  });
+
+  it('retains one copy of the archive bytes, not a document map plus the archive', async () => {
+    vi.stubGlobal('fetch', vi.fn(async () => response({ bytes: MESSAGE_BODY })));
+
+    await exportSelectionMbox('pk_test_key', ['msg_a']);
+    const single = createObjectURL.mock.calls[0]?.[0] as Blob;
+    createObjectURL.mockClear();
+    const pair = await exportSelectionMbox('pk_test_key', ['msg_a', 'msg_b']);
+    const pairBlob = createObjectURL.mock.calls[0]?.[0] as Blob;
+
+    // Two messages are exactly twice one message: the archive adds no second
+    // copy of anything, and the retained-byte accounting matches the file.
+    expect(pairBlob.size).toBe(single.size * 2);
+    expect(pair.bytesRetained).toBe(pairBlob.size);
+    expect(pair.capped).toBe(false);
+
+    const collected = await collectSelectionDocuments('pk_test_key', ['msg_a', 'msg_b']);
+    // No intermediate `documents` map survives the run: the escaped mbox parts
+    // are the only bytes held, and they add up to what the archive weighs.
+    expect(Object.keys(collected)).not.toContain('documents');
+    const retained = collected.parts.reduce((sum, part) => sum + part.byteLength, 0);
+    expect(retained).toBe(collected.bytesRetained);
+    expect(collected.bytesRetained).toBe(pairBlob.size);
+  });
+
+  it('caps at 512 MiB by default', () => {
+    expect(EXPORT_MAX_RETAINED_BYTES).toBe(512 * 1024 * 1024);
   });
 });
