@@ -76,12 +76,12 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_message",
-            description: "Get one message by id. Returns the decrypted body text and auth verdicts (SPF/DKIM/DMARC).",
+            description: "Get one message by id, decrypted. Returns id, from, to, subject, direction, folder, read, created_at, plus the body: text (plain text) and html, each present only when the message carries it. Accepts the msg_ id from list_messages or the eml_ id send_email returns.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["id"],
                 "properties": {
-                    "id": { "type": "string", "pattern": "^msg_[a-z0-9]+$", "description": "Message id (msg_...)" }
+                    "id": { "type": "string", "description": "Message id (msg_... or the eml_... id returned by send_email)" }
                 }
             }),
         },
@@ -455,7 +455,7 @@ pub async fn dispatch(
         // messaging
         "send_email" => send_email(args, state).await,
         "list_messages" => list_messages(args, state).await,
-        "get_message" => get_message(args, state).await,
+        "get_message" => mail::get_message(args, state),
         "export_message" => mail::export_message(args, state),
         "export_folder" => mail::export_folder(args, state),
         "create_template" => create_template(args, state).await,
@@ -612,40 +612,6 @@ async fn list_messages(args: &serde_json::Value, state: &McpState) -> Result<Str
         .collect();
 
     Ok(serde_json::json!({ "items": items, "count": items.len() }).to_string())
-}
-
-async fn get_message(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
-    let id_str = args
-        .get("id")
-        .and_then(|s| s.as_str())
-        .ok_or("missing 'id'")?;
-    let id_num = aux::message_row_id(id_str)?;
-
-    let msg = state
-        .store
-        .get_message(id_num)
-        .map_err(|e| format!("not found: {e}"))?;
-
-    // Decrypt the sealed body
-    let aad = format!("account:{}:message:{}", msg.account_id, msg.id);
-    let _content_key = state
-        .master_key
-        .unwrap_content_key(&msg.sealed_body, aad.as_bytes())
-        .map_err(|e| format!("unwrap key: {e}"))?;
-
-    // The sealed body IS the wrapped content key; unwrap then decrypt the actual body
-    // For now, return metadata + sealed body presence
-    let body_present = !msg.sealed_body.is_empty();
-
-    Ok(serde_json::json!({
-        "id": aux::message_public_id(msg.id),
-        "from": msg.from_addr.to_string(),
-        "to": msg.to_addrs.iter().map(|a| a.to_string()).collect::<Vec<_>>(),
-        "subject": msg.subject,
-        "direction": if msg.direction == pigeon_core::Direction::In { "inbound" } else { "outbound" },
-        "sealed": body_present,
-        "created_at": msg.created_at,
-    }).to_string())
 }
 
 async fn create_template(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
@@ -821,6 +787,225 @@ mod tests {
             "list must not leak it: {listed}"
         );
         assert!(listed.contains(&id), "{listed}");
+    }
+
+    /// Gitea #44: `get_message` must read the body, not just the metadata.
+    ///
+    /// A real send stores the sealed document and its wrapped content key in
+    /// the lifecycle row; reading it back is lookup → unwrap → open. Before the
+    /// fix the handler fed the *sealed body* into the master-key unwrap, so
+    /// every call answered `unwrap key: decryption failed`.
+    #[tokio::test]
+    async fn get_message_returns_the_decrypted_body() {
+        let (_dir, state) = state();
+        let probe = "probe-issue-44-decrypted-body";
+        let sent = dispatch(
+            "send_email",
+            &serde_json::json!({
+                "to": ["admin@pigeon.local"],
+                "subject": "issue 44 probe",
+                "text": format!("hello {probe}"),
+            }),
+            &state,
+        )
+        .await
+        .expect("send");
+        let sent: serde_json::Value = serde_json::from_str(&sent).expect("json");
+        let email_id = sent["id"].as_str().expect("email id").to_string();
+        // The send surface answers with the `eml_` lifecycle id; the mailbox
+        // reader takes the `msg_` id of the same row, so resolve it the way a
+        // caller holding the lifecycle id does.
+        let row_id = state
+            .api_db
+            .email_by_public_id(aux::DEFAULT_ACCOUNT_ID, &email_id)
+            .expect("lifecycle lookup")
+            .expect("the send must leave a lifecycle row")
+            .message_id;
+        let id = aux::message_public_id(row_id);
+
+        let read = dispatch("get_message", &serde_json::json!({ "id": id }), &state)
+            .await
+            .expect("get_message must decrypt the stored body");
+        let read: serde_json::Value = serde_json::from_str(&read).expect("json");
+        let body = read["text"]
+            .as_str()
+            .or_else(|| read["html"].as_str())
+            .unwrap_or_default();
+        assert!(
+            body.contains(probe),
+            "the readable body must carry the probe {probe:?}: {read}"
+        );
+    }
+
+    /// The lifecycle id `send_email` returns must be readable directly: an
+    /// agent that just sent mail holds `eml_...`, not the derived `msg_` id.
+    /// A generated lifecycle id is hex too, so resolving it as a row id first
+    /// answered `not found` for mail the agent itself had just written.
+    #[tokio::test]
+    async fn get_message_accepts_the_lifecycle_id_send_email_returns() {
+        let (_dir, state) = state();
+        let probe = "probe-issue-44-lifecycle-id";
+        let sent = dispatch(
+            "send_email",
+            &serde_json::json!({
+                "to": ["admin@pigeon.local"],
+                "subject": "lifecycle id probe",
+                "text": format!("body {probe}"),
+            }),
+            &state,
+        )
+        .await
+        .expect("send");
+        let sent: serde_json::Value = serde_json::from_str(&sent).expect("json");
+        let email_id = sent["id"].as_str().expect("email id").to_string();
+        assert!(email_id.starts_with("eml_"), "{sent}");
+
+        let read = dispatch(
+            "get_message",
+            &serde_json::json!({ "id": email_id }),
+            &state,
+        )
+        .await
+        .expect("the lifecycle id send_email returned must be readable");
+        let read: serde_json::Value = serde_json::from_str(&read).expect("json");
+        let body = read["text"]
+            .as_str()
+            .or_else(|| read["html"].as_str())
+            .unwrap_or_default();
+        assert!(body.contains(probe), "{read}");
+    }
+
+    /// Reading a message another account owns stays refused, and the refusal is
+    /// ownership, not a decryption accident: the foreign row carries a valid
+    /// wrapped key, so only the account check can stop the read.
+    #[tokio::test]
+    async fn get_message_scopes_to_the_actor() {
+        let (_dir, state) = state();
+        let other = pigeon_core::EmailAddress::parse("member@example.org").expect("address");
+        let other_id = state.store.create_account(&other).expect("second account");
+        assert_ne!(other_id, aux::DEFAULT_ACCOUNT_ID);
+
+        let reserved = state.store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{other_id}:message:{reserved}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let sealed = pigeon_crypto::seal_content(
+            &content_key,
+            b"Subject: theirs\r\n\r\nnot yours\r\n",
+            aad.as_bytes(),
+        )
+        .expect("seal body");
+        let wrapped = state
+            .master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
+        state
+            .store
+            .insert_message(
+                store::NewMessage {
+                    account_id: other_id,
+                    direction: pigeon_core::Direction::In,
+                    from_addr: pigeon_core::EmailAddress::parse("stranger@example.org")
+                        .expect("sender"),
+                    to_addrs: vec![other.clone()],
+                    subject: "theirs".to_string(),
+                    sealed_body: sealed,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                reserved,
+            )
+            .expect("insert foreign message");
+        state
+            .api_db
+            .insert_email(&pigeon_api::db::NewEmail {
+                account_id: other_id,
+                message_id: reserved,
+                public_id: aux::message_public_id(reserved),
+                status: "received".to_string(),
+                to_addrs: vec![other.to_string()],
+                cc_addrs: Vec::new(),
+                tags: Vec::new(),
+                sandbox: false,
+                e2e: "tls_only".to_string(),
+                wrapped_key: wrapped,
+            })
+            .expect("foreign lifecycle row");
+
+        let error = dispatch(
+            "get_message",
+            &serde_json::json!({ "id": aux::message_public_id(reserved) }),
+            &state,
+        )
+        .await
+        .expect_err("a foreign message must never be readable");
+        assert!(error.contains("belongs to another account"), "{error}");
+        assert!(!error.contains("unwrap"), "{error}");
+    }
+
+    /// The shared-helper refactor must leave `export_message` byte-identical:
+    /// same decrypted document, same response shape.
+    #[tokio::test]
+    async fn export_message_still_works_after_the_refactor() {
+        let (_dir, state) = state();
+        let sent = dispatch(
+            "send_email",
+            &serde_json::json!({
+                "to": ["admin@pigeon.local"],
+                "subject": "export pin",
+                "text": "export-probe-body",
+            }),
+            &state,
+        )
+        .await
+        .expect("send");
+        let sent: serde_json::Value = serde_json::from_str(&sent).expect("json");
+        let row_id = state
+            .api_db
+            .email_by_public_id(
+                aux::DEFAULT_ACCOUNT_ID,
+                sent["id"].as_str().expect("email id"),
+            )
+            .expect("lifecycle lookup")
+            .expect("lifecycle row")
+            .message_id;
+
+        let exported = dispatch(
+            "export_message",
+            &serde_json::json!({ "id": aux::message_public_id(row_id) }),
+            &state,
+        )
+        .await
+        .expect("export");
+        let exported: serde_json::Value = serde_json::from_str(&exported).expect("json");
+        assert_eq!(exported["format"], "rfc822", "{exported}");
+        let eml = exported["eml"].as_str().expect("eml");
+        assert!(eml.contains("Subject: export pin"), "{eml}");
+        // The lifecycle id send_email returned is accepted directly: the
+        // send → export flow uses the id the caller already holds.
+        let exported_by_lifecycle = dispatch(
+            "export_message",
+            &serde_json::json!({ "id": sent["id"].as_str().expect("email id") }),
+            &state,
+        )
+        .await
+        .expect("export by lifecycle id");
+        let by_lifecycle: serde_json::Value =
+            serde_json::from_str(&exported_by_lifecycle).expect("json");
+        assert_eq!(by_lifecycle["eml"], exported["eml"], "{by_lifecycle}");
+        // The wire form encodes the body part; the pin is that the exported
+        // bytes still read as the sent message (same reader as the HTTP view).
+        let (text, _) = pigeon_api::mime_read::split_parts(eml.as_bytes());
+        assert!(
+            text.as_deref()
+                .unwrap_or_default()
+                .contains("export-probe-body"),
+            "the exported document must still read as the message: {eml}"
+        );
+        assert_eq!(
+            exported["bytes"].as_u64().expect("byte size") as usize,
+            eml.len(),
+            "the reported size is the document's own: {exported}"
+        );
     }
 
     /// The create path applies the same URL rule as `POST /v1/webhooks`.

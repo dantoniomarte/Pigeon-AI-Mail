@@ -19,10 +19,46 @@
 /// Returns `(None, None)` when the document holds no readable text part
 /// (PGP/MIME armor, binary bodies): the caller falls back to exposing the
 /// payload verbatim rather than silently truncating it.
-pub(crate) fn extract_parts(document: &[u8]) -> (Option<String>, Option<String>) {
+pub fn extract_parts(document: &[u8]) -> (Option<String>, Option<String>) {
     let mut found = Found::default();
     walk(split_entity(document), 0, &mut found);
     (found.text, found.html)
+}
+
+/// Split a decrypted stored document into the `body_text` / `body_html` pair.
+///
+/// Every stored body is a complete RFC822 document — the inbound SMTP path
+/// seals the received bytes with our trace header on top, and the send path
+/// seals [`crate::mime::build`] output. Clients read a message, not the wire:
+/// [`extract_parts`] walks the document and extracts the text/html parts.
+/// The JSON part pair (`{"text": …, "html": …}`) is kept as the first
+/// branch for historical payloads, and a document with no readable text part
+/// (PGP armor, binary bodies) is exposed verbatim rather than truncated.
+///
+/// One reader for every transport: the HTTP `?sealed=false` view and the MCP
+/// `get_message` tool both call this, so an agent and the webmail can never
+/// disagree about the same stored document.
+pub fn split_parts(plaintext: &[u8]) -> (Option<String>, Option<String>) {
+    #[derive(serde::Deserialize)]
+    struct Parts {
+        #[serde(default)]
+        text: Option<String>,
+        #[serde(default)]
+        html: Option<String>,
+    }
+    match serde_json::from_slice::<Parts>(plaintext) {
+        Ok(parts) => (parts.text, parts.html),
+        Err(_) => {
+            let (text, html) = extract_parts(plaintext);
+            if text.is_none() && html.is_none() {
+                // Nothing readable in the document (PGP armor, opaque binary
+                // parts): expose it as-is instead of silently truncating.
+                (Some(String::from_utf8_lossy(plaintext).into_owned()), None)
+            } else {
+                (text, html)
+            }
+        }
+    }
 }
 
 /// Hard cap on multipart/message nesting. Real mail nests a handful of levels;

@@ -176,36 +176,15 @@ pub fn draft_send(args: &serde_json::Value, state: &McpState) -> Result<String, 
 /// content key — the same bytes `GET /v1/messages/{id}/export` returns.
 pub fn export_message(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
     let actor = aux::actor(state)?;
-    let row_id = aux::message_row_id(aux::required_str(args, "id")?)?;
-    let message = owned_message(state, &actor, row_id)?;
-    let aad = format!("account:{}:message:{}", actor.account_id, message.id);
-    let stored = aux::api_db(state)?
-        .message_by_public_id(actor.account_id, &aux::message_public_id(row_id))
-        .map_err(|error| aux::store_error("could not resolve the message", error))?
-        .ok_or_else(|| {
-            format!(
-                "message {} has no lifecycle row to decrypt with",
-                aux::message_public_id(row_id)
-            )
-        })?;
-    let key = state
-        .master_key
-        .unwrap_content_key(
-            stored.wrapped_key.as_ref().ok_or_else(|| {
-                format!(
-                    "message {} has no wrapped content key",
-                    aux::message_public_id(row_id)
-                )
-            })?,
-            aad.as_bytes(),
-        )
-        .map_err(|error| format!("could not unwrap the content key: {error}"))?;
-    let document = pigeon_crypto::open_content(&key, &stored.sealed_body, aad.as_bytes())
-        .map_err(|error| format!("could not open the message body: {error}"))?;
+    // The lifecycle id send_email returns is accepted here too, so the
+    // send → export flow uses the id the caller already holds (same
+    // resolution get_message uses).
+    let row_id = resolve_message_row(state, &actor, aux::required_str(args, "id")?)?;
+    let (message, document) = decrypt_owned_message(state, &actor, row_id)?;
     let eml = String::from_utf8_lossy(&document).into_owned();
     aux::audit(state, "message.export", &aux::message_public_id(row_id));
     Ok(serde_json::json!({
-        "id": aux::message_public_id(row_id),
+        "id": aux::message_public_id(message.id),
         "format": "rfc822",
         "bytes": document.len(),
         "eml": eml,
@@ -353,6 +332,105 @@ pub fn mark_read(args: &serde_json::Value, state: &McpState) -> Result<String, S
         "folder": message.folder.as_str(),
     })
     .to_string())
+}
+
+/// `get_message` — one owned message, decrypted into a readable view.
+///
+/// The body read is the same sequence [`export_message`] uses (one shared
+/// helper, so the two tools can never decrypt differently): resolve the
+/// lifecycle row, unwrap the stored content key, open the sealed document, then
+/// split it into the `text`/`html` pair with the API's own reader
+/// ([`pigeon_api::mime_read::split_parts`]) — the same conversion the HTTP
+/// `?sealed=false` view applies. A part the document does not carry is omitted
+/// rather than sent as an empty string.
+pub fn get_message(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
+    let actor = aux::actor(state)?;
+    let raw_id = aux::required_str(args, "id")?;
+    let row_id = resolve_message_row(state, &actor, raw_id)?;
+    let (message, document) = decrypt_owned_message(state, &actor, row_id)?;
+    let (text, html) = pigeon_api::mime_read::split_parts(&document);
+    let mut view = serde_json::json!({
+        "id": aux::message_public_id(message.id),
+        "from": message.from_addr.to_string(),
+        "to": message.to_addrs.iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "subject": message.subject,
+        "direction": if message.direction == pigeon_core::Direction::In { "inbound" } else { "outbound" },
+        "folder": message.folder.as_str(),
+        "read": message.read_at.is_some(),
+        "created_at": message.created_at,
+    });
+    if let Some(object) = view.as_object_mut() {
+        if let Some(text) = text {
+            object.insert("text".to_string(), serde_json::Value::String(text));
+        }
+        if let Some(html) = html {
+            object.insert("html".to_string(), serde_json::Value::String(html));
+        }
+    }
+    Ok(view.to_string())
+}
+
+/// Resolve a caller-supplied id to the row it names.
+///
+/// Both id shapes resolve: the mailbox `msg_` form (a derived row id) and the
+/// `eml_` lifecycle id `send_email` itself returns. A lifecycle id is resolved
+/// through the lifecycle table **first**, because a generated id is hex too and
+/// would otherwise be misread as a row id — the reason a just-sent message was
+/// unreadable. The derived `eml_{row:08x}` alias keeps working as the fallback.
+fn resolve_message_row(state: &McpState, actor: &aux::Actor, raw_id: &str) -> Result<i64, String> {
+    let trimmed = raw_id.trim();
+    if trimmed.starts_with(pigeon_api::ids::EML) {
+        if let Some(stored) = aux::api_db(state)?
+            .email_by_public_id(actor.account_id, trimmed)
+            .map_err(|error| aux::store_error("could not resolve the message", error))?
+        {
+            return Ok(stored.message_id);
+        }
+        if let Ok(row_id) = aux::message_row_id(trimmed) {
+            return Ok(row_id);
+        }
+        return Err(format!("message {trimmed} not found"));
+    }
+    aux::message_row_id(raw_id)
+}
+
+/// Resolve, prove ownership, and decrypt one stored message.
+///
+/// The one wiring behind both body-reading tools: the ownership check runs
+/// first (a foreign id must never reach the master key), then the lifecycle row
+/// supplies the wrapped content key, and the sealed document is opened with the
+/// message's own associated data. Returns the row and the plaintext document.
+pub fn decrypt_owned_message(
+    state: &McpState,
+    actor: &aux::Actor,
+    row_id: i64,
+) -> Result<(MessageRow, Vec<u8>), String> {
+    let message = owned_message(state, actor, row_id)?;
+    let aad = format!("account:{}:message:{}", actor.account_id, message.id);
+    let stored = aux::api_db(state)?
+        .message_by_public_id(actor.account_id, &aux::message_public_id(row_id))
+        .map_err(|error| aux::store_error("could not resolve the message", error))?
+        .ok_or_else(|| {
+            format!(
+                "message {} has no lifecycle row to decrypt with",
+                aux::message_public_id(row_id)
+            )
+        })?;
+    let key = state
+        .master_key
+        .unwrap_content_key(
+            stored.wrapped_key.as_ref().ok_or_else(|| {
+                format!(
+                    "message {} has no wrapped content key",
+                    aux::message_public_id(row_id)
+                )
+            })?,
+            aad.as_bytes(),
+        )
+        .map_err(|error| format!("could not unwrap the content key: {error}"))?;
+    let document = pigeon_crypto::open_content(&key, &stored.sealed_body, aad.as_bytes())
+        .map_err(|error| format!("could not open the message body: {error}"))?;
+    Ok((message, document))
 }
 
 // ---------------------------------------------------------------- helpers

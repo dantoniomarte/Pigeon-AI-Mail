@@ -35,7 +35,7 @@ use crate::problem::{
     forbidden, internal, not_found, validation, FieldError, Problem, ProblemType,
 };
 use crate::state::AppState;
-use crate::{aad, ids};
+use crate::{aad, ids, mime_read::split_parts};
 
 /// Folders a listing or a move may name, in the order the contract documents
 /// them. Kept as strings so [`enum_param`] and the problem message share one
@@ -693,38 +693,6 @@ fn open_body(
     let message_aad = aad::message(account_id, stored.message_id);
     pigeon_crypto::open_content(&key, &stored.sealed_body, message_aad.as_bytes())
         .map_err(|error| internal(format!("could not open message body: {error}")))
-}
-
-/// Split plaintext into the `body_text` / `body_html` pair.
-///
-/// Every stored body is a complete RFC822 document — the inbound SMTP path
-/// seals the received bytes with our trace header on top, and the send path
-/// seals [`crate::mime::build`] output. Clients read a message, not the wire:
-/// [`crate::mime_read`] walks the document and extracts the text/html parts.
-/// The JSON part pair (`{"text": …, "html": …}`) is kept as the first
-/// branch for historical payloads, and a document with no readable text part
-/// (PGP armor, binary bodies) is exposed verbatim rather than truncated.
-fn split_parts(plaintext: &[u8]) -> (Option<String>, Option<String>) {
-    #[derive(serde::Deserialize)]
-    struct Parts {
-        #[serde(default)]
-        text: Option<String>,
-        #[serde(default)]
-        html: Option<String>,
-    }
-    match serde_json::from_slice::<Parts>(plaintext) {
-        Ok(parts) => (parts.text, parts.html),
-        Err(_) => {
-            let (text, html) = crate::mime_read::extract_parts(plaintext);
-            if text.is_none() && html.is_none() {
-                // Nothing readable in the document (PGP armor, opaque binary
-                // parts): expose it as-is instead of silently truncating.
-                (Some(String::from_utf8_lossy(plaintext).into_owned()), None)
-            } else {
-                (text, html)
-            }
-        }
-    }
 }
 
 /// Resolve either public id shape (`msg_` mailbox id or `eml_` sent id) to the

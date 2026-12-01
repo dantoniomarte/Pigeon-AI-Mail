@@ -166,7 +166,7 @@ result is a text content block containing JSON.
 |---|---|
 | `send_email` | `to`, `subject`, `text` required; optional `from`, `cc`, `html`, `tags`. Returns the email id + status. |
 | `list_messages` | `limit` (≤500), `offset`. Metadata only — ids for follow-up reads. |
-| `get_message` | `id` (`msg_…`) → body plus SPF/DKIM/DMARC verdicts. |
+| `get_message` | `id` (`msg_...` or the `eml_...` id `send_email` returned) → metadata plus the decrypted `text`/`html` body. |
 | `create_template` | `name` + `{{variables}}` in `subject`/`html`/`text`. |
 | `manage_webhooks` | `action: list\|create\|delete`; events `email.sent, email.delivery_delayed, email.bounced, email.failed, email.received`. Create returns the signing secret exactly once. |
 
