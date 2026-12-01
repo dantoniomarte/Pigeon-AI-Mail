@@ -42,6 +42,17 @@
 //!
 //! A random key whose prefix matches nothing costs no KDF at all, which is why
 //! the budget is charged on *failures* rather than on every attempt.
+//!
+//! # Behind a proxy the peer is the proxy
+//!
+//! The documented production topology puts a TLS terminator in front of `:8000`
+//! (`docs/DEPLOY.md`), so the TCP peer of every request is that proxy: address
+//! keyed budgets would collapse into one global bucket and five wrong logins
+//! would lock out the instance. [`resolve_client_ip`] therefore believes
+//! `X-Forwarded-For` **only** from a peer listed in `PIGEON_TRUSTED_PROXIES`
+//! (empty by default), and the login budget is additionally charged to the
+//! account being guessed at, so one mailbox's failures cannot lock out another
+//! (Gitea #6).
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -52,7 +63,7 @@ use axum::extract::{ConnectInfo, Request, State};
 use axum::http::{header, Extensions, HeaderMap, HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
-use pigeon_core::ApiKeyScope;
+use pigeon_core::{ApiKeyScope, IpCidr};
 use store::Storage;
 
 use crate::keys::key_prefix;
@@ -65,8 +76,17 @@ use crate::state::AppState;
 pub const MAX_VERIFY_FAILURES_PER_MINUTE: usize = 5;
 /// Length of the failure window.
 pub const FAILURE_WINDOW: Duration = Duration::from_secs(60);
-/// Failed logins / second-factor attempts tolerated per IP per window.
+/// Failed logins / second-factor attempts tolerated per address per window.
 pub const MAX_LOGIN_FAILURES: usize = 5;
+/// Failed logins tolerated from one **client address** per window, across every
+/// account it tries.
+///
+/// Higher than [`MAX_LOGIN_FAILURES`] on purpose. The per-account budget is what
+/// stops a 6-digit TOTP guess (a million-code space needs far more than five
+/// attempts); this one only stops one source from spraying thousands of
+/// addresses, and it must not be low enough for a single user's typos to lock out
+/// everybody else sharing their egress address (Gitea #6).
+pub const MAX_LOGIN_FAILURES_PER_ADDRESS: usize = 25;
 /// Length of the login failure window (15 minutes, as `openapi.yaml` states).
 pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
 /// Namespace for a session token in the verified-credential cache.
@@ -169,15 +189,19 @@ struct CachedKey {
     inserted: Instant,
 }
 
-/// Per-IP failure budget: at most `max` failures inside `window`.
+/// Per-bucket failure budget: at most `max` failures inside `window`.
 ///
 /// Two instances live in [`AuthState`]: one for API-key verification (a minute,
 /// because the KDF is the resource under attack) and one for logins and
 /// second-factor attempts (fifteen minutes, as `openapi.yaml` documents).
+///
+/// A bucket key is a **named** key, not just an address: the login budget is
+/// charged to the client address *and* to the account being guessed, so five
+/// failures against one mailbox cannot lock out another (Gitea #6).
 struct FailureBudget {
     max: usize,
     window: Duration,
-    attempts: Mutex<HashMap<Option<IpAddr>, Vec<Instant>>>,
+    attempts: Mutex<HashMap<String, Vec<Instant>>>,
 }
 
 impl FailureBudget {
@@ -189,24 +213,24 @@ impl FailureBudget {
         }
     }
 
-    /// True when `ip` already spent its budget inside the window.
-    fn over_budget(&self, ip: Option<IpAddr>) -> bool {
+    /// True when `bucket` already spent its budget inside the window.
+    fn over_budget(&self, bucket: &str) -> bool {
         let mut attempts = self
             .attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        let entries = attempts.entry(ip).or_default();
+        let entries = attempts.entry(bucket.to_string()).or_default();
         entries.retain(|at| at.elapsed() < self.window);
         entries.len() >= self.max
     }
 
-    /// Charge one failure to `ip`.
-    fn record(&self, ip: Option<IpAddr>) {
+    /// Charge one failure to `bucket`.
+    fn record(&self, bucket: &str) {
         let mut attempts = self
             .attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
-        // Opportunistic sweep: the map only holds IPs that failed recently, so
+        // Opportunistic sweep: the map only holds keys that failed recently, so
         // an interval task is unnecessary as long as entries expire on access.
         if attempts.len() > 1024 {
             let window = self.window;
@@ -215,10 +239,24 @@ impl FailureBudget {
                 !entries.is_empty()
             });
         }
-        let entries = attempts.entry(ip).or_default();
+        let entries = attempts.entry(bucket.to_string()).or_default();
         entries.retain(|at| at.elapsed() < self.window);
         entries.push(Instant::now());
     }
+}
+
+/// Bucket key for a client address (`None` is its own bucket: a test harness or a
+/// Unix socket has no address to attribute).
+fn address_bucket(ip: Option<IpAddr>) -> String {
+    match ip {
+        Some(ip) => format!("ip:{ip}"),
+        None => "ip:unknown".to_string(),
+    }
+}
+
+/// Bucket key for the account a login is guessing at.
+fn account_bucket(email: &str) -> String {
+    format!("account:{}", email.trim().to_ascii_lowercase())
 }
 
 /// Verified-key cache plus the failure budgets.
@@ -226,6 +264,7 @@ pub struct AuthState {
     verified: Mutex<HashMap<String, CachedKey>>,
     api_key_failures: FailureBudget,
     login_failures: FailureBudget,
+    login_failures_per_account: FailureBudget,
     ttl: Duration,
 }
 
@@ -235,7 +274,14 @@ impl AuthState {
         Self {
             verified: Mutex::new(HashMap::new()),
             api_key_failures: FailureBudget::new(MAX_VERIFY_FAILURES_PER_MINUTE, FAILURE_WINDOW),
-            login_failures: FailureBudget::new(MAX_LOGIN_FAILURES, LOGIN_FAILURE_WINDOW),
+            login_failures: FailureBudget::new(
+                MAX_LOGIN_FAILURES_PER_ADDRESS,
+                LOGIN_FAILURE_WINDOW,
+            ),
+            login_failures_per_account: FailureBudget::new(
+                MAX_LOGIN_FAILURES,
+                LOGIN_FAILURE_WINDOW,
+            ),
             ttl,
         }
     }
@@ -323,51 +369,119 @@ impl AuthState {
 
     /// True when `ip` already spent its API-key failure budget inside the window.
     pub fn over_budget(&self, ip: Option<IpAddr>) -> bool {
-        self.api_key_failures.over_budget(ip)
+        self.api_key_failures.over_budget(&address_bucket(ip))
     }
 
     /// Charge one API-key failure to `ip`.
     pub fn record_failure(&self, ip: Option<IpAddr>) {
-        self.api_key_failures.record(ip);
+        self.api_key_failures.record(&address_bucket(ip));
     }
 
-    /// True when `ip` already spent its login / second-factor budget.
+    /// True when `ip` already spent the login / second-factor budget of its
+    /// address.
+    ///
+    /// This is the anti-spray ceiling ([`MAX_LOGIN_FAILURES_PER_ADDRESS`]), not
+    /// the per-account one: five typos from a shared office address must not lock
+    /// out the office.
     pub fn over_login_budget(&self, ip: Option<IpAddr>) -> bool {
-        self.login_failures.over_budget(ip)
+        self.login_failures.over_budget(&address_bucket(ip))
     }
 
     /// Charge one failed login or second-factor attempt to `ip`.
     pub fn record_login_failure(&self, ip: Option<IpAddr>) {
-        self.login_failures.record(ip);
+        self.login_failures.record(&address_bucket(ip));
+    }
+
+    /// True when the account named by `email` already spent its own login budget
+    /// ([`MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`]), whatever address the
+    /// attempts came from.
+    pub fn over_login_account_budget(&self, email: &str) -> bool {
+        self.login_failures_per_account
+            .over_budget(&account_bucket(email))
+    }
+
+    /// Charge one failed login to the account being guessed at.
+    pub fn record_login_account_failure(&self, email: &str) {
+        self.login_failures_per_account
+            .record(&account_bucket(email));
     }
 }
 
-/// The client address, when the transport reported one (tests and Unix sockets
-/// have none, which is why the budgets accept `None` as its own bucket).
+/// The address of the TCP peer, when the transport reported one (tests and Unix
+/// sockets have none, which is why the budgets accept `None` as its own bucket).
 pub fn client_ip(extensions: &Extensions) -> Option<IpAddr> {
     extensions
         .get::<ConnectInfo<SocketAddr>>()
         .map(|info| info.0.ip())
 }
 
-/// Extractor form of [`client_ip`], for handlers that need the budget.
+/// The client address, resolving `X-Forwarded-For` **only** for a peer that is a
+/// configured trusted proxy.
 ///
-/// Infallible on purpose: a request without a known peer address (a unit test,
-/// a Unix socket) is not an error, it just cannot be attributed to an IP and
-/// falls into the `None` bucket.
+/// The trust check comes first and is the whole security story (Gitea #6):
+///
+/// * peer **not** in `trusted`: the peer address is the client, and the header is
+///   ignored — an untrusted client that sets `X-Forwarded-For` must not be able to
+///   pick its own budget bucket (or dodge it);
+/// * peer **is** trusted: the header is walked right-to-left, skipping trusted
+///   hops, and the first untrusted address is the client (the hop the nearest
+///   proxy appended). If every hop is trusted, the leftmost is taken; if the
+///   header is absent or malformed, the peer address stands.
+///
+/// Behind the documented TLS terminator every request arrives from the proxy, so
+/// without this the per-address budgets would be one global bucket: five wrong
+/// logins from anybody would lock out the instance.
+pub fn resolve_client_ip(
+    trusted: &[IpCidr],
+    extensions: &Extensions,
+    headers: &HeaderMap,
+) -> Option<IpAddr> {
+    let peer = client_ip(extensions)?;
+    if !pigeon_core::net::is_trusted(trusted, peer) {
+        return Some(peer);
+    }
+    let Some(forwarded) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) else {
+        return Some(peer);
+    };
+    let hops = forwarded
+        .split(',')
+        .map(|hop| hop.trim().parse::<IpAddr>().ok())
+        .collect::<Vec<_>>();
+    if hops.is_empty() || hops.iter().any(Option::is_none) {
+        // A header this server cannot read is not a client address: falling back
+        // to the peer keeps the budget working instead of inventing a bucket.
+        tracing::debug!(%forwarded, "ignoring a malformed X-Forwarded-For header");
+        return Some(peer);
+    }
+    let hops = hops.into_iter().flatten().collect::<Vec<_>>();
+    for hop in hops.iter().rev() {
+        if !pigeon_core::net::is_trusted(trusted, *hop) {
+            return Some(*hop);
+        }
+    }
+    hops.first().copied().or(Some(peer))
+}
+
+/// Extractor form of [`resolve_client_ip`], for handlers that need the budget.
+///
+/// Infallible on purpose: a request without a known peer address (a unit test, a
+/// Unix socket) is not an error, it just cannot be attributed to an address and
+/// falls into the `None` bucket. The trusted-proxy list comes from the router's
+/// state, so the extractor carries the same resolution the auth middleware uses.
 pub struct ClientIp(pub Option<IpAddr>);
 
-impl<S> axum::extract::FromRequestParts<S> for ClientIp
-where
-    S: Send + Sync,
-{
+impl axum::extract::FromRequestParts<AppState> for ClientIp {
     type Rejection = std::convert::Infallible;
 
     async fn from_request_parts(
         parts: &mut axum::http::request::Parts,
-        _state: &S,
+        state: &AppState,
     ) -> Result<Self, Self::Rejection> {
-        Ok(ClientIp(client_ip(&parts.extensions)))
+        Ok(ClientIp(resolve_client_ip(
+            &state.config.trusted_proxies,
+            &parts.extensions,
+            &parts.headers,
+        )))
     }
 }
 
@@ -383,7 +497,11 @@ pub async fn authorize(
     next: Next,
     required: ApiKeyScope,
 ) -> Response {
-    let ip = client_ip(request.extensions());
+    let ip = resolve_client_ip(
+        &state.config.trusted_proxies,
+        request.extensions(),
+        request.headers(),
+    );
     let auth = match credential(&state, request.headers(), ip) {
         Ok(auth) => auth,
         Err(problem) => return problem.into_response(),
@@ -703,5 +821,111 @@ mod tests {
             "expired entries are swept once the cache grows"
         );
         assert!(state.cached("fresh").is_some());
+    }
+
+    fn extensions_with_peer(peer: &str) -> Extensions {
+        let mut extensions = Extensions::new();
+        extensions.insert(ConnectInfo(SocketAddr::new(
+            peer.parse().expect("address"),
+            4242,
+        )));
+        extensions
+    }
+
+    fn headers_with_forwarded(value: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-forwarded-for",
+            HeaderValue::from_str(value).expect("header"),
+        );
+        headers
+    }
+
+    #[test]
+    fn forwarded_for_is_ignored_from_an_untrusted_peer() {
+        let extensions = extensions_with_peer("203.0.113.9");
+        let headers = headers_with_forwarded("198.51.100.7");
+        assert_eq!(
+            resolve_client_ip(&[], &extensions, &headers),
+            Some(IpAddr::from([203, 0, 113, 9])),
+            "an untrusted header must not pick the bucket"
+        );
+    }
+
+    #[test]
+    fn forwarded_for_is_believed_from_a_trusted_proxy() {
+        let trusted = [IpCidr::parse("127.0.0.1/32").expect("cidr")];
+        let extensions = extensions_with_peer("127.0.0.1");
+
+        assert_eq!(
+            resolve_client_ip(
+                &trusted,
+                &extensions,
+                &headers_with_forwarded("198.51.100.7")
+            ),
+            Some(IpAddr::from([198, 51, 100, 7]))
+        );
+        // Rightmost-to-left, skipping trusted hops: the hop the nearest proxy
+        // appended is the client.
+        assert_eq!(
+            resolve_client_ip(
+                &trusted,
+                &extensions,
+                &headers_with_forwarded("203.0.113.1, 127.0.0.1, 198.51.100.7")
+            ),
+            Some(IpAddr::from([198, 51, 100, 7]))
+        );
+        // Every hop trusted: the leftmost is all there is.
+        let all_trusted = [IpCidr::parse("127.0.0.0/8").expect("cidr")];
+        assert_eq!(
+            resolve_client_ip(
+                &all_trusted,
+                &extensions,
+                &headers_with_forwarded("127.0.0.1, 127.0.0.2")
+            ),
+            Some(IpAddr::from([127, 0, 0, 1]))
+        );
+    }
+
+    #[test]
+    fn a_missing_or_malformed_header_falls_back_to_the_peer() {
+        let trusted = [IpCidr::parse("127.0.0.1/32").expect("cidr")];
+        let extensions = extensions_with_peer("127.0.0.1");
+        assert_eq!(
+            resolve_client_ip(&trusted, &extensions, &HeaderMap::new()),
+            Some(IpAddr::from([127, 0, 0, 1]))
+        );
+        for junk in ["", "not-an-ip", "198.51.100.7, garbage", "198.51.100.7:"] {
+            assert_eq!(
+                resolve_client_ip(&trusted, &extensions, &headers_with_forwarded(junk)),
+                Some(IpAddr::from([127, 0, 0, 1])),
+                "{junk:?} must not become a bucket"
+            );
+        }
+    }
+
+    #[test]
+    fn login_budgets_are_charged_to_the_address_and_to_the_account() {
+        let state = AuthState::new(Duration::from_secs(1));
+        let ip: Option<IpAddr> = Some(IpAddr::from([198, 51, 100, 7]));
+        for _ in 0..MAX_LOGIN_FAILURES {
+            state.record_login_account_failure("a@example.org");
+        }
+        assert!(state.over_login_account_budget("a@example.org"));
+        assert!(!state.over_login_account_budget("b@example.org"));
+        assert!(
+            !state.over_login_budget(ip),
+            "five failures are well under the per-address spray ceiling"
+        );
+
+        // The ceiling still exists: one address cannot spray forever.
+        for _ in 0..MAX_LOGIN_FAILURES_PER_ADDRESS {
+            state.record_login_failure(ip);
+        }
+        assert!(state.over_login_budget(ip));
+        assert!(
+            !state.over_login_budget(Some(IpAddr::from([198, 51, 100, 8]))),
+            "another address keeps its own ceiling"
+        );
     }
 }

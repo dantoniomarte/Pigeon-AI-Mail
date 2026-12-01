@@ -27,12 +27,14 @@
 //! the store's own profile, so the two connections never deadlock on each other.
 
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::Duration;
 
 use pigeon_core::{ApiKeyScope, EmailAddress};
 use rusqlite::types::Value;
 use rusqlite::{params, params_from_iter, Connection, OptionalExtension, Row, TransactionBehavior};
+use store::{AliasAssignmentRow, CatchallAssignmentRow, SenderAliasRow};
 
 use crate::models::{ApiKeyPatch, TemplatePatch};
 use crate::time::iso_from_sqlite;
@@ -252,6 +254,15 @@ pub enum SendReservation {
     QuotaExceeded { used: i64 },
 }
 
+/// The fast-fail pre-check of the daily quota ([`ApiDb::daily_outbound_count`]).
+///
+/// Public so the EXPLAIN test in `tests/api_test.rs` runs the **same** statement
+/// the hot path runs instead of a copy that can drift (Gitea #15).
+pub const QUOTA_PRECHECK_SQL: &str = "\
+SELECT COUNT(*) FROM messages \
+  WHERE account_id = ?1 AND direction = 'out' \
+    AND created_at >= datetime('now', 'start of day')";
+
 /// Outbound mail this account has accepted **today** (UTC): the set the daily
 /// quota is spent on.
 ///
@@ -261,14 +272,40 @@ pub enum SendReservation {
 /// would count this send's own row (committed before the reservation) and every
 /// concurrent send's in-flight row, which is what makes a burst reject more than
 /// the quota allows.
-const QUOTA_COUNT_SQL: &str = "\
+///
+/// Both halves are served by `idx_messages_account_direction_created`
+/// (`(account_id, direction, created_at)`, migration `0019`): without it SQLite
+/// walks every row of the account through `idx_messages_account` on every send.
+pub const QUOTA_COUNT_SQL: &str = "\
 SELECT COUNT(*) FROM messages m JOIN api_messages a ON a.message_id = m.id \
   WHERE m.account_id = ?1 AND m.direction = 'out' \
     AND m.created_at >= datetime('now', 'start of day')";
 
+/// Largest `IN (…)` list this layer builds in one statement.
+///
+/// SQLite's default `SQLITE_MAX_VARIABLE_NUMBER` is 999 on older builds (32766 on
+/// new ones), so a batched listing chunks its ids well below either bound instead
+/// of failing on a large page.
+const MAX_IN_PARAMS: usize = 900;
+
+/// `items` split into statement-sized chunks.
+fn chunks<T>(items: &[T]) -> impl Iterator<Item = &[T]> {
+    items.chunks(MAX_IN_PARAMS)
+}
+
+/// `?, ?, ?` for an `IN (…)` list of `count` parameters.
+fn placeholders(count: usize) -> String {
+    vec!["?"; count].join(", ")
+}
+
 /// Auxiliary SQL against the shared Pigeon database.
 pub struct ApiDb {
     conn: Mutex<Connection>,
+    /// Statements executed through this connection, for the N+1 regression
+    /// tests (Gitea #14): a listing must issue a constant number of queries, not
+    /// one per row. Counting here rather than in a test hook keeps the number
+    /// honest — it is incremented by the same lock every statement takes.
+    queries: AtomicU64,
 }
 
 impl ApiDb {
@@ -281,12 +318,22 @@ impl ApiDb {
         conn.execute_batch(API_SCHEMA)?;
         Ok(Self {
             conn: Mutex::new(conn),
+            queries: AtomicU64::new(0),
         })
+    }
+
+    /// Statements this connection has executed since it was opened.
+    ///
+    /// A listing handler reads it before and after its work: the difference is
+    /// the query count of that request (the N+1 regression guard of Gitea #14).
+    pub fn query_count(&self) -> u64 {
+        self.queries.load(Ordering::Relaxed)
     }
 
     /// Lock the connection, recovering from a poisoned mutex: every statement is
     /// its own transaction, so the connection is still usable.
     fn lock(&self) -> MutexGuard<'_, Connection> {
+        self.queries.fetch_add(1, Ordering::Relaxed);
         self.conn
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -526,13 +573,7 @@ impl ApiDb {
     /// the reservation would have admitted, never the other way round.
     pub fn daily_outbound_count(&self, account_id: i64) -> store::Result<i64> {
         let conn = self.lock();
-        Ok(conn.query_row(
-            "SELECT COUNT(*) FROM messages
-              WHERE account_id = ?1 AND direction = 'out'
-                AND created_at >= datetime('now', 'start of day')",
-            [account_id],
-            |row| row.get(0),
-        )?)
+        Ok(conn.query_row(QUOTA_PRECHECK_SQL, [account_id], |row| row.get(0))?)
     }
 
     /// Public id already bound to an idempotency key, if any.
@@ -1159,6 +1200,158 @@ impl ApiDb {
             params![account_id, address_norm],
         )?;
         Ok(removed > 0)
+    }
+
+    // -------------------------------------------------------- alias listings
+
+    /// One bounded page of sender aliases, oldest first.
+    ///
+    /// `account_id` narrows the page to the aliases assigned to that account (the
+    /// compose box's "what may I send as" query); `None` is the whole deployment
+    /// (the admin listing). The page is bounded on purpose: the previous unbounded
+    /// `list_aliases` loaded every alias of the instance into memory on every page
+    /// load (Gitea #14).
+    pub fn alias_page(
+        &self,
+        account_id: Option<i64>,
+        limit: i64,
+        offset: i64,
+    ) -> store::Result<Vec<SenderAliasRow>> {
+        let conn = self.lock();
+        let map = |row: &Row<'_>| {
+            Ok(SenderAliasRow {
+                id: row.get(0)?,
+                address: row.get(1)?,
+                domain: row.get(2)?,
+                created_by: row.get(3)?,
+                created_at: row.get(4)?,
+            })
+        };
+        let rows = match account_id {
+            Some(account_id) => {
+                let mut statement = conn.prepare(
+                    "SELECT id, address, domain, created_by, created_at FROM sender_aliases
+                      WHERE id IN (
+                          SELECT alias_id FROM sender_alias_assignments WHERE account_id = ?1
+                      )
+                      ORDER BY id LIMIT ?2 OFFSET ?3",
+                )?;
+                let collected = statement
+                    .query_map(params![account_id, limit, offset], map)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(statement);
+                collected
+            }
+            None => {
+                let mut statement = conn.prepare(
+                    "SELECT id, address, domain, created_by, created_at FROM sender_aliases
+                      ORDER BY id LIMIT ?1 OFFSET ?2",
+                )?;
+                let collected = statement
+                    .query_map(params![limit, offset], map)?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                drop(statement);
+                collected
+            }
+        };
+        Ok(rows)
+    }
+
+    /// Every assignment of `alias_ids`, in one query per chunk of ids.
+    ///
+    /// The listing path used to run one query per alias and one account lookup per
+    /// assignment — hundreds of statements, each serialized behind the single
+    /// storage mutex (Gitea #14).
+    pub fn alias_assignments_for(
+        &self,
+        alias_ids: &[i64],
+    ) -> store::Result<Vec<AliasAssignmentRow>> {
+        let conn = self.lock();
+        let mut rows = Vec::new();
+        for chunk in chunks(alias_ids) {
+            let placeholders = placeholders(chunk.len());
+            let mut statement = conn.prepare(&format!(
+                "SELECT alias_id, account_id, assigned_by, created_at
+                   FROM sender_alias_assignments
+                  WHERE alias_id IN ({placeholders})
+                  ORDER BY alias_id, account_id"
+            ))?;
+            let mapped = statement
+                .query_map(params_from_iter(chunk.iter()), |row| {
+                    Ok(AliasAssignmentRow {
+                        alias_id: row.get(0)?,
+                        account_id: row.get(1)?,
+                        assigned_by: row.get(2)?,
+                        created_at: row.get(3)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(mapped);
+        }
+        Ok(rows)
+    }
+
+    /// The addresses of `account_ids`, keyed by id, in one query per chunk.
+    ///
+    /// A missing id is simply absent from the map: an account deleted between the
+    /// two queries must not fail the listing, exactly as the per-row lookup
+    /// tolerated it before.
+    pub fn accounts_by_id(
+        &self,
+        account_ids: &[i64],
+    ) -> store::Result<std::collections::HashMap<i64, String>> {
+        let conn = self.lock();
+        let mut accounts = std::collections::HashMap::new();
+        for chunk in chunks(account_ids) {
+            let placeholders = placeholders(chunk.len());
+            let mut statement = conn.prepare(&format!(
+                "SELECT id, email FROM accounts WHERE id IN ({placeholders})"
+            ))?;
+            let mapped = statement
+                .query_map(params_from_iter(chunk.iter()), |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            accounts.extend(mapped);
+        }
+        Ok(accounts)
+    }
+
+    // ---------------------------------------------------- catch-all listings
+
+    /// Every assignee of `domains`, in one query per chunk of domains.
+    ///
+    /// Same batching as [`ApiDb::alias_assignments_for`]: the catch-all listing
+    /// ran one assignee query per rule (Gitea #14).
+    pub fn catchall_assignments_for_domains(
+        &self,
+        domains: &[String],
+    ) -> store::Result<Vec<CatchallAssignmentRow>> {
+        let conn = self.lock();
+        let mut rows = Vec::new();
+        for chunk in chunks(domains) {
+            let placeholders = placeholders(chunk.len());
+            let mut statement = conn.prepare(&format!(
+                "SELECT id, domain, account_id, assigned_by, paused, created_at
+                   FROM catchall_assignments
+                  WHERE domain IN ({placeholders})
+                  ORDER BY id"
+            ))?;
+            let mapped = statement
+                .query_map(params_from_iter(chunk.iter()), |row| {
+                    Ok(CatchallAssignmentRow {
+                        id: row.get(0)?,
+                        domain: row.get(1)?,
+                        account_id: row.get(2)?,
+                        assigned_by: row.get(3)?,
+                        paused: row.get::<_, i64>(4)? != 0,
+                        created_at: row.get(5)?,
+                    })
+                })?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows.extend(mapped);
+        }
+        Ok(rows)
     }
 
     // ------------------------------------------------------------- API keys

@@ -29,6 +29,13 @@ pub const ATC: &str = "atc_";
 pub const SESS: &str = "sess_";
 /// Prefix of an email draft id.
 pub const DRF: &str = "drf_";
+/// Prefix of a server-side error reference (never a resource id).
+///
+/// A `500` hands the client this value instead of the storage/crypto error text:
+/// the full error goes to the log under the same reference, so an operator can
+/// find the cause while an authenticated client learns nothing about the schema
+/// or the cipher (Gitea #22).
+pub const REF: &str = "ref_";
 
 /// Random suffix length in hex characters (16 → 64 bits of entropy).
 const SUFFIX_HEX_LEN: usize = 16;
@@ -66,7 +73,7 @@ mod tests {
 
     #[test]
     fn generated_ids_match_the_contract_pattern() {
-        for prefix in [EML, MSG, TPL, DOM, WHK, KEY, ATC, SESS, DRF] {
+        for prefix in [EML, MSG, TPL, DOM, WHK, KEY, ATC, SESS, DRF, REF] {
             for _ in 0..32 {
                 let id = gen(prefix);
                 assert!(is_well_formed(&id, prefix), "{id} must be well formed");

@@ -17,6 +17,9 @@
 //!    sealed with `account:{account}:message:{id}` as AAD, then written with that
 //!    same id (the `store` crate guarantees the two cannot diverge).
 //! 6. **Queue** — `run_after` is now, or `scheduled_at` when it is in the future.
+//!    A **sandbox** send stops before this step: it is accepted, stored and
+//!    readable, but it is never enqueued, so the worker can never claim it and
+//!    nothing is delivered (`docs/API.md` "Sandbox", Gitea #5).
 //!
 //! Steps 5 and 6 are three writes on two connections (`messages` and the queue on
 //! `store`'s, `api_messages` on `db`'s), so they cannot share a transaction. A
@@ -495,10 +498,21 @@ pub(crate) fn accept(
                 .map_err(Problem::from)?;
         }
 
-        state
-            .store
-            .queue_enqueue(message_id, send.run_after(now))
-            .map_err(Problem::from)?;
+        // The sandbox boundary (`docs/API.md` "Sandbox"): a sandbox key accepts,
+        // stores and renders, but **never delivers**. The queue row is the only
+        // thing that can turn an accepted send into a delivered one, so it is the
+        // one write a sandbox send skips — the lifecycle row keeps the `queued`
+        // status it was written with, which is the documented sandbox steady state
+        // (nothing ever claims it, so it never advances). Skipping it here covers
+        // every caller: the single send, the batch, template test-sends, draft
+        // sends and the MCP `send_email`/`draft_send` tools all run through this
+        // function.
+        if !context.sandbox {
+            state
+                .store
+                .queue_enqueue(message_id, send.run_after(now))
+                .map_err(Problem::from)?;
+        }
         Ok(())
     })();
     if let Err(problem) = written {

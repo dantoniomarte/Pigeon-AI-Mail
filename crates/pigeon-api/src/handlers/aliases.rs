@@ -28,13 +28,22 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::Json;
 use pigeon_core::EmailAddress;
-use store::{AliasAssignmentRow, SenderAliasRow, Storage, StoreError};
+use store::{SenderAliasRow, Storage, StoreError};
 
 use crate::auth::ApiKeyContext;
 use crate::handlers::{blocking, ProblemJson};
 use crate::models::{AliasAssign, AliasAssignmentView, AliasCreate, AliasView};
-use crate::problem::{forbidden, not_found, validation, FieldError, Problem, ProblemType};
+use crate::problem::{
+    forbidden, internal, not_found, validation, FieldError, Problem, ProblemType,
+};
 use crate::state::AppState;
+
+/// Largest page `GET /v1/aliases` returns.
+///
+/// The listing used to be unbounded, so the default is the maximum: a client that
+/// reads the whole list keeps getting it, while an instance with thousands of
+/// aliases stops loading all of them into memory on every page load.
+pub const ALIAS_PAGE_LIMIT: i64 = 100;
 
 /// `GET /v1/aliases` — the aliases the caller may use or administer.
 ///
@@ -42,6 +51,17 @@ use crate::state::AppState;
 /// compose-box query; without it the answer depends on the role (see the module
 /// docs). An owner/admin asking for `mine=1` gets their own list too — the flag is
 /// "what may I send as", not "everything I administer".
+///
+/// `?limit=` / `?offset=` page the list with the same clamp every other listing
+/// uses (`limit` 1-100, default 100 — the largest page, so an existing client that
+/// reads the whole list keeps seeing it). The response stays a bare array: the
+/// contract in `openapi.yaml` describes it that way, and changing the shape would
+/// break every client for a paging feature they can already express.
+///
+/// The whole page is assembled from **three** queries — the aliases, their
+/// assignments (`WHERE alias_id IN (…)`) and the assignees' addresses
+/// (`WHERE id IN (…)`) — instead of one assignment query and one account query per
+/// alias (Gitea #14).
 pub async fn list_aliases(
     State(state): State<AppState>,
     axum::extract::Extension(context): axum::extract::Extension<ApiKeyContext>,
@@ -49,23 +69,19 @@ pub async fn list_aliases(
 ) -> Response {
     let result = blocking(move || {
         let mine = crate::handlers::bool_param(&params, "mine", false)?;
+        let limit =
+            crate::handlers::int_param(&params, "limit", ALIAS_PAGE_LIMIT, 1, ALIAS_PAGE_LIMIT)?;
+        let offset = crate::handlers::int_param(&params, "offset", 0, 0, i64::MAX)?;
         let (_, role) = state
             .store
             .get_account_membership(context.account_id)
             .map_err(Problem::from)?;
-        let aliases = if mine || !role.is_admin() {
-            state
-                .store
-                .aliases_for_account(context.account_id)
-                .map_err(Problem::from)?
-        } else {
-            state.store.list_aliases().map_err(Problem::from)?
-        };
-        let mut views = Vec::with_capacity(aliases.len());
-        for alias in &aliases {
-            views.push(to_alias_view(&state, alias)?);
-        }
-        Ok(views)
+        let own_only = mine || !role.is_admin();
+        let aliases = state
+            .db
+            .alias_page(own_only.then_some(context.account_id), limit, offset)
+            .map_err(Problem::from)?;
+        alias_views(&state, &aliases)
     })
     .await;
     match result {
@@ -281,35 +297,54 @@ fn parse_id(raw: &str) -> Result<i64, Problem> {
 }
 
 fn to_alias_view(state: &AppState, alias: &SenderAliasRow) -> Result<AliasView, Problem> {
-    let assignments = state
-        .store
-        .alias_assignments(alias.id)
-        .map_err(Problem::from)?;
-    Ok(AliasView {
-        id: alias.id,
-        address: alias.address.clone(),
-        domain: alias.domain.clone(),
-        assignments: assignments
-            .iter()
-            .map(|row| to_assignment_view(state, row))
-            .collect(),
-        created_at: alias.created_at.clone(),
-    })
+    let mut views = alias_views(state, std::slice::from_ref(alias))?;
+    views
+        .pop()
+        .ok_or_else(|| internal("an alias view could not be assembled"))
 }
 
-fn to_assignment_view(state: &AppState, assignment: &AliasAssignmentRow) -> AliasAssignmentView {
-    // The address is best-effort: an account deleted between the two queries must
-    // not make the listing fail.
-    let email = state
-        .store
-        .get_account(assignment.account_id)
-        .ok()
-        .map(|(_, email)| email.to_string());
-    AliasAssignmentView {
-        account_id: assignment.account_id,
-        email,
-        created_at: assignment.created_at.clone(),
-    }
+/// Build the views of `aliases` with three batched reads in total.
+///
+/// The N+1 shape this replaces (one `alias_assignments` query per alias, one
+/// `get_account` per assignment) is what made an admin page with 100 aliases cost
+/// ~400 serialized statements (Gitea #14).
+fn alias_views(state: &AppState, aliases: &[SenderAliasRow]) -> Result<Vec<AliasView>, Problem> {
+    let alias_ids: Vec<i64> = aliases.iter().map(|alias| alias.id).collect();
+    let assignments = state
+        .db
+        .alias_assignments_for(&alias_ids)
+        .map_err(Problem::from)?;
+    let account_ids: Vec<i64> = {
+        let mut ids: Vec<i64> = assignments.iter().map(|row| row.account_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let accounts = state
+        .db
+        .accounts_by_id(&account_ids)
+        .map_err(Problem::from)?;
+
+    Ok(aliases
+        .iter()
+        .map(|alias| AliasView {
+            id: alias.id,
+            address: alias.address.clone(),
+            domain: alias.domain.clone(),
+            assignments: assignments
+                .iter()
+                .filter(|row| row.alias_id == alias.id)
+                .map(|row| AliasAssignmentView {
+                    account_id: row.account_id,
+                    // Best-effort: an account deleted between the two queries must
+                    // not make the listing fail.
+                    email: accounts.get(&row.account_id).cloned(),
+                    created_at: row.created_at.clone(),
+                })
+                .collect(),
+            created_at: alias.created_at.clone(),
+        })
+        .collect())
 }
 
 /// Best-effort audit row: an audit failure is logged, never returned.

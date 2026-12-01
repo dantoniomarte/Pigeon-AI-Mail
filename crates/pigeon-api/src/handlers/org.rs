@@ -59,7 +59,9 @@ use crate::models::{
     InvitationView, OrgCreate, OrgMemberCreate, OrgMemberCreated, OrgMemberPatch, OrgMemberView,
     OrgView,
 };
-use crate::problem::{forbidden, not_found, validation, FieldError, Problem, ProblemType};
+use crate::problem::{
+    forbidden, internal, not_found, validation, FieldError, Problem, ProblemType,
+};
 use crate::state::AppState;
 
 /// Longest accepted organization name.
@@ -546,16 +548,19 @@ pub async fn list_catchalls(
             .map_err(Problem::from)?;
         if role.is_admin() && !mine_only {
             let rules = state.store.list_catchalls().map_err(Problem::from)?;
-            let mut views = Vec::with_capacity(rules.len());
-            for rule in &rules {
-                views.push(to_catchall_view(&state, rule)?);
-            }
-            return Ok(views);
+            return catchall_views(&state, &rules);
         }
         let mine = state
             .store
             .catchall_assignments_for_account(context.account_id)
             .map_err(Problem::from)?;
+        // The caller's own address is one lookup, not one per assignment.
+        let own_email = state
+            .store
+            .get_account(context.account_id)
+            .map_err(Problem::from)?
+            .1
+            .to_string();
         let mut views = Vec::with_capacity(mine.len());
         for assignment in mine {
             let Some(rule) = state
@@ -565,16 +570,12 @@ pub async fn list_catchalls(
             else {
                 continue;
             };
-            let (_, email) = state
-                .store
-                .get_account(context.account_id)
-                .map_err(Problem::from)?;
             views.push(CatchallRuleView {
                 domain: rule.domain,
                 action: rule.action.as_str().to_string(),
                 assignments: vec![CatchallAssignmentView {
                     account_id: assignment.account_id,
-                    email: Some(email.to_string()),
+                    email: Some(own_email.clone()),
                     paused: assignment.paused,
                     created_at: assignment.created_at,
                 }],
@@ -1058,27 +1059,66 @@ fn to_catchall_view(
     state: &AppState,
     rule: &store::CatchallRuleRow,
 ) -> Result<CatchallRuleView, Problem> {
-    let assignments = state
-        .store
-        .catchall_assignees(&rule.domain)
-        .map_err(Problem::from)?;
-    Ok(CatchallRuleView {
-        domain: rule.domain.clone(),
-        action: rule.action.as_str().to_string(),
-        assignments: assignments
-            .iter()
-            .map(|row| to_assignment_view(state, row))
-            .collect(),
-        created_at: rule.created_at.clone(),
-    })
+    let mut views = catchall_views(state, std::slice::from_ref(rule))?;
+    views
+        .pop()
+        .ok_or_else(|| internal("a catch-all view could not be assembled"))
 }
 
+/// Build the views of `rules` with two batched reads in total.
+///
+/// Replaces one `catchall_assignees` query per rule plus one `get_account` per
+/// assignee, all serialized behind the single storage mutex (Gitea #14).
+fn catchall_views(
+    state: &AppState,
+    rules: &[store::CatchallRuleRow],
+) -> Result<Vec<CatchallRuleView>, Problem> {
+    let domains: Vec<String> = rules.iter().map(|rule| rule.domain.clone()).collect();
+    let assignments = state
+        .db
+        .catchall_assignments_for_domains(&domains)
+        .map_err(Problem::from)?;
+    let account_ids: Vec<i64> = {
+        let mut ids: Vec<i64> = assignments.iter().map(|row| row.account_id).collect();
+        ids.sort_unstable();
+        ids.dedup();
+        ids
+    };
+    let accounts = state
+        .db
+        .accounts_by_id(&account_ids)
+        .map_err(Problem::from)?;
+
+    Ok(rules
+        .iter()
+        .map(|rule| CatchallRuleView {
+            domain: rule.domain.clone(),
+            action: rule.action.as_str().to_string(),
+            assignments: assignments
+                .iter()
+                .filter(|row| row.domain == rule.domain)
+                .map(|row| CatchallAssignmentView {
+                    account_id: row.account_id,
+                    // Best-effort: an account deleted between the two queries must
+                    // not make the listing fail.
+                    email: accounts.get(&row.account_id).cloned(),
+                    paused: row.paused,
+                    created_at: row.created_at.clone(),
+                })
+                .collect(),
+            created_at: rule.created_at.clone(),
+        })
+        .collect())
+}
+
+/// One assignment of a row the handler just wrote.
+///
+/// The listings batch their reads; this path answers about a single assignment, so
+/// one lookup is the whole job.
 fn to_assignment_view(
     state: &AppState,
     assignment: &store::CatchallAssignmentRow,
 ) -> CatchallAssignmentView {
-    // The address is best-effort: an account deleted between the two queries
-    // leaves the row behind for a reread, and the listing must not fail for it.
     let email = state
         .store
         .get_account(assignment.account_id)

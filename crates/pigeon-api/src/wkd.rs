@@ -89,6 +89,16 @@ pub const MAX_KEY_RESPONSE_BYTES: usize = 1024 * 1024;
 /// discovery synchronously, so an unbounded fetch is an unbounded send.
 pub const DEFAULT_FETCH_DEADLINE: Duration = Duration::from_secs(10);
 
+/// Aggregate wall-clock budget for one send's whole discovery pass.
+///
+/// `DEFAULT_FETCH_DEADLINE` bounds **one** fetch; a send has up to
+/// `MAX_RECIPIENTS` addresses × 3 URLs of them, so the per-fetch bound alone
+/// composes into minutes (Gitea #13). This is the bound the send actually gets,
+/// documented in `docs/e2ee-model.md`: once it is spent, the remaining
+/// recipients resolve as `tls_only` (the documented layer-2 fallback) instead of
+/// holding the request and a blocking-pool thread open.
+pub const DEFAULT_DISCOVERY_BUDGET: Duration = Duration::from_secs(15);
+
 /// Where a discovered key came from, for the audit trail.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeySource {
@@ -260,7 +270,7 @@ pub fn discovery_urls(address: &EmailAddress) -> Vec<(KeySource, String)> {
     ]
 }
 
-/// Ask WKD about every address in `addresses`.
+/// Ask WKD about every address in `addresses`, under the default per-send budget.
 ///
 /// Local accounts are answered from this instance's own store (no network);
 /// everything else is fetched. Never fails: an address that cannot be resolved to a
@@ -270,7 +280,31 @@ pub fn discover(
     fetcher: &dyn KeyFetcher,
     addresses: &[EmailAddress],
 ) -> Discovery {
+    discover_with_budget(store, fetcher, addresses, DEFAULT_DISCOVERY_BUDGET)
+}
+
+/// Ask WKD about every address in `addresses` under an explicit wall-clock
+/// budget.
+///
+/// The budget is a parameter so the tests can use a tiny one instead of sleeping
+/// for seconds; production always passes [`DEFAULT_DISCOVERY_BUDGET`].
+pub fn discover_with_budget(
+    store: &SqliteStorage,
+    fetcher: &dyn KeyFetcher,
+    addresses: &[EmailAddress],
+    budget: Duration,
+) -> Discovery {
+    let deadline = Instant::now() + budget;
     let mut discovery = Discovery::default();
+    // Domains whose key directory could not be reached at all. Reachability is a
+    // *domain* fact (DNS, TCP, TLS), so a second recipient on the same domain
+    // re-uses the first one's verdict instead of walking three more URLs — which
+    // is the only dedupe that is also correct: keys are per **address**, so a
+    // cached per-domain key would seal one recipient's mail to another's
+    // certificate. The per-address pinning logic below still runs for every
+    // address.
+    let mut unreachable: std::collections::HashSet<String> = std::collections::HashSet::new();
+    let mut over_budget = 0usize;
     for address in addresses {
         let normalized = address.normalized();
         match store.get_account_by_email(&normalized) {
@@ -295,7 +329,30 @@ pub fn discover(
             }
         };
 
-        let fetched = fetch_first_available(fetcher, address);
+        let fetched = if unreachable.contains(&address.domain().to_ascii_lowercase()) {
+            tracing::debug!(
+                address = %normalized,
+                "WKD: this domain was unreachable earlier in this send; not retrying it"
+            );
+            None
+        } else if Instant::now() >= deadline {
+            // The per-send budget is spent: the remaining recipients fall back to
+            // their pins (no network) or to tls_only, and one warn line names how
+            // many did (Gitea #13).
+            over_budget += 1;
+            None
+        } else {
+            match fetch_first_available(fetcher, address, deadline) {
+                FetchOutcome::Found(source, fingerprint, certificate) => {
+                    Some((source, fingerprint, *certificate))
+                }
+                FetchOutcome::Unreachable => {
+                    unreachable.insert(address.domain().to_ascii_lowercase());
+                    None
+                }
+                FetchOutcome::NotPublished => None,
+            }
+        };
         match (fetched, pin) {
             // A pinned key stays the pin, whatever the endpoint says now.
             (Some((source, fingerprint, certificate)), Some(pin)) => {
@@ -396,6 +453,17 @@ pub fn discover(
             }
         }
     }
+    if over_budget > 0 {
+        // One line per send, not one per recipient: the operator learns that this
+        // send's key discovery was cut short and how many addresses it cost.
+        tracing::warn!(
+            recipients = addresses.len(),
+            over_budget,
+            budget_secs = budget.as_secs_f64(),
+            "WKD: the per-send discovery budget is spent; the remaining recipients are \
+             resolved from their pins or sent tls_only"
+        );
+    }
     discovery
 }
 
@@ -407,12 +475,38 @@ fn armor_or_empty(cert: &Cert) -> String {
     }
 }
 
+/// What one address's discovery pass found.
+///
+/// The certificate is boxed so the enum stays small: it is returned through every
+/// fetch attempt, and a `Cert` is ~800 bytes.
+#[derive(Debug)]
+enum FetchOutcome {
+    /// A usable, address-matching certificate.
+    Found(KeySource, String, Box<Cert>),
+    /// Every URL failed at the transport level: the directory is unreachable, which
+    /// is a fact about the **domain**, not about this address.
+    Unreachable,
+    /// The directory answered but published nothing usable for this address.
+    NotPublished,
+}
+
 /// Try every URL for one address; first usable key wins.
+///
+/// `deadline` is the send's aggregate budget: once it has passed, no further URL is
+/// attempted (the per-fetch bound is the fetcher's own, see
+/// [`DEFAULT_FETCH_DEADLINE`]).
 fn fetch_first_available(
     fetcher: &dyn KeyFetcher,
     address: &EmailAddress,
-) -> Option<(KeySource, String, Cert)> {
+    deadline: Instant,
+) -> FetchOutcome {
+    let mut attempts = 0usize;
+    let mut transport_failures = 0usize;
     for (source, url) in discovery_urls(address) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        attempts += 1;
         let body = match fetcher.fetch(&url) {
             Ok(Some(body)) => body,
             Ok(None) => {
@@ -420,6 +514,7 @@ fn fetch_first_available(
                 continue;
             }
             Err(error) => {
+                transport_failures += 1;
                 tracing::debug!(url = %url, %error, "WKD: fetch failed");
                 continue;
             }
@@ -444,14 +539,18 @@ fn fetch_first_available(
                     );
                     continue;
                 }
-                return Some((source, fingerprint, cert));
+                return FetchOutcome::Found(source, fingerprint, Box::new(cert));
             }
             Err(error) => {
                 tracing::warn!(url = %url, %error, "WKD: response is not a certificate");
             }
         }
     }
-    None
+    if attempts > 0 && transport_failures == attempts {
+        FetchOutcome::Unreachable
+    } else {
+        FetchOutcome::NotPublished
+    }
 }
 
 /// True when the certificate carries a user id **equal** to `address`.
@@ -1263,5 +1362,137 @@ mod tests {
 
         discovery.local.push(address("dave@pigeonmail.dev"));
         assert!(!discovery.every_recipient_is_sealable());
+    }
+
+    /// A key directory that takes `delay` per fetch and publishes nothing.
+    #[derive(Debug)]
+    struct SlowFetcher {
+        delay: Duration,
+        calls: Mutex<usize>,
+    }
+
+    impl SlowFetcher {
+        fn new(delay: Duration) -> Self {
+            Self {
+                delay,
+                calls: Mutex::new(0),
+            }
+        }
+
+        fn calls(&self) -> usize {
+            *self.calls.lock().expect("lock")
+        }
+    }
+
+    impl KeyFetcher for SlowFetcher {
+        fn fetch(&self, _url: &str) -> Result<Option<Vec<u8>>, String> {
+            *self.calls.lock().expect("lock") += 1;
+            std::thread::sleep(self.delay);
+            Ok(None)
+        }
+    }
+
+    /// A key directory that is unreachable for every URL, counting the attempts.
+    #[derive(Debug, Default)]
+    struct UnreachableFetcher {
+        calls: Mutex<usize>,
+    }
+
+    impl UnreachableFetcher {
+        fn calls(&self) -> usize {
+            *self.calls.lock().expect("lock")
+        }
+    }
+
+    impl KeyFetcher for UnreachableFetcher {
+        fn fetch(&self, _url: &str) -> Result<Option<Vec<u8>>, String> {
+            *self.calls.lock().expect("lock") += 1;
+            Err("connection refused".to_string())
+        }
+    }
+
+    /// Gitea #13: one send gets one aggregate budget, not 50 × 3 × 10 s.
+    #[test]
+    fn discovery_stops_at_the_per_send_budget() {
+        let (_dir, store) = store_fixture();
+        // Every fetch outlives the whole budget: the first one is the last one.
+        let fetcher = SlowFetcher::new(Duration::from_millis(200));
+        let addresses = [
+            address("a1@slow.example"),
+            address("a2@slow.example"),
+            address("b1@other.example"),
+            address("b2@other.example"),
+        ];
+        let started = Instant::now();
+        let discovery =
+            discover_with_budget(&store, &fetcher, &addresses, Duration::from_millis(100));
+        let elapsed = started.elapsed();
+
+        assert!(
+            elapsed < Duration::from_millis(800),
+            "a send may spend its budget plus at most one in-flight fetch, took {elapsed:?}"
+        );
+        assert_eq!(
+            fetcher.calls(),
+            1,
+            "no fetch starts after the budget is spent"
+        );
+        // Every recipient still gets a verdict: the overflow resolves as
+        // unprotected (the documented layer-2 fallback), never as an error.
+        assert_eq!(discovery.missing.len(), 4, "{discovery:?}");
+        assert!(discovery.keys.is_empty());
+        assert!(!discovery.every_recipient_is_sealable());
+    }
+
+    /// Gitea #13: a domain that cannot be reached is attempted once per send, not
+    /// once per recipient.
+    #[test]
+    fn an_unreachable_domain_costs_one_discovery_pass_per_send() {
+        let (_dir, store) = store_fixture();
+        let fetcher = UnreachableFetcher::default();
+        let discovery = discover_with_budget(
+            &store,
+            &fetcher,
+            &[address("carol@down.example"), address("dave@down.example")],
+            Duration::from_secs(30),
+        );
+
+        assert_eq!(
+            fetcher.calls(),
+            3,
+            "the second recipient of an unreachable domain re-uses the first \
+             recipient's transport failure instead of walking three URLs again"
+        );
+        assert_eq!(discovery.missing.len(), 2, "{discovery:?}");
+    }
+
+    /// The dedupe must not cost a recipient its pin: the pin is per address and
+    /// is applied even when the domain's network work was skipped.
+    #[test]
+    fn a_skipped_domain_still_uses_each_recipients_pin() {
+        let (_dir, store) = store_fixture();
+        let pinned = pigeon_crypto::generate_account_key("dave@down.example").expect("key");
+        store
+            .pin_pgp_peer_key(
+                "dave@down.example",
+                &pinned.fingerprint,
+                &pinned.public_armored,
+                "pigeon-pgp",
+            )
+            .expect("pin");
+
+        let fetcher = UnreachableFetcher::default();
+        let discovery = discover_with_budget(
+            &store,
+            &fetcher,
+            &[address("carol@down.example"), address("dave@down.example")],
+            Duration::from_secs(30),
+        );
+
+        assert_eq!(fetcher.calls(), 3, "one domain pass");
+        assert_eq!(discovery.missing, vec![address("carol@down.example")]);
+        assert_eq!(discovery.keys.len(), 1);
+        assert_eq!(discovery.keys[0].fingerprint, pinned.fingerprint);
+        assert_eq!(discovery.keys[0].source, KeySource::Pinned);
     }
 }

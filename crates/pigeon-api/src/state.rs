@@ -50,6 +50,15 @@ pub struct ApiConfig {
     pub instance_names: Vec<(String, String)>,
     /// Server-wide fallback display name (`PIGEON_INSTANCE_NAME`).
     pub instance_name: Option<String>,
+    /// Reverse proxies whose `X-Forwarded-For` header is believed
+    /// (`PIGEON_TRUSTED_PROXIES`, parsed by `pigeon_core::Config`).
+    ///
+    /// Empty by default: the client address is then always the TCP peer and a
+    /// forwarded header is ignored, because an untrusted header is a spoofing
+    /// vector. Behind the documented TLS terminator the peer is the proxy, so
+    /// the per-IP budgets collapse into one global bucket unless the proxy is
+    /// listed here (Gitea #6).
+    pub trusted_proxies: Vec<pigeon_core::IpCidr>,
 }
 
 impl ApiConfig {
@@ -103,6 +112,7 @@ impl Default for ApiConfig {
             plaintext_override_domains: Vec::new(),
             instance_names: Vec::new(),
             instance_name: None,
+            trusted_proxies: Vec::new(),
         }
     }
 }

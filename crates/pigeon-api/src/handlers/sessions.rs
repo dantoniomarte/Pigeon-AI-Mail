@@ -29,10 +29,20 @@
 //! # Failure accounting
 //!
 //! Every failed step — unknown address, missing code, wrong code, replayed code,
-//! burned recovery code, rejected bootstrap token — is one failure against the
-//! client IP budget ([`MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`]). Over
-//! budget is `429` with `Retry-After`, checked *before* any database work or
-//! Argon2id hashing. A successful login consumes nothing.
+//! burned recovery code, rejected bootstrap token — is one failure against two
+//! budgets, checked *before* any database work or Argon2id hashing:
+//!
+//! * the **account** budget ([`MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`]):
+//!   what makes guessing a 6-digit TOTP code impractical, and what keeps five
+//!   failures for `a@x` from locking out `b@y` (Gitea #6);
+//! * the **address** ceiling ([`MAX_LOGIN_FAILURES_PER_ADDRESS`] per window): a
+//!   single source cannot spray thousands of addresses. It is deliberately higher
+//!   than the account budget so that one user's typos do not lock out everybody
+//!   behind the same NAT address, and it is keyed on the *client* address —
+//!   `X-Forwarded-For` is believed only from a configured trusted proxy
+//!   (`auth::resolve_client_ip`).
+//!
+//! A successful login consumes nothing.
 
 use axum::extract::{Extension, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -41,7 +51,10 @@ use axum::Json;
 use pigeon_core::EmailAddress;
 use store::Storage;
 
-use crate::auth::{ClientIp, SessionContext, LOGIN_FAILURE_WINDOW, MAX_LOGIN_FAILURES};
+use crate::auth::{
+    ClientIp, SessionContext, LOGIN_FAILURE_WINDOW, MAX_LOGIN_FAILURES,
+    MAX_LOGIN_FAILURES_PER_ADDRESS,
+};
 use crate::handlers::{blocking, ProblemJson};
 use crate::models::{LoginRequest, SessionIssued};
 use crate::problem::{internal, unauthorized, validation, FieldError, Problem, ProblemType};
@@ -54,6 +67,7 @@ pub async fn login(
     ClientIp(ip): ClientIp,
     ProblemJson(request): ProblemJson<LoginRequest>,
 ) -> Response {
+    // The address ceiling first: it costs nothing and does not need the body.
     if state.auth.over_login_budget(ip) {
         return rate_limited();
     }
@@ -68,6 +82,12 @@ pub async fn login(
             .into_response()
         }
     };
+    let account = email.normalized();
+    // The per-account budget, now that the account is known: another mailbox's
+    // failures never count here (Gitea #6).
+    if state.auth.over_login_account_budget(&account) {
+        return rate_limited();
+    }
     let code = request
         .code
         .map(|code| code.trim().to_string())
@@ -78,9 +98,11 @@ pub async fn login(
     match issued {
         Ok(session) => session_response(&session),
         Err(problem) => {
-            // Count the failure before answering: the budget is what makes
-            // guessing a 6-digit TOTP code (10^6 space) impractical.
+            // Count the failure before answering: the budgets are what make
+            // guessing a 6-digit TOTP code (10^6 space) impractical, and what stop
+            // one address from spraying many accounts.
             state.auth.record_login_failure(ip);
+            state.auth.record_login_account_failure(&account);
             problem.into_response()
         }
     }
@@ -199,7 +221,7 @@ fn session_response(session: &IssuedSession) -> Response {
     }
 }
 
-/// The `429` for a client that spent its second-factor budget.
+/// The `429` for a client that spent a login budget.
 ///
 /// `pub(crate)` because the 2FA handlers answer with the same problem: a guessed
 /// code costs the same budget wherever it is guessed.
@@ -209,7 +231,8 @@ pub(crate) fn rate_limited() -> Response {
         ProblemType::RateLimited,
         format!(
             "too many failed login attempts: at most {MAX_LOGIN_FAILURES} per {} minutes are \
-             accepted from one address",
+             accepted for one account, and at most {MAX_LOGIN_FAILURES_PER_ADDRESS} from one \
+             address",
             LOGIN_FAILURE_WINDOW.as_secs() / 60
         ),
     )

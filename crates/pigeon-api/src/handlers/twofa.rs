@@ -211,8 +211,15 @@ pub async fn disable(
     }
 }
 
-/// Verify and consume a code for `session`, sharing one failure budget with the
-/// login path: a guessed code costs the same wherever it is guessed.
+/// Verify and consume a code for `session`, sharing the login budgets: a guessed
+/// code costs the same wherever it is guessed.
+///
+/// Two budgets, like the login path: the account's own
+/// ([`crate::auth::MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`], what makes a
+/// 6-digit guess impractical) and the client address ceiling
+/// ([`crate::auth::MAX_LOGIN_FAILURES_PER_ADDRESS`], what stops one source from
+/// spraying many sessions). The account budget is resolved from the session, so it
+/// costs one primary-key read and happens off the async runtime.
 async fn consume(
     state: &AppState,
     session: &SessionContext,
@@ -220,12 +227,7 @@ async fn consume(
     ip: Option<std::net::IpAddr>,
 ) -> Result<(), Problem> {
     if state.auth.over_login_budget(ip) {
-        return Err(Problem::new(
-            StatusCode::TOO_MANY_REQUESTS,
-            crate::problem::ProblemType::RateLimited,
-            "too many failed second-factor attempts from this address",
-        )
-        .with_retry_after(LOGIN_FAILURE_WINDOW.as_secs()));
+        return Err(second_factor_limited());
     }
     if code.is_empty() {
         return Err(validation(vec![FieldError::with_code(
@@ -237,30 +239,53 @@ async fn consume(
     let account_id = session.account_id;
     let code = code.to_string();
     let work = state.clone();
-    let result = blocking(move || {
-        let enrollment = work
+    blocking(move || {
+        let account = work
             .store
-            .get_totp_enrollment(account_id)
+            .get_account(account_id)
             .map_err(Problem::from)?
-            .filter(|enrollment| enrollment.confirmed)
-            .ok_or_else(|| {
-                validation(vec![FieldError::with_code(
-                    "code",
-                    "not-enabled",
-                    "two-factor authentication is not enabled for this account",
-                )])
-            })?;
-        if session::consume_second_factor(&work, account_id, &enrollment, &code)? {
-            return Ok(());
+            .1
+            .normalized();
+        if work.auth.over_login_account_budget(&account) {
+            return Err(second_factor_limited());
         }
-        Err(unauthorized(
-            "the code was not accepted (wrong code, expired step, or a replay of a code that was \
-             already used)",
-        ))
+        let outcome = (|| -> Result<(), Problem> {
+            let enrollment = work
+                .store
+                .get_totp_enrollment(account_id)
+                .map_err(Problem::from)?
+                .filter(|enrollment| enrollment.confirmed)
+                .ok_or_else(|| {
+                    validation(vec![FieldError::with_code(
+                        "code",
+                        "not-enabled",
+                        "two-factor authentication is not enabled for this account",
+                    )])
+                })?;
+            if session::consume_second_factor(&work, account_id, &enrollment, &code)? {
+                return Ok(());
+            }
+            Err(unauthorized(
+                "the code was not accepted (wrong code, expired step, or a replay of a code that \
+                 was already used)",
+            ))
+        })();
+        if outcome.is_err() {
+            work.auth.record_login_failure(ip);
+            work.auth.record_login_account_failure(&account);
+        }
+        outcome
     })
-    .await;
-    if result.is_err() {
-        state.auth.record_login_failure(ip);
-    }
-    result
+    .await
+}
+
+/// The `429` for a spent second-factor budget.
+fn second_factor_limited() -> Problem {
+    Problem::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        crate::problem::ProblemType::RateLimited,
+        "too many failed second-factor attempts: the code was guessed too often for this account \
+         or from this address",
+    )
+    .with_retry_after(LOGIN_FAILURE_WINDOW.as_secs())
 }

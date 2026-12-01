@@ -158,6 +158,10 @@ fn run() -> Result<(), Box<dyn Error>> {
             .ok()
             .map(|value| value.trim().to_string())
             .filter(|value| !value.is_empty()),
+        // Which proxies may rewrite the client address via X-Forwarded-For
+        // (Gitea #6): parsed and validated by `pigeon_core::Config`; empty
+        // keeps today's behavior (the socket peer IS the client).
+        trusted_proxies: config.trusted_proxies.clone(),
         ..ApiConfig::default()
     };
     let pigeon = Pigeon::parse();

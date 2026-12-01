@@ -12,9 +12,11 @@ use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
+use pigeon_api::auth::{MAX_LOGIN_FAILURES, MAX_LOGIN_FAILURES_PER_ADDRESS};
 use pigeon_api::wkd::KeyFetcher;
 use pigeon_api::{ids, ApiConfig, AppState};
-use pigeon_core::{ApiKeyScope, Direction, EmailAddress, MessageFolder};
+use pigeon_core::types::CatchallAction;
+use pigeon_core::{ApiKeyScope, Direction, EmailAddress, IpCidr, MessageFolder};
 use pigeon_crypto::MasterKey;
 use serde_json::{json, Value};
 use std::collections::HashMap;
@@ -2801,12 +2803,64 @@ async fn repeated_login_failures_are_rate_limited() {
             failed.body
         );
     }
-    let limited = app.login(json!({"email": "owner@example.com"})).await;
+    // The budget is keyed on the account (and on the address), so the same
+    // mailbox is refused... (Gitea #6: a different mailbox from the same address
+    // is *not* — see `login_failures_are_budgeted_per_account_not_only_per_address`).
+    let limited = app.login(json!({"email": "nobody@example.com"})).await;
     limited.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
     assert!(
         limited.headers.contains_key(header::RETRY_AFTER),
         "429 must tell the client when to retry"
     );
+}
+
+/// Gitea #6, second-factor half: the 2FA endpoints share the login budgets, so a
+/// guessed code is throttled per account (five per window), not just per address.
+#[tokio::test]
+async fn second_factor_attempts_are_budgeted_per_account() {
+    let app = TestApp::new();
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+
+    let enroll = app
+        .post_with_session("/v1/account/2fa/enroll", &cookie, json!({}))
+        .await;
+    assert_eq!(enroll.status, StatusCode::OK, "{:?}", enroll.body);
+    let secret = enrolled_secret(&enroll.body);
+    let activate = app
+        .post_with_session(
+            "/v1/account/2fa/activate",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(activate.status, StatusCode::OK, "{:?}", activate.body);
+
+    // A code no window can accept (the real one is six digits from the secret).
+    let wrong = if code_now(&secret) == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    for attempt in 0..MAX_LOGIN_FAILURES {
+        let failed = app
+            .post_with_session("/v1/account/2fa/verify", &cookie, json!({"code": wrong}))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+    let limited = app
+        .post_with_session("/v1/account/2fa/verify", &cookie, json!({"code": wrong}))
+        .await;
+    limited.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
 }
 
 #[tokio::test]
@@ -4930,4 +4984,562 @@ async fn a_failed_attachment_write_rolls_back_the_whole_send() {
         retried.body
     );
     assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 3);
+}
+
+// ---------------------------------------------------------------------------
+// Gitea #5: a sandbox key accepts, stores and renders — it never delivers
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn a_sandbox_send_is_never_enqueued_and_never_delivered() {
+    let app = TestApp::new();
+    let sandbox_key = app.key_with(&[ApiKeyScope::Full], true);
+    let id = app.send(&sandbox_key, valid_send()).await;
+
+    // Accepted and stored: the sandbox contract is "store and render", so the
+    // listing and the raw MIME introspection keep working.
+    let page = app.get("/v1/emails", Some(&sandbox_key)).await;
+    assert_eq!(page.body["page"]["total"], 1, "{:?}", page.body);
+    assert_eq!(page.body["items"][0]["id"], id.as_str());
+    assert_eq!(
+        page.body["items"][0]["status"], "queued",
+        "the documented sandbox steady state is `queued`, not `sent`"
+    );
+    assert_eq!(page.body["items"][0]["sandbox"], true);
+    let raw = app
+        .get(&format!("/v1/emails/{id}?raw=true"), Some(&sandbox_key))
+        .await;
+    assert_eq!(raw.status, StatusCode::OK, "{:?}", raw.body);
+    assert!(raw.body["mime"]
+        .as_str()
+        .expect("mime")
+        .contains("Subject: Invoice #2041 paid"));
+
+    // The delivery boundary: no queue row, so the worker can never claim it and
+    // no delivery webhook can ever be emitted for it.
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM queue"),
+        0,
+        "a sandbox send must not be enqueued (it would be delivered for real)"
+    );
+    assert_eq!(
+        row_count(
+            &app.path,
+            "SELECT COUNT(*) FROM queue q JOIN api_messages a ON a.message_id = q.message_id \
+             WHERE a.sandbox = 1"
+        ),
+        0,
+        "no queue row may point at a sandbox message"
+    );
+    assert!(
+        app.state
+            .store
+            .queue_claim("sandbox-worker", 30)
+            .expect("claim")
+            .is_none(),
+        "a drained worker finds nothing to deliver"
+    );
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM events WHERE kind = 'sent'"),
+        0,
+        "no delivery event for a sandbox send"
+    );
+
+    // The boundary is the sandbox flag, not a blanket "never enqueue": a real
+    // key on the same instance still queues.
+    app.send(&app.full_key, valid_send()).await;
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM queue"),
+        1,
+        "a non-sandbox send still reaches the queue"
+    );
+}
+
+/// A sandbox send that fails mid-accept still compensates: skipping the enqueue
+/// must not skip the rollback that issue #10 introduced.
+#[tokio::test]
+async fn a_failed_sandbox_send_still_compensates() {
+    let app = TestApp::new();
+    let sandbox_key = app.key_with(&[ApiKeyScope::Full], true);
+    let mut body = valid_send();
+    body["idempotency_key"] = json!("sandbox-stranded");
+
+    inject_failure(&app.path, "api_messages", None);
+    let failed = app
+        .post("/v1/emails", Some(&sandbox_key), body.clone())
+        .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{:?}",
+        failed.body
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM api_messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+
+    clear_failure(&app.path, "api_messages");
+    let retried = app.post("/v1/emails", Some(&sandbox_key), body).await;
+    assert_eq!(
+        retried.status,
+        StatusCode::ACCEPTED,
+        "the retry of a rolled-back sandbox send must be accepted: {:?}",
+        retried.body
+    );
+    // Still a sandbox send: stored, listed, and never queued.
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM api_messages"), 1);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+}
+
+// ---------------------------------------------------------------------------
+// Gitea #6: per-IP budgets behind a TLS terminator (trusted proxies)
+// ---------------------------------------------------------------------------
+
+/// The peer address a request through the documented TLS terminator reports.
+const PROXY_PEER: ([u8; 4], u16) = ([127, 0, 0, 1], 5000);
+
+impl TestApp {
+    /// A login from `peer`, carrying `x-forwarded-for` when given.
+    async fn login_from(
+        &self,
+        peer: ([u8; 4], u16),
+        forwarded: Option<&str>,
+        body: Value,
+    ) -> Response {
+        let headers: Vec<(&str, &str)> = match forwarded {
+            Some(value) => vec![("x-forwarded-for", value)],
+            None => Vec::new(),
+        };
+        self.call(build_from(
+            Method::POST,
+            "/v1/auth/login",
+            None,
+            Some(body),
+            &headers,
+            peer,
+        ))
+        .await
+    }
+}
+
+fn trusting_loopback() -> ApiConfig {
+    ApiConfig {
+        trusted_proxies: vec![IpCidr::parse("127.0.0.1/32").expect("cidr")],
+        ..ApiConfig::default()
+    }
+}
+
+#[tokio::test]
+async fn a_trusted_proxy_gives_every_forwarded_client_its_own_login_budget() {
+    let app = TestApp::with_config(trusting_loopback());
+
+    // Drain client A's address ceiling from behind the proxy.
+    for attempt in 0..MAX_LOGIN_FAILURES_PER_ADDRESS {
+        let failed = app
+            .login_from(
+                PROXY_PEER,
+                Some("203.0.113.5"),
+                json!({ "email": format!("a{attempt}@example.org") }),
+            )
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+    // Client A is now over its budget...
+    let blocked = app
+        .login_from(
+            PROXY_PEER,
+            Some("203.0.113.5"),
+            json!({ "email": "a-blocked@example.org" }),
+        )
+        .await;
+    blocked.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+
+    // ...and client B, through the same proxy, is not: the budgets are per client
+    // address, not one global bucket keyed on the proxy.
+    let other = app
+        .login_from(
+            PROXY_PEER,
+            Some("203.0.113.6"),
+            json!({ "email": "b@example.org" }),
+        )
+        .await;
+    assert_eq!(
+        other.status,
+        StatusCode::UNAUTHORIZED,
+        "a second client behind the same proxy keeps its own budget: {:?}",
+        other.body
+    );
+
+    // Trusted hops are skipped from the right: here the nearest hop is the proxy
+    // itself, so the client is the address before it — a fresh bucket.
+    let chained = app
+        .login_from(
+            PROXY_PEER,
+            Some("198.51.100.9, 127.0.0.1"),
+            json!({ "email": "chain@example.org" }),
+        )
+        .await;
+    assert_eq!(
+        chained.status,
+        StatusCode::UNAUTHORIZED,
+        "the trusted hop is skipped, so this is a third bucket: {:?}",
+        chained.body
+    );
+}
+
+#[tokio::test]
+async fn an_untrusted_peer_cannot_spoof_its_address_with_x_forwarded_for() {
+    // No `PIGEON_TRUSTED_PROXIES`: today's behavior, and the safe default.
+    let app = TestApp::new();
+    for attempt in 0..MAX_LOGIN_FAILURES_PER_ADDRESS {
+        let failed = app
+            .login_from(
+                TEST_PEER,
+                Some(&format!("198.51.{}.{}", attempt / 250, attempt % 250 + 1)),
+                json!({ "email": format!("spoof{attempt}@example.org") }),
+            )
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+    // A fresh forged header does not buy a fresh bucket: the peer address is the
+    // key, so the next attempt is refused.
+    let limited = app
+        .login_from(
+            TEST_PEER,
+            Some("198.51.100.99"),
+            json!({ "email": "spoof-final@example.org" }),
+        )
+        .await;
+    limited.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+}
+
+#[tokio::test]
+async fn login_failures_are_budgeted_per_account_not_only_per_address() {
+    let app = TestApp::new();
+    for attempt in 0..5 {
+        let failed = app
+            .login_from(TEST_PEER, None, json!({ "email": "a@example.org" }))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+    // `a@example.org` is now rate limited...
+    let blocked = app
+        .login_from(TEST_PEER, None, json!({ "email": "a@example.org" }))
+        .await;
+    blocked.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+
+    // ...while another account from the very same address still gets an answer:
+    // one user's typos must not lock everybody else out.
+    let other = app
+        .login_from(TEST_PEER, None, json!({ "email": "b@example.org" }))
+        .await;
+    assert_eq!(
+        other.status,
+        StatusCode::UNAUTHORIZED,
+        "a different account keeps its own budget: {:?}",
+        other.body
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gitea #14: alias / catch-all listings batch their reads
+// ---------------------------------------------------------------------------
+
+/// Seed `count` sender aliases on `example.com`, each assigned to three accounts.
+///
+/// Returns the alias count. Written through the store (not the API) because the
+/// listing under test is the read side.
+fn seed_aliases(app: &TestApp, count: usize) -> usize {
+    let mut accounts = Vec::new();
+    for name in ["alice", "bob", "carol"] {
+        let address = EmailAddress::parse(&format!("{name}@example.com")).expect("address");
+        // `seed_aliases` is called more than once by a test; an existing account is
+        // reused instead of failing the seeding.
+        let account_id = match app.state.store.get_account_by_email(&address.normalized()) {
+            Ok(Some(account_id)) => account_id,
+            Ok(None) => app.state.store.create_account(&address).expect("account"),
+            Err(error) => panic!("account lookup: {error}"),
+        };
+        accounts.push(account_id);
+    }
+    // Aliases are named from the current count so a second call adds new ones.
+    let offset = app.state.store.list_aliases().expect("aliases").len();
+    for index in 0..count {
+        let address =
+            EmailAddress::parse(&format!("sales-{}@example.com", offset + index)).expect("address");
+        let alias_id = app
+            .state
+            .store
+            .create_alias(&address, app.account_id)
+            .expect("alias");
+        for account_id in &accounts {
+            app.state
+                .store
+                .assign_alias(alias_id, *account_id, app.account_id)
+                .expect("assignment");
+        }
+    }
+    count
+}
+
+impl TestApp {
+    /// `GET path`, returning the response and how many ApiDb statements the
+    /// request itself issued.
+    ///
+    /// A warm-up request runs first: the first authenticated request pays for the
+    /// API-key lookup (`key_by_hash`/`touch_key`), and the verified-key cache then
+    /// answers for 30 s. Without the warm-up the measurement would count the
+    /// credential check instead of the listing.
+    async fn measured_get(&self, path: &str, key: &str) -> (Response, u64) {
+        let _ = self.get(path, Some(key)).await;
+        let before = self.state.db.query_count();
+        let response = self.get(path, Some(key)).await;
+        (response, self.state.db.query_count() - before)
+    }
+}
+
+#[tokio::test]
+async fn the_alias_listing_issues_a_constant_number_of_queries() {
+    let app = TestApp::new();
+    seed_aliases(&app, 5);
+    let (small, small_queries) = app.measured_get("/v1/aliases", &app.full_key).await;
+    assert_eq!(small.status, StatusCode::OK, "{:?}", small.body);
+    assert_eq!(small.body.as_array().expect("aliases").len(), 5);
+
+    // Grow the listing twentyfold: the query count must not move (Gitea #14).
+    seed_aliases(&app, 95);
+    let (large, large_queries) = app.measured_get("/v1/aliases", &app.full_key).await;
+    assert_eq!(large.status, StatusCode::OK, "{:?}", large.body);
+    let listed = large.body.as_array().expect("aliases");
+    assert_eq!(listed.len(), 100, "the whole page is still listed");
+    assert_eq!(
+        listed[0]["assignments"]
+            .as_array()
+            .expect("assignments")
+            .len(),
+        3,
+        "every alias still carries its assignees: {:?}",
+        listed[0]
+    );
+    assert_eq!(
+        large_queries, small_queries,
+        "the listing cost must not grow with the number of aliases ({small_queries} -> {large_queries})"
+    );
+    assert_eq!(
+        large_queries, 3,
+        "a listing is three batched reads (aliases, assignments, accounts), got {large_queries}"
+    );
+}
+
+#[tokio::test]
+async fn the_alias_listing_is_bounded() {
+    let app = TestApp::new();
+    seed_aliases(&app, 150);
+
+    // No `limit`: the documented page size, not every alias of the deployment.
+    let page = app.get("/v1/aliases", Some(&app.full_key)).await;
+    assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
+    assert_eq!(
+        page.body.as_array().expect("aliases").len(),
+        100,
+        "an unbounded listing is a memory and latency problem at scale"
+    );
+
+    // An explicit limit and offset page through the same list.
+    let first = app.get("/v1/aliases?limit=10", Some(&app.full_key)).await;
+    assert_eq!(first.body.as_array().expect("aliases").len(), 10);
+    let second = app
+        .get("/v1/aliases?limit=10&offset=10", Some(&app.full_key))
+        .await;
+    assert_eq!(second.body.as_array().expect("aliases").len(), 10);
+    assert_ne!(
+        first.body[0]["id"], second.body[0]["id"],
+        "offset must move the window"
+    );
+
+    // Out-of-range limits are refused the way every other listing refuses them.
+    let refused = app.get("/v1/aliases?limit=0", Some(&app.full_key)).await;
+    refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+}
+
+#[tokio::test]
+async fn the_catchall_listing_issues_a_constant_number_of_queries() {
+    let app = TestApp::new();
+    // One rule per domain, each with the owner as its only assignee; the listing
+    // must not run one assignee query and one account query per rule.
+    for index in 0..20 {
+        let domain = format!("d{index}.example");
+        app.state
+            .store
+            .set_catchall(&domain, CatchallAction::Route)
+            .expect("rule");
+        app.state
+            .store
+            .assign_catchall(&domain, app.account_id, app.account_id)
+            .expect("assignee");
+    }
+    let (listed, queries) = app.measured_get("/v1/catchall", &app.full_key).await;
+    assert_eq!(listed.status, StatusCode::OK, "{:?}", listed.body);
+    assert_eq!(listed.body.as_array().expect("rules").len(), 20);
+    assert_eq!(
+        listed.body[0]["assignments"][0]["email"], "owner@example.com",
+        "the assignee address is still resolved"
+    );
+    assert_eq!(
+        queries, 2,
+        "20 rules are two batched reads (assignees, accounts), got {queries}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gitea #15: the daily-quota count is served by an index
+// ---------------------------------------------------------------------------
+
+/// `EXPLAIN QUERY PLAN` details of one statement.
+fn query_plan(conn: &rusqlite::Connection, sql: &str) -> Vec<String> {
+    let mut statement = conn
+        .prepare(&format!("EXPLAIN QUERY PLAN {sql}"))
+        .expect("prepare plan");
+    statement
+        .query_map([1_i64], |row| row.get::<_, String>(3))
+        .expect("plan rows")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("plan")
+}
+
+#[test]
+fn the_daily_quota_count_is_served_by_the_direction_index() {
+    let app = TestApp::new();
+    let conn = raw_connection(&app.path);
+    for sql in [
+        pigeon_api::db::QUOTA_PRECHECK_SQL,
+        pigeon_api::db::QUOTA_COUNT_SQL,
+    ] {
+        let plan = query_plan(&conn, sql);
+        assert!(
+            plan.iter()
+                .any(|step| step.contains("idx_messages_account_direction_created")),
+            "the quota count must use the (account_id, direction, created_at) index: {plan:?}"
+        );
+        assert!(
+            !plan.iter().any(|step| step.contains("SCAN messages")),
+            "the quota count must not scan the messages table: {plan:?}"
+        );
+    }
+
+    // The assertion is index-sensitive: without the index the plan falls back to
+    // walking the account's rows, which is the defect.
+    conn.execute_batch("DROP INDEX idx_messages_account_direction_created")
+        .expect("drop index");
+    let plan = query_plan(&conn, pigeon_api::db::QUOTA_COUNT_SQL);
+    assert!(
+        !plan
+            .iter()
+            .any(|step| step.contains("idx_messages_account_direction_created")),
+        "dropping the index must change the plan, otherwise the test proves nothing: {plan:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gitea #22: a 500 never echoes storage internals
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn an_internal_failure_answers_an_opaque_reference_instead_of_the_error() {
+    let app = TestApp::new();
+    inject_failure(&app.path, "api_messages", None);
+
+    let failed = app
+        .post("/v1/emails", Some(&app.full_key), valid_send())
+        .await;
+    assert_eq!(
+        failed.status,
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "{:?}",
+        failed.body
+    );
+    let detail = failed.body["detail"].as_str().expect("detail");
+    assert!(
+        detail.starts_with("internal error (ref: ref_"),
+        "the client gets an opaque reference: {detail}"
+    );
+    assert_eq!(
+        detail.matches("ref_").count(),
+        1,
+        "exactly one reference id: {detail}"
+    );
+    let lowered = detail.to_lowercase();
+    for leaked in [
+        "sqlite",
+        "table",
+        "column",
+        "constraint",
+        "trigger",
+        "injected storage failure",
+    ] {
+        assert!(
+            !lowered.contains(leaked),
+            "the 500 detail must not leak {leaked:?}: {detail}"
+        );
+    }
+    // The reference is short, so it fits a support ticket.
+    let reference = detail
+        .trim_start_matches("internal error (ref: ")
+        .trim_end_matches(')');
+    assert!(
+        (8..=32).contains(&reference.trim_start_matches("ref_").len()),
+        "the reference must be a compact id: {reference}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// Gitea #23: the 404 fallback survives any merge order
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn unknown_paths_answer_404_whatever_the_merge_order() {
+    let app = TestApp::new();
+
+    // Today's order.
+    let current = app.get("/nonexistent", None).await;
+    assert_eq!(
+        current.status,
+        StatusCode::NOT_FOUND,
+        "an unknown path is a 404, never a 401: {:?}",
+        current.body
+    );
+
+    // A `protected(...)` group merged last: with `route_layer` the auth middleware
+    // covers only its own routes, so the fallback still answers 404 (Gitea #23).
+    let reordered =
+        pigeon_api::build_router(app.state.clone(), pigeon_api::MergeOrder::ProtectedLast);
+    for key in [None, Some(app.full_key.as_str())] {
+        let response = reordered
+            .clone()
+            .oneshot(build(Method::GET, "/nonexistent", key, None, &[]))
+            .await
+            .expect("router call");
+        assert_eq!(
+            response.status(),
+            StatusCode::NOT_FOUND,
+            "an unknown path must stay a 404 when a protected group merges last \
+             (key present: {})",
+            key.is_some()
+        );
+    }
 }

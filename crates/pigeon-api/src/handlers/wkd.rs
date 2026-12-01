@@ -18,13 +18,14 @@
 //! answer, and inventing one would hand the mail to an arbitrary person. This is
 //! documented in `docs/e2ee-model.md` and `docs/API.md`.
 
-use std::net::SocketAddr;
+use std::net::IpAddr;
 
-use axum::extract::{ConnectInfo, Path, Query, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use pigeon_core::EmailAddress;
 
+use crate::auth::ClientIp;
 use crate::handlers::{blocking, Params};
 use crate::models::E2e;
 use crate::problem::{internal, not_found, validation, FieldError, Problem, ProblemType};
@@ -40,12 +41,17 @@ const ARMOR_CONTENT_TYPE: &str = "application/pgp-keys";
 
 /// Refuse a caller that is hammering an unauthenticated key directory.
 ///
-/// `None` when the request may proceed. The bucket is keyed by source address
-/// ([`client_bucket`]) and ignores the port, so reconnecting does not refresh the
-/// budget. `429` carries `Retry-After`, exactly like the keyed API limit, so a well
+/// `None` when the request may proceed. The bucket is keyed by the **client**
+/// address ([`client_bucket`], resolved through [`ClientIp`] so a configured
+/// trusted proxy is honoured) and ignores the port, so reconnecting does not
+/// refresh the budget. A request with no known peer address (a test harness) shares
+/// one `None` bucket. `429` carries `Retry-After`, exactly like the keyed API limit, so a well
 /// behaved client backs off instead of retrying in a loop.
-fn rate_limited(state: &AppState, peer: std::net::IpAddr) -> Option<Problem> {
-    match state.wkd_limiter.check(client_bucket(peer)) {
+fn rate_limited(state: &AppState, peer: Option<IpAddr>) -> Option<Problem> {
+    // A request with no known peer address (a harness, a Unix socket) shares one
+    // bucket instead of escaping the limit.
+    let bucket = peer.map(client_bucket).unwrap_or(i64::MIN);
+    match state.wkd_limiter.check(bucket) {
         Ok(_) => None,
         Err(retry_after) => Some(
             Problem::new(
@@ -64,10 +70,10 @@ fn rate_limited(state: &AppState, peer: std::net::IpAddr) -> Option<Problem> {
 /// `GET /.well-known/pigeon-pgp?email=<address>`.
 pub async fn pigeon_pgp(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Query(params): Query<Params>,
 ) -> Response {
-    if let Some(problem) = rate_limited(&state, peer.ip()) {
+    if let Some(problem) = rate_limited(&state, ip) {
         return problem.into_response();
     }
     let Some(raw) = params.get("email").map(|value| value.trim().to_string()) else {
@@ -117,10 +123,10 @@ pub async fn pigeon_pgp(
 /// `GET /.well-known/openpgpkey/<domain>/hu/<hash>` — advanced WKD.
 pub async fn advanced_wkd(
     State(state): State<AppState>,
-    ConnectInfo(peer): ConnectInfo<SocketAddr>,
+    ClientIp(ip): ClientIp,
     Path((domain, hash)): Path<(String, String)>,
 ) -> Response {
-    if let Some(problem) = rate_limited(&state, peer.ip()) {
+    if let Some(problem) = rate_limited(&state, ip) {
         return problem.into_response();
     }
     let result = blocking(move || {

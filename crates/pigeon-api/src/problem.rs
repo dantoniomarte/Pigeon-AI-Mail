@@ -286,17 +286,33 @@ pub fn validation(errors: Vec<FieldError>) -> Problem {
 }
 
 /// `500` for a storage/`SQLite` failure the client cannot fix.
+///
+/// The full error goes to the log — with a fresh short reference id — and the
+/// client gets only that reference:
+///
+/// ```text
+/// internal error (ref: ref_9f2a44c1d0e3b5a7)
+/// ```
+///
+/// Error text is reconnaissance material for an authenticated attacker probing
+/// the instance (table and column names, AEAD failure modes), and the previous
+/// shape — `format!("internal error: {error}")` — handed it over in
+/// `problem.detail` while the `From<StoreError>` fallthrough routed every unmapped
+/// storage error through it (Gitea #22). The reference is what keeps the failure
+/// debuggable: `grep <ref>` on the server finds the line with the real error.
 pub fn internal(error: impl std::fmt::Display) -> Problem {
+    let reference = crate::ids::gen(crate::ids::REF);
+    tracing::error!(reference = %reference, error = %error, "internal error");
     Problem::new(
         StatusCode::INTERNAL_SERVER_ERROR,
         ProblemType::Unavailable,
-        format!("internal error: {error}"),
+        format!("internal error (ref: {reference})"),
     )
 }
 
 /// Map a storage failure onto the contract: a missing row is `404`, a unique
-/// collision is `409`, everything else is a `500` that never leaks SQL detail
-/// beyond a one-line reason.
+/// collision is `409`, everything else is a `500` that carries a server-side
+/// reference instead of the error text (see [`internal`]).
 impl From<store::StoreError> for Problem {
     fn from(error: store::StoreError) -> Self {
         match error {
@@ -445,9 +461,28 @@ mod tests {
         assert_eq!(forbidden("x").status, 403);
         assert_eq!(not_found("x").status, 404);
         assert_eq!(validation(Vec::new()).status, 422);
-        let internal = internal("boom");
+        let internal = internal("boom: table messages has no column secret");
         assert_eq!(internal.status, 500);
         assert_eq!(internal.type_, "unavailable");
-        assert!(internal.detail.contains("boom"));
+        assert!(
+            internal.detail.starts_with("internal error (ref: ref_"),
+            "the client gets a reference, not the error: {}",
+            internal.detail
+        );
+        assert!(
+            !internal.detail.contains("boom") && !internal.detail.contains("table"),
+            "the storage detail must never reach the client: {}",
+            internal.detail
+        );
+    }
+
+    #[test]
+    fn every_internal_failure_gets_its_own_reference() {
+        let first = internal("same failure");
+        let second = internal("same failure");
+        assert_ne!(
+            first.detail, second.detail,
+            "two failures must be tellable apart in the log"
+        );
     }
 }

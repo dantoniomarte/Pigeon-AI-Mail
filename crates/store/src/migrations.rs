@@ -176,6 +176,18 @@ use crate::error::Result;
 /// its outbox piles up in the inbox. Only `out`/`inbox` rows move: `delivered_for`
 /// copies are `in`, and a message the user already moved elsewhere is their
 /// decision to keep.
+///
+/// `0019` adds the index the **daily quota** count needs:
+/// `(account_id, direction, created_at)`.
+///
+/// `check_quota` runs `SELECT COUNT(*) FROM messages WHERE account_id = ? AND
+/// direction = 'out' AND created_at >= datetime('now','start of day')` as the
+/// first thing every send does, and the reservation's count is the same predicate
+/// with a join. Without this index SQLite searched `idx_messages_account`
+/// (`account_id, id DESC`) and walked every row of the account, so send latency
+/// grew with the account's lifetime mail volume while holding the single storage
+/// mutex (Gitea #15). The column order is the predicate order: two equality
+/// columns first, then the range.
 pub const MIGRATIONS: &[&str] = &[
     // ---------------------------------------------------------------- 0001
     r#"
@@ -673,6 +685,18 @@ UPDATE messages
    SET folder = 'sent'
  WHERE direction = 'out'
    AND folder = 'inbox';
+"#,
+    // ---------------------------------------------------------------- 0019
+    r#"
+-- The daily-quota count's index (Gitea #15).
+--
+-- `check_quota` (and the reservation's joined count) filters on exactly these
+-- three columns in this order: account equality, direction equality, and a range
+-- on `created_at` (the start of the UTC day). The existing indexes lead with
+-- `account_id` and then something else, so SQLite could only search the account
+-- and then scan its rows for every send.
+CREATE INDEX IF NOT EXISTS idx_messages_account_direction_created
+    ON messages (account_id, direction, created_at);
 "#,
 ];
 

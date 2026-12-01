@@ -11,6 +11,7 @@ use std::fmt;
 use std::path::PathBuf;
 
 use crate::error::{CoreError, Result};
+use crate::net::IpCidr;
 
 /// Environment variable prefix owned by Pigeon.
 ///
@@ -34,6 +35,7 @@ pub const KNOWN_ENV_SUFFIXES: &[&str] = &[
     "WEBMAIL",
     "SESSION_COOKIE_SECURE",
     "E2E_PLAINTEXT_DOMAINS",
+    "TRUSTED_PROXIES",
     "LOG",
     // Deprecated alias for LOG, accepted for one release.
     "LOG_FILTER",
@@ -127,6 +129,14 @@ pub struct Config {
     /// `plaintext_override` reported for messages addressed to it, and every such
     /// send is logged — an operator has to ask for it.
     pub e2e_plaintext_domains: Vec<String>,
+    /// Reverse proxies whose `X-Forwarded-For` header is believed
+    /// (`PIGEON_TRUSTED_PROXIES`, comma-separated CIDRs).
+    ///
+    /// Empty by default, and that is the safe default: with no trusted proxy the
+    /// client address is always the TCP peer and a forwarded header is ignored,
+    /// because an untrusted header is a spoofing vector. List only proxies this
+    /// deployment controls (see `docs/DEPLOY.md`).
+    pub trusted_proxies: Vec<IpCidr>,
     /// `tracing` filter string (`PIGEON_LOG`).
     pub log_filter: String,
 }
@@ -145,6 +155,7 @@ impl Default for Config {
             webmail: false,
             session_cookie_secure: false,
             e2e_plaintext_domains: Vec::new(),
+            trusted_proxies: Vec::new(),
             log_filter: "info".to_string(),
         }
     }
@@ -219,6 +230,9 @@ impl Config {
         if let Some(v) = get("E2E_PLAINTEXT_DOMAINS")? {
             cfg.e2e_plaintext_domains = parse_domains("E2E_PLAINTEXT_DOMAINS", &v)?;
         }
+        if let Some(v) = get("TRUSTED_PROXIES")? {
+            cfg.trusted_proxies = parse_networks("TRUSTED_PROXIES", &v)?;
+        }
         // PIGEON_LOG is the documented name. PIGEON_LOG_FILTER is the
         // pre-0.1 name kept as a deprecated alias for one release; if both are
         // set the documented one wins.
@@ -264,6 +278,31 @@ fn parse_domains(suffix: &str, value: &str) -> Result<Vec<String>> {
         }
     }
     Ok(domains)
+}
+
+/// Parse a comma-separated CIDR list (`PIGEON_TRUSTED_PROXIES`).
+///
+/// An empty value is "trust no proxy" (the default, and the only safe default:
+/// a forwarded header from an untrusted peer is a spoofing vector). Anything
+/// that is not an IPv4/IPv6 prefix is an error naming the entry, because a typo
+/// here silently changes which addresses the brute-force budgets are keyed on.
+fn parse_networks(suffix: &str, value: &str) -> Result<Vec<IpCidr>> {
+    let mut networks = Vec::new();
+    for entry in value.split(',') {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let network = IpCidr::parse(entry).map_err(|error| {
+            CoreError::Config(format!(
+                "{ENV_PREFIX}{suffix} entry {entry:?} is not an IPv4/IPv6 CIDR: {error}"
+            ))
+        })?;
+        if !networks.contains(&network) {
+            networks.push(network);
+        }
+    }
+    Ok(networks)
 }
 
 fn parse_bool(suffix: &str, value: &str) -> Result<bool> {
@@ -521,5 +560,47 @@ mod tests {
         }
         let err = from_pairs(&[("PIGEON_WEBMAIL", "yes please")]).unwrap_err();
         assert!(matches!(err, CoreError::Config(_)));
+    }
+
+    #[test]
+    fn trusted_proxies_parse_from_a_comma_separated_cidr_list() {
+        // Gitea #6: the flag that makes the per-IP budgets per-client behind the
+        // documented TLS terminator.
+        assert!(KNOWN_ENV_SUFFIXES.contains(&"TRUSTED_PROXIES"));
+        let cfg = from_pairs(&[("PIGEON_TRUSTED_PROXIES", " 127.0.0.1 , 10.0.0.0/8 ,::1")])
+            .expect("parses");
+        assert_eq!(cfg.trusted_proxies.len(), 3);
+        assert_eq!(cfg.trusted_proxies[0].to_string(), "127.0.0.1/32");
+        assert_eq!(cfg.trusted_proxies[1].to_string(), "10.0.0.0/8");
+        assert_eq!(cfg.trusted_proxies[2].to_string(), "::1/128");
+
+        // Duplicates collapse: the list is a set of networks, not of spellings.
+        let cfg =
+            from_pairs(&[("PIGEON_TRUSTED_PROXIES", "10.0.0.0/8,10.1.2.3/8")]).expect("parses");
+        assert_eq!(cfg.trusted_proxies.len(), 1, "one network, one entry");
+
+        // The documented default and an empty value both trust nobody.
+        assert!(
+            Config::from_lookup(|_| Ok(None))
+                .unwrap()
+                .trusted_proxies
+                .is_empty(),
+            "no proxy is trusted unless an operator lists one"
+        );
+        let empty = from_pairs(&[("PIGEON_TRUSTED_PROXIES", "")]).unwrap();
+        assert!(empty.trusted_proxies.is_empty());
+    }
+
+    #[test]
+    fn an_invalid_trusted_proxy_entry_is_an_error_naming_it() {
+        for bad in ["not-an-address", "10.0.0.0/33", "10.0.0.0/abc", "::1/129"] {
+            let err = from_pairs(&[("PIGEON_TRUSTED_PROXIES", bad)]).unwrap_err();
+            let message = err.to_string();
+            assert!(matches!(err, CoreError::Config(_)), "{bad:?} -> {message}");
+            assert!(
+                message.contains("PIGEON_TRUSTED_PROXIES") && message.contains(bad),
+                "the error must name the variable and the entry: {message}"
+            );
+        }
     }
 }

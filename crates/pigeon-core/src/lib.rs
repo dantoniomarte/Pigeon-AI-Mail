@@ -11,8 +11,10 @@
 
 pub mod config;
 pub mod error;
+pub mod net;
 pub mod types;
 
 pub use config::{Config, StartTlsMode};
 pub use error::{CoreError, Result};
+pub use net::IpCidr;
 pub use types::{ApiKeyScope, Direction, EmailAddress, MessageFolder, MessageId};

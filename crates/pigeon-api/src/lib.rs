@@ -65,8 +65,33 @@ use crate::handlers::{
     templates as template_handlers, twofa, webhooks, wkd as wkd_handlers,
 };
 
+/// Which auth group merges **last**, i.e. whose fallback wins the merge.
+///
+/// Only tests set this: [`router`] always uses [`MergeOrder::SessionLast`], the
+/// production order. It exists so the router-order regression test (Gitea #23)
+/// can build the same groups with a `protected(...)` group merged last and prove
+/// that an unknown path still answers `404` — the property `route_layer`
+/// guarantees and a plain `layer` would only preserve by merge order.
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MergeOrder {
+    /// The production order: the session realm merges last.
+    SessionLast,
+    /// A protected group merges last (the order that used to break `404`).
+    ProtectedLast,
+}
+
 /// Build the application router.
 pub fn router(state: AppState) -> Router {
+    build_router(state, MergeOrder::SessionLast)
+}
+
+/// Build the application router with an explicit merge order.
+///
+/// `order` only decides which group is merged last; the route table is identical
+/// either way, which is the point of the regression test.
+#[doc(hidden)]
+pub fn build_router(state: AppState, order: MergeOrder) -> Router {
     let send_group = Router::new()
         .route("/v1/emails", post(send::send_email))
         .route("/v1/emails/batch", post(send::send_batch))
@@ -213,11 +238,20 @@ pub fn router(state: AppState) -> Router {
         .route("/v1/account/2fa/verify", post(twofa::verify))
         .route("/v1/account/2fa/disable", post(twofa::disable));
 
-    Router::new()
-        .merge(protected(send_group, &state, ApiKeyScope::Send))
-        .merge(protected(read_group, &state, ApiKeyScope::Read))
-        .merge(protected(full_group, &state, ApiKeyScope::Full))
-        .merge(session_only(session_group, &state))
+    let merged = match order {
+        MergeOrder::SessionLast => Router::new()
+            .merge(protected(send_group, &state, ApiKeyScope::Send))
+            .merge(protected(read_group, &state, ApiKeyScope::Read))
+            .merge(protected(full_group, &state, ApiKeyScope::Full))
+            .merge(session_only(session_group, &state)),
+        MergeOrder::ProtectedLast => Router::new()
+            .merge(session_only(session_group, &state))
+            .merge(protected(read_group, &state, ApiKeyScope::Read))
+            .merge(protected(full_group, &state, ApiKeyScope::Full))
+            .merge(protected(send_group, &state, ApiKeyScope::Send)),
+    };
+
+    merged
         // Unauthenticated surface: the probes and the login that mints a session.
         .route("/healthz", get(health::healthz))
         .route("/v1/instance", get(health::instance))
@@ -254,8 +288,16 @@ fn session_only(router: Router<AppState>, state: &AppState) -> Router<AppState> 
 }
 
 /// Attach the auth middleware for `scope` to a route group.
+///
+/// `route_layer`, not `layer`, for the same reason [`session_only`] uses it: a
+/// plain `layer` also wraps the sub-router's catch-all fallback, so merging such a
+/// group makes the auth middleware answer for *unknown* paths — a `404` becomes a
+/// `401` (and spends a rate-limit permit on a typo) as soon as a protected group
+/// happens to be merged last. The fallback used to survive only because the
+/// session group is merged last; `route_layer` makes the property independent of
+/// merge order (Gitea #23).
 fn protected(router: Router<AppState>, state: &AppState, scope: ApiKeyScope) -> Router<AppState> {
-    router.layer(from_fn_with_state(
+    router.route_layer(from_fn_with_state(
         state.clone(),
         move |state: State<AppState>, request: Request, next: Next| async move {
             auth::authorize(state, request, next, scope).await

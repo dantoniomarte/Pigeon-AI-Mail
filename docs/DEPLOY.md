@@ -57,6 +57,41 @@ nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` on every
 webmail response (API routes are excluded), so the proxy only has to add
 `Strict-Transport-Security` and redirect `http://` to `https://`.
 
+### Tell Pigeon which proxy to trust (`PIGEON_TRUSTED_PROXIES`)
+
+Every request reaches Pigeon from the terminator, so the TCP peer address is the
+**proxy**, not the client. The brute-force budgets (login attempts, API-key
+verification) and the unauthenticated WKD rate limit are keyed on the client
+address — behind an unconfigured proxy they all collapse into one bucket, and five
+wrong logins from anybody lock out the whole instance for 15 minutes.
+
+Set the flag to the addresses of the proxies **you** operate, comma-separated, as
+CIDRs (`10.0.0.0/8`, `127.0.0.1/32`, `::1/128`; a bare address means a single
+host):
+
+```sh
+# docker: add to the container environment
+-e PIGEON_TRUSTED_PROXIES=127.0.0.1/32,::1/128
+```
+
+Behavior:
+
+- **unset or empty (default)** — the client address is always the TCP peer and
+  `X-Forwarded-For` is **ignored**; this is exactly the pre-proxy-aware behavior
+  and the correct setting when Pigeon is reachable directly.
+- **peer listed** — `X-Forwarded-For` is walked from right to left, trusted hops
+  are skipped, and the first untrusted address is the client. A header that cannot
+  be parsed falls back to the peer address.
+
+> **Security note.** `X-Forwarded-For` is client-controlled. Only list proxies you
+> control, and make sure the proxy **appends** to the header (nginx
+> `proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;`, Caddy and
+> Traefik do it by default) instead of passing a client-supplied value through
+> unchanged. If the proxy's own address is not listed, a client that sets the
+> header changes nothing — which is why the default is the safe one. Listing an
+> address that is not actually a proxy you control turns the header into a
+> spoofing vector for the rate limits.
+
 ## Docker: one-liner
 
 ```bash

@@ -320,7 +320,7 @@ A **sender alias** is a second address on a domain this deployment already serve
 
 | Endpoint | Purpose |
 |---|---|
-| `GET /v1/aliases` | Aliases visible to the caller: an owner/admin sees every alias with its assignees, a member sees only their own. `?mine=1` always narrows to the caller's own list (what the compose From menu offers). Scope `send`. |
+| `GET /v1/aliases` | Aliases visible to the caller: an owner/admin sees every alias with its assignees, a member sees only their own. `?mine=1` always narrows to the caller's own list (what the compose From menu offers). `?limit=` (1-100, default 100) and `?offset=` page the list. Scope `send`. |
 | `POST /v1/aliases` {address} | Claim a free address → `201`. Owner/admin only. |
 | `DELETE /v1/aliases/{id}` | Delete the alias and every assignment to it. Owner/admin only. |
 | `POST /v1/aliases/{id}/assign` {account_id} | Let one account send as the alias and receive a copy of its mail. Owner/admin only. |
@@ -381,7 +381,9 @@ account may answer `404` once and `200` afterwards.
 
 Both WKD routes are **rate limited per source address** (unauthenticated, so there is no key to throttle):
 5 requests/second sustained with a bounded burst. Above it the answer is `429 rate-limited` with
-`Retry-After`, the same problem type and headers the authenticated API uses.
+`Retry-After`, the same problem type and headers the authenticated API uses. "Source address" is the
+TCP peer unless the peer is listed in `PIGEON_TRUSTED_PROXIES`, in which case it is the client address
+from `X-Forwarded-For` (see [DEPLOY.md](DEPLOY.md)).
 
 ### `GET /.well-known/openpgpkey/{domain}/hu/{hash}`
 
@@ -411,7 +413,7 @@ The `Host` header is matched case-insensitively (port stripped) against `PIGEON_
 
 ## Sandbox
 
-A key created with `sandbox: true` (or toggled via `PATCH /v1/account/keys/{id}`; environment-wide default `PIGEON_SANDBOX=1`) accepts, stores and renders every send **but never delivers and never emits delivery webhooks**. Introspect the exact MIME via `GET /v1/emails/{id}?raw=true` (sandbox messages only). Mailpit-style CI runs.
+A key created with `sandbox: true` (or toggled via `PATCH /v1/account/keys/{id}`; environment-wide default `PIGEON_SANDBOX=1`) accepts, stores and renders every send **but never delivers and never emits delivery webhooks**. A sandbox send is never enqueued, so it stays `queued` and the delivery worker never claims it. Introspect the exact MIME via `GET /v1/emails/{id}?raw=true` (sandbox messages only). Mailpit-style CI runs.
 
 ## For AI agents (MCP)
 
