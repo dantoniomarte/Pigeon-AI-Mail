@@ -208,6 +208,7 @@
     "send": "Send",
     "sending": "Sending…",
     "sendError": "The send failed. Check the recipients and try again.",
+    "sendErrorDetail": "The send failed: {{detail}}",
     "toPlaceholder": "name@example.com",
     "subjectPlaceholder": "What is this about?",
     "bodyPlaceholder": "Write something kind…",

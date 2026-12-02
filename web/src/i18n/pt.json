@@ -208,6 +208,7 @@
     "send": "Enviar",
     "sending": "Enviando…",
     "sendError": "O envio falhou. Confira os destinatários e tente novamente.",
+    "sendErrorDetail": "O envio falhou: {{detail}}",
     "toPlaceholder": "nome@exemplo.com",
     "subjectPlaceholder": "Sobre o que é?",
     "bodyPlaceholder": "Escreva algo gentil…",

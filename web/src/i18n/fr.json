@@ -208,6 +208,7 @@
     "send": "Envoyer",
     "sending": "Envoi…",
     "sendError": "L’envoi a échoué. Vérifiez les destinataires et réessayez.",
+    "sendErrorDetail": "L’envoi a échoué : {{detail}}",
     "toPlaceholder": "nom@exemple.com",
     "subjectPlaceholder": "De quoi s’agit-il ?",
     "bodyPlaceholder": "Écrivez quelque chose de gentil…",

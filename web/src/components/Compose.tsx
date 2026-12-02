@@ -20,6 +20,7 @@ import {
 } from 'lucide-react';
 
 import {
+  ApiError,
   createDraft,
   fetchAliases,
   fetchApiKeys,
@@ -595,9 +596,14 @@ export default function Compose({
         .then(() => {
           onSent(sender);
         })
-        .catch(() => {
+        .catch((error: unknown) => {
           setSending(false);
-          setError(t('compose.sendError'));
+          // A rejected send almost always carries a server-side reason (403
+          // from-not-allowed, quota, validation): surface the problem detail so
+          // the user can act on it. Network failures (status 0) and opaque
+          // responses keep the generic recipients line.
+          const detail = error instanceof ApiError && error.status > 0 ? error.message : null;
+          setError(detail !== null ? t('compose.sendErrorDetail', { detail }) : t('compose.sendError'));
           notify('error', t('toast.sendFailed'));
         });
     },

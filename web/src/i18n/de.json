@@ -208,6 +208,7 @@
     "send": "Senden",
     "sending": "Senden…",
     "sendError": "Der Versand ist fehlgeschlagen. Prüfe die Empfänger und versuche es erneut.",
+    "sendErrorDetail": "Der Versand ist fehlgeschlagen: {{detail}}",
     "toPlaceholder": "name@beispiel.de",
     "subjectPlaceholder": "Worum geht es?",
     "bodyPlaceholder": "Schreib etwas Freundliches…",
