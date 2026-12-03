@@ -461,14 +461,31 @@ async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
 fn keygen(config: &Config, account: &str, db_path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
     let path = db_path.unwrap_or_else(|| config.db_path.clone());
     let email = EmailAddress::parse(account)?;
+    let existing_master_key = MasterKey::from_file(&config.master_key_file).ok();
 
-    // `generate_content_key` returns 32 fresh CSPRNG bytes; the master key is
-    // parsed from exactly those bytes so the printed hex and the key in memory
-    // can never disagree.
-    let raw = pigeon_crypto::generate_content_key();
-    let master_key = MasterKey::parse(&raw)?;
-    let hex_key = hex::encode(raw);
-    // Self-check the key before printing it: a usable master key must wrap and
+    // The master key is generated only for a FRESH deployment: the printed hex
+    // is what the installer writes to the key file. On a re-run the file (and
+    // the whole deployment) already exists — the sealed material can only be
+    // opened with that key, so keygen must use it, never a fresh one.
+    let generated_raw: Option<[u8; 32]>;
+    let master_key = match existing_master_key {
+        Some(existing) => {
+            generated_raw = None;
+            existing
+        }
+        None => {
+            // `generate_content_key` returns 32 fresh CSPRNG bytes; the master
+            // key is parsed from exactly those bytes so the printed hex and the
+            // key in memory can never disagree.
+            let raw = pigeon_crypto::generate_content_key();
+            let generated = MasterKey::parse(&raw)?;
+            generated_raw = Some(raw);
+            generated
+        }
+    };
+    let hex_key = generated_raw.map(hex::encode);
+
+    // Self-check the key before acting: a usable master key must wrap and
     // unwrap, so a problem surfaces here instead of at the first boot.
     let probe = pigeon_crypto::generate_content_key();
     let wrapped = master_key.wrap_content_key(&probe, b"pigeon/keygen/self-check")?;
@@ -502,23 +519,38 @@ fn keygen(config: &Config, account: &str, db_path: Option<PathBuf>) -> Result<()
 
     println!("pigeon keygen");
     println!("  account:                 {email} (id {account_id})");
-    println!("  master key (64 hex):     {hex_key}");
+    match hex_key {
+        Some(hex) => {
+            println!("  master key (64 hex):     {hex}");
+            println!();
+            println!(
+                "Save the master key now — it is not stored anywhere and cannot be recovered."
+            );
+            println!("Without it every sealed message in the database stays unreadable.");
+            println!();
+            println!(
+                "  install -m 0600 /dev/null {}",
+                config.master_key_file.display()
+            );
+            println!(
+                "  printf '%s' '{hex}' > {}",
+                config.master_key_file.display()
+            );
+        }
+        None => {
+            // Re-run: the deployment's key file already exists and this key was
+            // loaded from it. Printing a different key here would invite the
+            // operator to overwrite the real one and lose every sealed message.
+            println!(
+                "  master key:              existing file kept ({})",
+                config.master_key_file.display()
+            );
+        }
+    }
     println!("  openpgp fingerprint:     {}", pgp.fingerprint);
     println!("  wkd key url:             /.well-known/pigeon-pgp?email={email}");
     println!("  api key id:              {key_id}");
-    println!("  api key (shown once):    {api_key}");
-    println!();
-    println!("Save the master key now — it is not stored anywhere and cannot be recovered.");
-    println!("Without it every sealed message in the database stays unreadable.");
-    println!();
-    println!(
-        "  install -m 0600 /dev/null {}",
-        config.master_key_file.display()
-    );
-    println!(
-        "  printf '%s' '{hex_key}' > {}",
-        config.master_key_file.display()
-    );
+    println!("api key (shown once):    {api_key}");
     println!();
     println!("Environment for `pigeon serve` and for API clients:");
     println!(
@@ -730,6 +762,53 @@ async fn webmail_cache_headers(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The production re-run shape: an account whose OpenPGP identity was sealed
+    /// under the master key that lives in the configured key file must be able
+    /// to issue another bootstrap key. keygen has to use THAT key on re-run —
+    /// generating a fresh one cannot open the existing sealed material.
+    #[test]
+    fn keygen_rerun_on_an_account_with_a_sealed_pgp_identity_succeeds() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let master_key_file = dir.path().join("master.key");
+        let raw = pigeon_crypto::generate_content_key();
+        std::fs::write(&master_key_file, hex::encode(raw)).expect("write master key file");
+        let db_path = dir.path().join("pigeon.db");
+
+        let config = Config {
+            master_key_file: master_key_file.clone(),
+            db_path: db_path.clone(),
+            ..Config::default()
+        };
+
+        let email = EmailAddress::parse("admin@example.com").expect("address");
+
+        // First run: a fresh install. It must succeed and store the PGP identity
+        // sealed under the key it printed (the file already holds the same key).
+        keygen(&config, "admin@example.com", Some(db_path.clone())).expect("first keygen");
+
+        // Re-run: the account exists and its PGP identity is sealed under the
+        // file's key. This must keep working.
+        keygen(&config, "admin@example.com", Some(db_path)).expect("rerun keygen");
+
+        // A different (wrong) master key in the file cannot open the sealed
+        // identity: re-running must fail loudly, not silently mint a key that
+        // later cannot read anything.
+        let wrong = Config {
+            master_key_file: dir.path().join("other.key"),
+            db_path: dir.path().join("pigeon.db"),
+            ..Config::default()
+        };
+        std::fs::write(&wrong.master_key_file, hex::encode([0x5Au8; 32])).expect("write other");
+        let refused = keygen(&wrong, "admin@example.com", None);
+        assert!(
+            refused.is_err(),
+            "re-run with a foreign master key must fail loudly, not mint an unusable bootstrap key"
+        );
+
+        // Silence unused-variable warnings for values asserted only by success.
+        let _ = email;
+    }
 
     #[test]
     fn webmail_cache_headers_split_hashed_assets_from_the_entry_point() {
