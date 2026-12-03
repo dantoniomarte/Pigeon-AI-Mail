@@ -217,6 +217,7 @@
     "hint": "Ctrl/⌘ + Enter para enviar",
     "ccToggle": "Adicionar Cc",
     "fromPlaceholder": "voce@seu-dominio.tld",
+    "fromSelectAria": "Escolher remetente",
     "requiredFrom": "Um endereço de remetente é obrigatório.",
     "attachments": "Anexos",
     "addAttachment": "Anexar arquivos",

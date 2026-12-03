@@ -1719,6 +1719,41 @@ body {
   gap: 8px;
 }
 
+/* Visible From picker: account address + assigned aliases (issue: hand-typing
+   an alias was the only way to send as one). Sits right of the free-text input. */
+.compose__from-picker {
+  position: relative;
+  flex: none;
+  display: inline-flex;
+  align-items: center;
+}
+
+.compose__from-select {
+  appearance: none;
+  -webkit-appearance: none;
+  max-width: 200px;
+  padding: 5px 22px 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--surface);
+  color: var(--text-soft);
+  font-size: 12px;
+  font-weight: 500;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.compose__from-select:hover {
+  border-color: var(--border-strong);
+}
+
+.compose__from-chevron {
+  position: absolute;
+  right: 7px;
+  color: var(--muted);
+  pointer-events: none;
+}
+
 .compose__cc-toggle {
   flex: none;
   padding: 4px 2px;

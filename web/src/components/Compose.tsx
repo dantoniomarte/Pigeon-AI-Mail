@@ -1,9 +1,10 @@
-import { useCallback, useEffect, useId, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
   Bold,
   CalendarClock,
+  ChevronDown,
   Italic,
   Link2,
   List,
@@ -208,7 +209,6 @@ export default function Compose({
 }: ComposeProps): JSX.Element {
   const { t, i18n } = useTranslation();
   const fromId = useId();
-  const fromOptionsId = useId();
   const toId = useId();
   const ccId = useId();
   const subjectId = useId();
@@ -221,6 +221,21 @@ export default function Compose({
   // Typing stays possible (a draft may be composed before the alias exists), so
   // this is a datalist suggestion, not a closed select.
   const [aliases, setAliases] = useState<AliasView[]>([]);
+  // Identities the account may send as: its own address (as seeded on open)
+  // first, then the assigned sender aliases. Drives the visible From picker.
+  const fromChoices = useMemo(() => {
+    const choices: string[] = [];
+    const own = seed.from.trim();
+    if (EMAIL_RE.test(own)) {
+      choices.push(own);
+    }
+    for (const alias of aliases) {
+      if (!choices.includes(alias.address)) {
+        choices.push(alias.address);
+      }
+    }
+    return choices;
+  }, [seed.from, aliases]);
   const [to, setTo] = useState(seed.to);
   const [cc, setCc] = useState(seed.cc ?? '');
   const [showCc, setShowCc] = useState((seed.cc ?? '').trim().length > 0);
@@ -662,21 +677,34 @@ export default function Compose({
               <label className="compose__label" htmlFor={fromId}>
                 {t('compose.from')}
               </label>
-              <input
-                id={fromId}
-                className="compose__input"
-                type="email"
-                autoComplete="email"
-                list={fromOptionsId}
-                placeholder={t('compose.fromPlaceholder')}
-                value={from}
-                onChange={(event) => setFrom(event.target.value)}
-              />
-              <datalist id={fromOptionsId}>
-                {aliases.map((alias) => (
-                  <option key={alias.id} value={alias.address} />
-                ))}
-              </datalist>
+              <div className="compose__row-control">
+                <input
+                  id={fromId}
+                  className="compose__input"
+                  type="email"
+                  autoComplete="email"
+                  placeholder={t('compose.fromPlaceholder')}
+                  value={from}
+                  onChange={(event) => setFrom(event.target.value)}
+                />
+                {fromChoices.length > 0 && (
+                  <span className="compose__from-picker">
+                    <select
+                      className="compose__from-select"
+                      aria-label={t('compose.fromSelectAria')}
+                      defaultValue={fromChoices[0]}
+                      onChange={(event) => setFrom(event.target.value)}
+                    >
+                      {fromChoices.map((address) => (
+                        <option key={address} value={address}>
+                          {address}
+                        </option>
+                      ))}
+                    </select>
+                    <ChevronDown size={13} aria-hidden="true" className="compose__from-chevron" />
+                  </span>
+                )}
+              </div>
             </div>
 
             <div className="compose__row">

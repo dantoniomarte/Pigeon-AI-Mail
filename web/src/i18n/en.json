@@ -217,6 +217,7 @@
     "hint": "Ctrl/⌘ + Enter to send",
     "ccToggle": "Add Cc",
     "fromPlaceholder": "you@your-domain.tld",
+    "fromSelectAria": "Choose sender",
     "requiredFrom": "A sender address is required.",
     "attachments": "Attachments",
     "addAttachment": "Attach files",

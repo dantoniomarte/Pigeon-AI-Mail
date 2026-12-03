@@ -217,6 +217,7 @@
     "hint": "Ctrl/⌘ + Entrée pour envoyer",
     "ccToggle": "Ajouter Cc",
     "fromPlaceholder": "vous@votre-domaine.tld",
+    "fromSelectAria": "Choisir l’expéditeur",
     "requiredFrom": "Une adresse d’expéditeur est requise.",
     "attachments": "Pièces jointes",
     "addAttachment": "Joindre des fichiers",
