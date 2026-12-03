@@ -115,6 +115,16 @@ server certificate. Chain validation plus a per-domain `strict` mode
 (certificate pinning) are planned; the per-domain override for plaintext
 already exists.
 
+### Pinned peer key rotation notice
+
+TOFU pins never expire by design: once a peer's key is pinned, outbound
+layer-3 mail keeps sealing to it even if the peer later rotates, and the
+failure is invisible to the sender (the message is accepted; the recipient
+is the one who cannot read it). Planned: re-check the WKD of pinned peers
+and surface a notice in the webmail when a pinned key changes, so rotation
+becomes a visible review instead of a silent stale pin. `unpin-peer-key`
+remains the manual release path.
+
 ### Webmail decryption of sealed mail
 
 The webmail reads metadata today; decrypting layer-3 sealed bodies in the
