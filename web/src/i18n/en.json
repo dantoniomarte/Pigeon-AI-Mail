@@ -469,6 +469,8 @@
     "body": "TOTP second factor (RFC 6238) for this dashboard session. Works with Google Authenticator, Aegis, 1Password.",
     "notEnrolled": "Two-factor authentication is not enrolled yet. It protects every dashboard sign-in with a 6-digit code.",
     "startEnroll": "Enroll 2FA",
+    "qrTitle": "2FA QR code",
+    "copySecret": "Copy secret",
     "stepScan": "Scan the secret (or copy the otpauth URI) with your authenticator app.",
     "stepConfirm": "Enter the 6-digit code from the app to activate.",
     "codeLabel": "6-digit code",

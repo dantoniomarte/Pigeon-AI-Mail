@@ -469,6 +469,8 @@
     "body": "Segundo factor TOTP (RFC 6238) para esta sesión. Funciona con Google Authenticator, Aegis, 1Password.",
     "notEnrolled": "La autenticación en dos pasos no está activa. Protege cada ingreso con un código de 6 dígitos.",
     "startEnroll": "Activar 2FA",
+    "qrTitle": "Código QR de 2FA",
+    "copySecret": "Copiar secret",
     "stepScan": "Escaneá el secreto (o copiá la URI otpauth) con tu app de autenticación.",
     "stepConfirm": "Ingresá el código de 6 dígitos de la app para activar.",
     "codeLabel": "Código de 6 dígitos",

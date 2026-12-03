@@ -1,5 +1,6 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
+import { QRCodeSVG } from 'qrcode.react';
 import { AlertTriangle, Check, Copy, Loader2, ShieldCheck, ShieldOff } from 'lucide-react';
 
 import { activate2fa, disable2fa, enroll2fa, verify2fa } from '../api';
@@ -55,7 +56,25 @@ export function SecurityPanel({ notify }: SecurityPanelProps): JSX.Element {
   const [code, setCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  // Which copy button showed its feedback last: the URI and the secret each
+  // flash "Copied" on their own button, and a pending timer is cancelled so a
+  // second click is not truncated by the first one's reset.
+  const [copied, setCopied] = useState<'uri' | 'secret' | null>(null);
+  const copiedTimer = useRef<number | null>(null);
+  const flashCopied = useCallback((which: 'uri' | 'secret') => {
+    setCopied(which);
+    if (copiedTimer.current !== null) {
+      window.clearTimeout(copiedTimer.current);
+    }
+    copiedTimer.current = window.setTimeout(() => setCopied(null), 1500);
+  }, []);
+
+  // Do not fire the reset timer after the panel is gone.
+  useEffect(() => () => {
+    if (copiedTimer.current !== null) {
+      window.clearTimeout(copiedTimer.current);
+    }
+  }, []);
   const [has2fa, setHas2fa] = useState<boolean>(() => readTwoFaFlag());
 
   const startEnroll = useCallback(() => {
@@ -82,6 +101,10 @@ export function SecurityPanel({ notify }: SecurityPanelProps): JSX.Element {
       .then((codes) => {
         setRecoveryCodes(codes);
         setPhase('recovering');
+        // The enrollment screen is gone: its secret material has no reason to
+        // stay in memory.
+        setSecret(null);
+        setOtpauthUri(null);
         setHas2fa(true);
         writeTwoFaFlag(true);
         setBusy(false);
@@ -134,10 +157,9 @@ export function SecurityPanel({ notify }: SecurityPanelProps): JSX.Element {
   const copyUri = useCallback(() => {
     if (otpauthUri) {
       void navigator.clipboard.writeText(otpauthUri);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1500);
+      flashCopied('uri');
     }
-  }, [otpauthUri]);
+  }, [otpauthUri, flashCopied]);
 
   // Recovery codes only exist right after activation; after a reload the stored
   // flag stands in for the missing status endpoint.
@@ -168,12 +190,30 @@ export function SecurityPanel({ notify }: SecurityPanelProps): JSX.Element {
             <li>{t('security.stepScan')}</li>
             <li>{t('security.stepConfirm')}</li>
           </ol>
+          <div className="security__qr">
+            {otpauthUri !== null ? (
+              <QRCodeSVG value={otpauthUri} size={148} title={t('security.qrTitle')} aria-label={t('security.qrTitle')} role="img" />
+            ) : null}
+          </div>
           <div className="security__secret">
             <code>{secret}</code>
+            <button
+              type="button"
+              className="btn btn--ghost btn--small"
+              onClick={() => {
+                if (secret !== null) {
+                  void navigator.clipboard?.writeText(secret);
+                  flashCopied('secret');
+                }
+              }}
+            >
+              {copied === 'secret' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+              {copied === 'secret' ? t('common.copied') : t('security.copySecret')}
+            </button>
             {otpauthUri !== null ? (
               <button type="button" className="btn btn--ghost btn--small" onClick={copyUri}>
-                {copied ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
-                {copied ? t('common.copied') : t('security.copyUri')}
+                {copied === 'uri' ? <Check size={13} aria-hidden="true" /> : <Copy size={13} aria-hidden="true" />}
+                {copied === 'uri' ? t('common.copied') : t('security.copyUri')}
               </button>
             ) : null}
           </div>
@@ -197,7 +237,7 @@ export function SecurityPanel({ notify }: SecurityPanelProps): JSX.Element {
             <button
               type="button"
               className="btn btn--ghost"
-              onClick={() => { setPhase('idle'); setSecret(null); setCode(''); }}
+              onClick={() => { setPhase('idle'); setSecret(null); setOtpauthUri(null); setCode(''); }}
             >
               {t('common.cancel')}
             </button>

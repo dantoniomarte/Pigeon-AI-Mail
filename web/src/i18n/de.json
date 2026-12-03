@@ -469,6 +469,8 @@
     "body": "TOTP-Zweitfaktor (RFC 6238) für diese Sitzung. Funktioniert mit Google Authenticator, Aegis, 1Password.",
     "notEnrolled": "Die Zwei-Faktor-Authentifizierung ist nicht aktiv. Sie sichert jede Anmeldung mit einem 6-stelligen Code.",
     "startEnroll": "2FA aktivieren",
+    "qrTitle": "2FA-QR-Code",
+    "copySecret": "Secret kopieren",
     "stepScan": "Scannen Sie das Geheimnis (oder kopieren Sie die otpauth-URI) mit Ihrer Authenticator-App.",
     "stepConfirm": "Geben Sie den 6-stelligen Code der App ein, um zu aktivieren.",
     "codeLabel": "6-stelliger Code",
