@@ -48,7 +48,7 @@ Queues a message for delivery. Returns **202** (not 201, and not Resend's 200 �
 
 | Field | Rules |
 |---|---|
-| `from` | Required. A managed address of the caller's account (its own address, or a sender alias assigned to it) — anything else is `403 from-not-allowed`. Sending from arbitrary addresses on registered domains is planned (v0.2 domain verification). |
+| `from` | Required. A managed address of the caller's account (its own address, a sender alias assigned to it, or — when the account holds a catch-all assignment — any **unclaimed** local part on that catch-all domain) — anything else is `403 from-not-allowed`. |
 | `to`/`cc`/`bcc` | **Total recipients across the three ≤ 50.** Bcc is envelope-only and **never appears in the generated MIME** nor in any response. |
 | `subject` | Required unless `template_id`. ≤ 998 chars. |
 | `html` / `text` | At least one of both (or a template). |
@@ -337,7 +337,7 @@ Rules:
 - The collision is enforced in **both** directions: an existing account cannot become an alias (`422`), and an account can never be created on an alias address — `POST /v1/orgs/{id}/members` (and the installer) answer `409 conflict` instead, so a mailbox can never divert a shared address's mail.
 - Mail to an alias is stored **in the inbox** of each assignee with `delivered_for = <alias>` (the message stays a normal inbox row; `?delivered_for=` filters it, and `GET /v1/messages` returns `delivered_for_counts` so a client can render one pseudo-folder per shared address). Its `email.received` event carries `via=alias delivered_for=<alias>`.
 - Revoking an assignment stops future delivery and sending; mail already delivered keeps its marker and stays put.
-- Sending: `POST /v1/emails`'s `from` must be the caller's own address **or** an alias assigned to it. Anything else is `403` problem type `from-not-allowed` — a distinct type because "issue another key" and "ask for that alias" are different fixes. Comparison is on the normalized address, so case cannot dodge the check.
+- Sending: `POST /v1/emails`'s `from` must be the caller's own address, an alias assigned to it, or — when the account holds a catch-all assignment on a domain — any **unclaimed** local part of that domain. "Unclaimed" is the hard limit: an address that already belongs to an account, or is claimed as a sender alias by anyone, is never covered by the catch-all grant, so a catch-all holder cannot impersonate a real mailbox. The grant follows the assignment, not the domain's delivery action (`route`/`discard`) and not the member's pause switch; revoking the assignment removes it immediately. Anything else is `403` problem type `from-not-allowed` — a distinct type because "issue another key" and "ask for that alias" are different fixes. Comparison is on the normalized address, so case cannot dodge the check.
 - Every mutation is audited (`alias.create`, `alias.delete`, `alias.assign`, `alias.unassign`).
 
 ## Catch-all routing
@@ -431,7 +431,7 @@ Same operations over the Model Context Protocol — same key, same scopes, same 
 
 Tools (35 in total): `send_email`, `list_messages`, `get_message`, `export_message`, `export_folder`, `create_template`, `manage_webhooks`; the organization group (`org_create`, `org_members`, `org_invite`, `org_create_member`); catch-all (`catchall_set`, `catchall_list`, `catchall_delete`, `catchall_pause`, `catchall_resume`); sender aliases (`alias_list`, `alias_create`, `alias_assign`, `alias_delete`); drafts, folders, domains, suppressions and API keys; plus `account_settings` and `set_trash_retention` so an agent can read and change the trash retention (`days: 0` keeps trashed mail forever) without going through the HTTP API.
 
-The MCP actor is the deployment's bootstrap account, so `send_email`'s `from` follows the same rule as the HTTP send (`from-not-allowed` for anything that is neither that account nor one of its aliases), and `catchall_pause`/`catchall_resume` only ever touch the actor's own row.
+The MCP actor is the deployment's bootstrap account, so `send_email`'s `from` follows the same rule as the HTTP send (own address, an assigned alias, or any unclaimed local part on a domain whose catch-all the account holds an assignment on; `from-not-allowed` otherwise), and `catchall_pause`/`catchall_resume` only ever touch the actor's own row.
 
 ## Quickstart (curl)
 
@@ -445,15 +445,18 @@ curl -X POST https://mail.example.com/v1/emails \
 ```
 
 > <!-- from-is-validated-note -->
-**`from` is validated.** It must be the calling account's own address or an
-> alias assigned to it (`GET /v1/aliases?mine=1` lists yours). Anything else is
+**`from` is validated.** It must be the calling account's own address, an
+> alias assigned to it (`GET /v1/aliases?mine=1` lists yours), or any
+> unclaimed local part on a domain whose catch-all the account holds an
+> assignment on (real mailboxes and claimed aliases stay reserved). Anything else is
 > `403` problem type `from-not-allowed` — see the sender-alias section below
 > for the supported "send as" path.
 
 Python: `requests.post(f"{url}/v1/emails", headers={"Authorization": f"Bearer {key}"}, json=payload)` — 202 → poll or webhook.
 
-> **`from` is checked.** The address must be the calling account's own address or a
-> sender alias assigned to it (`GET /v1/aliases?mine=1` lists yours); anything else
+> **`from` is checked.** The address must be the calling account's own address, a
+> sender alias assigned to it (`GET /v1/aliases?mine=1` lists yours), or any unclaimed
+> local part on a domain whose catch-all the account holds an assignment on; anything else
 > is `403` problem type `from-not-allowed`. To send on behalf of a group address,
 > an owner/admin creates the alias (`POST /v1/aliases`) and assigns the sender to it
 > — that is the supported "send as" path, and it also makes inbound mail to that

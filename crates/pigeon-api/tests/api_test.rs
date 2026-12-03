@@ -4460,6 +4460,222 @@ async fn a_sender_may_only_send_as_itself_or_an_assigned_alias() {
 }
 
 #[tokio::test]
+async fn a_catchall_assignee_may_send_as_free_local_parts_on_that_domain() {
+    let app = TestApp::new();
+    let (member_id, member_key) = app
+        .org_member("team-lead@example.com", "eli@example.com")
+        .await;
+
+    // The admin gives the member a catch-all copy on the org domain.
+    let rule = put_catchall(&app, &app.full_key, "example.com", "route").await;
+    assert_eq!(rule.status, StatusCode::OK, "{:?}", rule.body);
+    let assigned = assign_catchall(&app, &app.full_key, "example.com", member_id).await;
+    assert_eq!(assigned.status, StatusCode::OK, "{:?}", assigned.body);
+
+    // Any free local part on the catch-all domain is now a permitted From.
+    let accepted = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "Maria <maria@example.com>",
+                "to": ["carol@example.org"],
+                "subject": "ad hoc identity",
+                "text": "x",
+            }),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+
+    // The comparison is on the normalized address: an uppercase local part
+    // rides the same grant.
+    let case_variant = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "Maria <MARIA@example.com>",
+                "to": ["carol@example.org"],
+                "subject": "case variant",
+                "text": "x",
+            }),
+        )
+        .await;
+    assert_eq!(
+        case_variant.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        case_variant.body
+    );
+
+    // An address that already belongs to an account stays reserved: the
+    // catch-all grant must not enable impersonating a real mailbox.
+    let impersonated = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["carol@example.org"],
+                "subject": "spoof",
+                "text": "x",
+            }),
+        )
+        .await;
+    impersonated.assert_problem(StatusCode::FORBIDDEN, "from-not-allowed");
+
+    // The caller's own assigned alias keeps working — the alias grant allows
+    // it, exactly as before; the wildcard is not involved.
+    let alias = app
+        .post(
+            "/v1/aliases",
+            Some(&app.full_key),
+            json!({"address": "sales@example.com"}),
+        )
+        .await;
+    let alias_id = alias.body["id"].as_i64().expect("alias id");
+    app.post(
+        &format!("/v1/aliases/{alias_id}/assign"),
+        Some(&app.full_key),
+        json!({"account_id": member_id}),
+    )
+    .await;
+    let own_alias = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "sales@example.com",
+                "to": ["carol@example.org"],
+                "subject": "own alias",
+                "text": "x",
+            }),
+        )
+        .await;
+    assert_eq!(
+        own_alias.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        own_alias.body
+    );
+
+    // A sender alias held by a DIFFERENT account is never covered by the
+    // wildcard: the grant speaks for unclaimed addresses only.
+    let other_alias = app
+        .post(
+            "/v1/aliases",
+            Some(&app.full_key),
+            json!({"address": "help@example.com"}),
+        )
+        .await;
+    let other_alias_id = other_alias.body["id"].as_i64().expect("alias id");
+    let (other_account_id, _) = app.account_with_key("holder@example.com");
+    app.post(
+        &format!("/v1/aliases/{other_alias_id}/assign"),
+        Some(&app.full_key),
+        json!({"account_id": other_account_id}),
+    )
+    .await;
+    let aliased = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "help@example.com",
+                "to": ["carol@example.org"],
+                "subject": "claimed elsewhere",
+                "text": "x",
+            }),
+        )
+        .await;
+    aliased.assert_problem(StatusCode::FORBIDDEN, "from-not-allowed");
+
+    // A member without a catch-all copy keeps today's rule: ad hoc addresses
+    // are refused even on a domain the deployment serves and that has a rule —
+    // the grant follows the assignment, not the domain rule.
+    let (_, outsider_key) = app
+        .org_member("other-boss@example.com", "pat@example.com")
+        .await;
+    let outsider = app
+        .post(
+            "/v1/emails",
+            Some(&outsider_key),
+            json!({
+                "from": "nobody@example.com",
+                "to": ["carol@example.org"],
+                "subject": "no grant",
+                "text": "x",
+            }),
+        )
+        .await;
+    outsider.assert_problem(StatusCode::FORBIDDEN, "from-not-allowed");
+
+    // The grant is scoped to the assigned domain: a free address on ANOTHER
+    // served domain is still refused (making the domain served by creating an
+    // account on it does not widen the grant).
+    app.account_with_key("clerk@example.net");
+    let other_domain = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "maria@example.net",
+                "to": ["carol@example.org"],
+                "subject": "other domain",
+                "text": "x",
+            }),
+        )
+        .await;
+    other_domain.assert_problem(StatusCode::FORBIDDEN, "from-not-allowed");
+
+    // The grant follows the assignment, not the domain's delivery action:
+    // flipping the rule to discard stops inbound routing, not sending.
+    let discard = put_catchall(&app, &app.full_key, "example.com", "discard").await;
+    assert_eq!(discard.status, StatusCode::OK, "{:?}", discard.body);
+    let while_discard = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "maria@example.com",
+                "to": ["carol@example.org"],
+                "subject": "still granted",
+                "text": "x",
+            }),
+        )
+        .await;
+    assert_eq!(
+        while_discard.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        while_discard.body
+    );
+
+    // Revoking the assignment removes the wildcard grant; mail already sent
+    // keeps its stored From.
+    let revoke = app
+        .delete(
+            &format!("/v1/catchall/example.com/assign/{member_id}"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(revoke.status, StatusCode::NO_CONTENT, "{:?}", revoke.body);
+    let after_revoke = app
+        .post(
+            "/v1/emails",
+            Some(&member_key),
+            json!({
+                "from": "maria@example.com",
+                "to": ["carol@example.org"],
+                "subject": "revoked",
+                "text": "x",
+            }),
+        )
+        .await;
+    after_revoke.assert_problem(StatusCode::FORBIDDEN, "from-not-allowed");
+}
+
+#[tokio::test]
 async fn mail_to_an_alias_reaches_every_assignee_and_files_under_its_address() {
     let app = TestApp::new();
     let (second_id, _) = app.account_with_key("second@example.com");

@@ -1107,6 +1107,12 @@ pub trait Storage {
         account_id: i64,
     ) -> Result<Vec<CatchallAssignmentRow>>;
 
+    /// Domains where this account may send as any **free** local part: the
+    /// domains carrying a catch-all rule the account holds an assignment on.
+    /// The send path narrows this further — an address that is already an
+    /// account or an alias is never covered by the grant.
+    fn catchall_send_domains(&self, account_id: i64) -> Result<Vec<String>>;
+
     // ----------------------------------------------------- sender aliases
 
     /// Create a sender alias for an address on a **served** domain.
@@ -3516,6 +3522,19 @@ impl Storage for SqliteStorage {
             .query_map([], map_raw_catchall_assignment)?
             .collect::<rusqlite::Result<Vec<_>>>()?;
         rows.into_iter().map(decode_catchall_assignment).collect()
+    }
+
+    fn catchall_send_domains(&self, account_id: i64) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(
+            "SELECT DISTINCT r.domain FROM catchall_rules r \
+             JOIN catchall_assignments a ON a.domain = r.domain \
+             WHERE a.account_id = ?1 ORDER BY r.domain",
+        )?;
+        let rows = statement
+            .query_map([account_id], |row| row.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
     }
 
     fn catchall_assignments_for_account(

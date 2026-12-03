@@ -299,10 +299,21 @@ pub async fn cancel_email(
 
 /// Refuse a `from` the caller may not use.
 ///
-/// Allowed: the account's own address, or any sender alias assigned to it
-/// (several aliases per account are normal). Everything else is
-/// `403 from-not-allowed` — a distinct type, because "issue another key" (a scope
-/// problem) and "ask an admin for that alias" are different fixes.
+/// Allowed:
+///
+/// * the account's own address;
+/// * any sender alias assigned to it (several aliases per account are normal);
+/// * **any free local part on a domain whose catch-all the account holds an
+///   assignment on** — the admin handed that account every unclaimed address
+///   on the domain, so it may also speak with one. "Free" is the hard limit:
+///   an address that already belongs to an account, or is claimed as a sender
+///   alias (by anyone), is never covered by the grant, so a catch-all holder
+///   cannot impersonate a real mailbox or steal a team's shared address.
+///   Pausing one's own copy only suspends delivery, not the grant itself.
+///
+/// Everything else is `403 from-not-allowed` — a distinct type, because "issue
+/// another key" (a scope problem) and "ask an admin for that alias" are
+/// different fixes.
 ///
 /// Comparison is on the normalized form (`local` folded, domain lowercase) so
 /// `Sales@Example.com` cannot dodge the check by case.
@@ -321,6 +332,18 @@ pub(crate) fn ensure_from_allowed(
         .aliases_for_account(account_id)
         .map_err(Problem::from)?;
     if aliases.iter().any(|alias| alias.address == normalized) {
+        return Ok(());
+    }
+    // Catch-all wildcard: only for free addresses on a domain this account
+    // holds a catch-all assignment on. A taken address (any account, any
+    // alias) is reserved no matter who holds the catch-all.
+    if !state.store.is_address_taken(&normalized)?
+        && state
+            .store
+            .catchall_send_domains(account_id)?
+            .iter()
+            .any(|domain| domain == from.domain())
+    {
         return Ok(());
     }
     Err(from_not_allowed(format!(

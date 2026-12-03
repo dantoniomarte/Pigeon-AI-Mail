@@ -152,9 +152,12 @@ fn membership(state: &McpState, actor: &Actor) -> Result<(Option<i64>, OrgRole),
 
 /// Refuse a sender the acting account may not use.
 ///
-/// The mirror of the HTTP `from-not-allowed` rule: the account's own address, or
-/// any sender alias assigned to it. MCP acts as the bootstrap account, so the
-/// aliases it may use are that account's aliases and no other.
+/// The mirror of the HTTP `from-not-allowed` rule: the account's own address,
+/// any sender alias assigned to it, or — exactly like the HTTP path — any
+/// unclaimed local part on a domain whose catch-all the account holds an
+/// assignment on (claimed addresses stay reserved; see `send.rs` for the
+/// canonical rule). MCP acts as the bootstrap account, so the aliases it may
+/// use are that account's aliases and no other.
 pub fn ensure_from_allowed(
     state: &McpState,
     actor: &Actor,
@@ -169,6 +172,22 @@ pub fn ensure_from_allowed(
         .aliases_for_account(actor.account_id)
         .map_err(|error| store_error("could not read the account's aliases", error))?;
     if aliases.iter().any(|alias| alias.address == normalized) {
+        return Ok(());
+    }
+    // Same wildcard grant as the HTTP path: free local parts on the domains
+    // this account holds a catch-all assignment on; claimed addresses are
+    // never covered. Mirroring keeps the two doors open to the same room.
+    if !state
+        .store
+        .is_address_taken(&normalized)
+        .map_err(|error| store_error("could not check whether the address is claimed", error))?
+        && state
+            .store
+            .catchall_send_domains(actor.account_id)
+            .map_err(|error| store_error("could not read the account's catch-all grants", error))?
+            .iter()
+            .any(|domain| domain == from.domain())
+    {
         return Ok(());
     }
     Err(format!(
