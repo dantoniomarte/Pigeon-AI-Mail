@@ -5,7 +5,7 @@ import type { Theme } from '../api';
 import { LANGUAGES } from '../i18n';
 
 export interface TopBarProps {
-  instanceName?: string | null;
+  brandingName?: string | null;
   lang: string;
   onLangChange: (code: string) => void;
   theme: Theme;
@@ -91,7 +91,7 @@ export function MotionSwitch({
 }
 
 export default function TopBar({
-  instanceName,
+  brandingName,
   lang,
   onLangChange,
   theme,
@@ -121,8 +121,8 @@ export default function TopBar({
           <PigeonLogo />
           <span className="brand__name">
             Pigeon<span className="brand__accent">Mail</span>
-            {instanceName ? (
-              <span className="brand__instance"> · {instanceName}</span>
+            {brandingName ? (
+              <span className="brand__instance"> · {brandingName}</span>
             ) : null}
           </span>
         </div>

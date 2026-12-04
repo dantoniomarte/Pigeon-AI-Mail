@@ -152,7 +152,7 @@ export function selectionBackupNotices(
 export default function App(): JSX.Element {
   const { t, i18n: i18nInstance } = useTranslation();
 
-  const [instanceName, setInstanceName] = useState<string | null>(null);
+  const [hostDisplayName, setHostDisplayName] = useState<string | null>(null);
   // The organization of the account, which outranks the host display name in the
   // branding: the tenant whose mail this is names the workspace.
   const [orgName, setOrgName] = useState<string | null>(null);
@@ -165,7 +165,7 @@ export default function App(): JSX.Element {
 
   // What the header, the landing page and the document title call this
   // workspace: the account's organization, else the host's display name.
-  const branding = brandingName(orgName, instanceName);
+  const branding = brandingName(orgName, hostDisplayName);
 
   // Resolve the HttpOnly session cookie once on mount (JD-A-003).
   useEffect(() => {
@@ -176,7 +176,7 @@ export default function App(): JSX.Element {
     let cancelled = false;
     fetchInstance()
       .then((info) => {
-        if (!cancelled) setInstanceName(info.display_name);
+        if (!cancelled) setHostDisplayName(info.display_name);
       })
       .catch(() => {
         /* branding is cosmetic — a failure just leaves the default */
@@ -1005,7 +1005,7 @@ export default function App(): JSX.Element {
     if (!loginOpen) {
       return (
         <Landing
-          instanceName={branding}
+          brandingName={branding}
           onLogin={() => setLoginOpen(true)}
           onApiKey={() => {
             setApiKeyFallback(true);
@@ -1066,7 +1066,7 @@ export default function App(): JSX.Element {
       className={`app${showReading ? ' app--reading' : ''}${view === 'drafts' ? ' app--drafts' : ''}`}
     >
       <TopBar
-        instanceName={branding}
+        brandingName={branding}
         lang={lang}
         onLangChange={(code) => {
           if (isLanguageCode(code)) {

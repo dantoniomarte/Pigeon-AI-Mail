@@ -9,10 +9,10 @@ import TopBar from './TopBar';
  * display name second — see `branding.test.ts`), so this test pins that whatever
  * reaches it is actually shown, and that no name leaves the header clean.
  */
-function renderTopBar(instanceName: string | null): void {
+function renderTopBar(brandingName: string | null): void {
   render(
     <TopBar
-      instanceName={instanceName}
+      brandingName={brandingName}
       lang="en"
       onLangChange={vi.fn()}
       theme="light"

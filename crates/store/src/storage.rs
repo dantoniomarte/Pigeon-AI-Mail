@@ -1673,6 +1673,13 @@ fn b64url(bytes: &[u8]) -> String {
 ///
 /// 256 bits of CSPRNG output, so the token cannot be guessed; the caller stores
 /// only its Argon2id hash and hands this string out exactly once.
+/// The same generator, named for the domain-verification context: the TXT
+/// record contract (`docs/API.md` — 32 random bytes) must not silently change
+/// when the invitation token contract does (review advisory R2-003).
+fn new_verification_token() -> String {
+    new_invitation_token()
+}
+
 fn new_invitation_token() -> String {
     b64url(&pigeon_crypto::generate_content_key())
 }
@@ -3323,7 +3330,7 @@ impl Storage for SqliteStorage {
         require_org_exists(&tx, org_id)?;
         tx.execute(
             "INSERT INTO org_domains (org_id, name, verification_token) VALUES (?1, ?2, ?3)",
-            params![org_id, &name, new_invitation_token()],
+            params![org_id, &name, new_verification_token()],
         )
         .map_err(|error| {
             if is_constraint_violation(&error) {

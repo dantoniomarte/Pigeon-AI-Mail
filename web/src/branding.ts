@@ -9,12 +9,12 @@
  */
 export function brandingName(
   orgName: string | null | undefined,
-  instanceName: string | null | undefined,
+  hostDisplayName: string | null | undefined,
 ): string | null {
   const organization = orgName?.trim() ?? '';
   if (organization.length > 0) {
     return organization;
   }
-  const instance = instanceName?.trim() ?? '';
+  const instance = hostDisplayName?.trim() ?? '';
   return instance.length > 0 ? instance : null;
 }
