@@ -479,3 +479,44 @@ trusting a deploy:
 - the `ghcr.io/dantoniomarte/pigeon-mail` image tag in `deploy/k8s/` (no image is
   published yet);
 - per-service split of `pigeon serve` (no API-only/SMTP-only switch exists yet).
+
+## Automatic deploys (pull-based timer)
+
+For hosts that deploy from the public repository, `scripts/deploy-pull.sh` turns
+"push to `main`" into an automatic deploy: a systemd timer runs the script every
+2 minutes; when `origin/main` moved it fetches, rebuilds `pigeon-mail:local`
+(`--network host`, see the build note above) and runs the recreate recipe — all
+serialized by a lock, logged to `/opt/pigeon/deploy.log`, and a no-op (clean
+exit) when `main` has not moved.
+
+Install on the mail host:
+
+```sh
+install -m 755 /opt/pigeon-src/scripts/deploy-pull.sh /usr/local/bin/pigeon-deploy
+cat > /etc/systemd/system/pigeon-deploy.service <<'UNIT'
+[Unit]
+Description=Pigeon Mail pull-based deploy
+After=network-online.target docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/pigeon-deploy
+UNIT
+cat > /etc/systemd/system/pigeon-deploy.timer <<'UNIT'
+[Unit]
+Description=Run the Pigeon deploy check every 2 minutes
+
+[Timer]
+OnCalendar=*:0/2
+Persistent=false
+
+[Install]
+WantedBy=timers.target
+UNIT
+systemctl daemon-reload && systemctl enable --now pigeon-deploy.timer
+```
+
+With the timer in place the deploy flow is: merge to `main` (Gitea or GitHub) →
+within 2 minutes the host rebuilds and recreates the container → verify with
+`curl https://<webmail-host>/v1/instance` and a login probe. `tail
+/opt/pigeon/deploy.log` shows what the timer did and when.
