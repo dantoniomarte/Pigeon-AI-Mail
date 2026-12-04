@@ -37,6 +37,7 @@ pub mod auth;
 pub mod base32;
 pub mod db;
 pub mod dkim;
+pub mod dns;
 pub mod handlers;
 pub mod ids;
 pub mod keys;
@@ -62,8 +63,9 @@ use pigeon_core::ApiKeyScope;
 pub use state::{ApiConfig, AppState};
 
 use crate::handlers::{
-    account, aliases, domains, drafts, health, messages, org, send, sessions, suppressions,
-    templates as template_handlers, twofa, webhooks as webhook_handlers, wkd as wkd_handlers,
+    account, aliases, domains, drafts, health, messages, org, org_domains, send, sessions,
+    suppressions, templates as template_handlers, twofa, webhooks as webhook_handlers,
+    wkd as wkd_handlers,
 };
 
 /// Which auth group merges **last**, i.e. whose fallback wins the merge.
@@ -150,7 +152,10 @@ pub fn build_router(state: AppState, order: MergeOrder) -> Router {
         .route("/v1/drafts", get(drafts::list_drafts))
         .route("/v1/drafts/{id}", get(drafts::get_draft))
         // The account's mailbox policy is metadata, so reading it is `read`.
-        .route("/v1/account/settings", get(account::get_settings));
+        .route("/v1/account/settings", get(account::get_settings))
+        // The organization the caller belongs to: what the webmail brands itself
+        // with after a reload (the login answer carries it once).
+        .route("/v1/account/org", get(account::get_account_org));
 
     let full_group = Router::new()
         .route(
@@ -205,6 +210,21 @@ pub fn build_router(state: AppState, order: MergeOrder) -> Router {
             delete(org::delete_invitation),
         )
         .route("/v1/invitations/accept", post(org::accept_invitation))
+        // The domains an organization claims. Verification is what makes a claim
+        // mean something, and it is the only route here that leaves the process
+        // (one TXT lookup through `dns::TxtResolver`).
+        .route(
+            "/v1/orgs/{id}/domains",
+            get(org_domains::list_org_domains).post(org_domains::create_org_domain),
+        )
+        .route(
+            "/v1/orgs/{id}/domains/{domain}",
+            delete(org_domains::delete_org_domain),
+        )
+        .route(
+            "/v1/orgs/{id}/domains/{domain}/verify",
+            post(org_domains::verify_org_domain),
+        )
         // Catch-all routing for inbound mail: what happens to an unknown local
         // part of a managed domain (`route` into every non-paused assignee, or
         // `discard`), plus who holds a copy and whether they paused it.

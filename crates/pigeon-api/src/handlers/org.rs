@@ -858,7 +858,11 @@ pub async fn delete_catchall(
 ///
 /// The membership check runs **before** the organization is loaded, so a
 /// non-member cannot tell an existing organization id from a nonexistent one.
-fn require_org_admin(state: &AppState, account_id: i64, org_id: i64) -> Result<OrgRole, Problem> {
+pub(crate) fn require_org_admin(
+    state: &AppState,
+    account_id: i64,
+    org_id: i64,
+) -> Result<OrgRole, Problem> {
     let (member_of, role) = state
         .store
         .get_account_membership(account_id)
@@ -901,7 +905,7 @@ fn require_org_admin_of_own(state: &AppState, account_id: i64) -> Result<OrgRole
 ///
 /// The store's ids are integers, so a non-numeric segment is a `404` with the
 /// contract's problem document rather than axum's plain-text `400`.
-fn path_id(raw: &str) -> Result<i64, Problem> {
+pub(crate) fn path_id(raw: &str) -> Result<i64, Problem> {
     raw.trim()
         .parse::<i64>()
         .map_err(|_| not_found(format!("{raw:?} is not a resource id")))
@@ -1160,7 +1164,7 @@ fn require_mailbox_of_domain(
 }
 
 /// Best-effort audit row: an audit failure is logged, never returned.
-fn audit(state: &AppState, context: &ApiKeyContext, action: &str, detail: &str) {
+pub(crate) fn audit(state: &AppState, context: &ApiKeyContext, action: &str, detail: &str) {
     if let Err(error) = state
         .store
         .audit(&format!("key:{}", context.public_id), action, detail)

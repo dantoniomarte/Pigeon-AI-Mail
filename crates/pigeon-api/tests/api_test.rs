@@ -13,6 +13,7 @@ use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use pigeon_api::auth::{MAX_LOGIN_FAILURES, MAX_LOGIN_FAILURES_PER_ADDRESS};
+use pigeon_api::dns::{DnsError, TxtFuture, TxtResolver};
 use pigeon_api::wkd::KeyFetcher;
 use pigeon_api::{ids, ApiConfig, AppState};
 use pigeon_core::types::CatchallAction;
@@ -53,12 +54,25 @@ impl TestApp {
         Self::with_state(config, Arc::new(NoKeys))
     }
 
+    /// Build the app with an explicit TXT resolver (domain verification).
+    fn with_txt(config: ApiConfig, txt: Arc<dyn TxtResolver>) -> Self {
+        Self::with_everything(config, Arc::new(NoKeys), txt)
+    }
+
     /// Build the app with an explicit key directory.
     ///
     /// Every test injects one: discovery is the only part of the send pipeline
     /// that talks to the network, and a suite that fetched `example.org` would be
     /// slow, flaky and dependent on somebody else's DNS.
     fn with_state(config: ApiConfig, fetcher: Arc<dyn KeyFetcher>) -> Self {
+        Self::with_everything(config, fetcher, Arc::new(NoTxt))
+    }
+
+    fn with_everything(
+        config: ApiConfig,
+        fetcher: Arc<dyn KeyFetcher>,
+        txt: Arc<dyn TxtResolver>,
+    ) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
         let path = dir.path().join("pigeon.db");
         let state = AppState::open(
@@ -67,7 +81,8 @@ impl TestApp {
             config,
         )
         .expect("state")
-        .with_key_fetcher(fetcher);
+        .with_key_fetcher(fetcher)
+        .with_txt_resolver(txt);
         let account = EmailAddress::parse("owner@example.com").expect("address");
         let account_id = state.store.create_account(&account).expect("account");
         let (_, full_key) = pigeon_api::keys::issue(
@@ -2901,6 +2916,52 @@ async fn login_issues_a_session_cookie_that_authenticates_full_scope_routes() {
 }
 
 #[tokio::test]
+async fn login_carries_the_organization_and_the_account_org_endpoint_rehydrates_it() {
+    let app = TestApp::new();
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    assert_eq!(
+        login.body["org_name"], "test-org",
+        "the login answer carries the organization the account belongs to: {}",
+        login.body
+    );
+    let cookie = session_cookie(&login);
+    let org_id = app.org_of(app.account_id);
+
+    // The SPA rehydrates the same pair after a reload, from the session cookie.
+    let org = app.get_with_session("/v1/account/org", &cookie).await;
+    assert_eq!(org.status, StatusCode::OK, "{:?}", org.body);
+    assert_eq!(org.body["org_id"], org_id);
+    assert_eq!(org.body["org_name"], "test-org");
+
+    // A personal workspace reports nulls, never an invented organization.
+    let (solo_id, solo_key) = app.account_with_key("solo@example.net");
+    let none = app.get("/v1/account/org", Some(&solo_key)).await;
+    assert_eq!(none.status, StatusCode::OK, "{:?}", none.body);
+    assert!(
+        none.body["org_id"].is_null(),
+        "an account with no organization reports null, not a personal one: {}",
+        none.body
+    );
+    assert!(none.body["org_name"].is_null());
+
+    // Losing the organization (an admin moves the member out) is visible at once.
+    app.state
+        .store
+        .set_account_org(solo_id, None, pigeon_core::types::OrgRole::Member)
+        .expect("still a personal workspace");
+    let still_none = app.get("/v1/account/org", Some(&solo_key)).await;
+    assert!(still_none.body["org_id"].is_null());
+
+    // The endpoint is account-scoped: no credential, no answer.
+    let anonymous = app.get("/v1/account/org", None).await;
+    anonymous.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+#[tokio::test]
 async fn repeated_login_failures_are_rate_limited() {
     let app = TestApp::new();
     for attempt in 0..5 {
@@ -3724,6 +3785,345 @@ async fn the_last_owner_cannot_be_demoted_and_members_cannot_administrate() {
         )
         .await;
     foreign.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+}
+
+// ------------------------------------------------------------ organization domains
+
+/// A DNS zone that answers TXT queries from a table and remembers what was asked.
+///
+/// Verification is the one place the API resolves a name, so the suite injects
+/// this instead of reaching the network: a test that queried real DNS would be
+/// slow, flaky and dependent on somebody else's zone.
+#[derive(Debug, Default)]
+struct TxtZone {
+    records: Mutex<HashMap<String, Vec<String>>>,
+    queries: Mutex<Vec<String>>,
+    /// When true every lookup fails the way a resolver outage does.
+    broken: bool,
+}
+
+impl TxtZone {
+    /// A zone that fails every lookup.
+    fn broken() -> Arc<Self> {
+        Arc::new(Self {
+            broken: true,
+            ..Self::default()
+        })
+    }
+
+    /// Publish (or replace) the TXT records of `name`.
+    fn publish(&self, name: &str, values: &[&str]) {
+        self.records.lock().expect("lock").insert(
+            name.to_string(),
+            values.iter().map(|value| value.to_string()).collect(),
+        );
+    }
+
+    /// Every name looked up so far, in order.
+    fn queries(&self) -> Vec<String> {
+        self.queries.lock().expect("lock").clone()
+    }
+}
+
+impl TxtResolver for TxtZone {
+    fn txt<'a>(&'a self, name: &'a str) -> TxtFuture<'a> {
+        Box::pin(async move {
+            self.queries.lock().expect("lock").push(name.to_string());
+            if self.broken {
+                return Err(DnsError::new("the system resolver is unreachable"));
+            }
+            Ok(self
+                .records
+                .lock()
+                .expect("lock")
+                .get(name)
+                .cloned()
+                .unwrap_or_default())
+        })
+    }
+}
+
+/// A resolver that publishes nothing: the default for tests that are not about
+/// verification, so no test ever reaches the real DNS.
+#[derive(Debug)]
+struct NoTxt;
+
+impl TxtResolver for NoTxt {
+    fn txt<'a>(&'a self, _name: &'a str) -> TxtFuture<'a> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
+}
+
+impl TestApp {
+    /// The organization an account belongs to (the membership every org route is
+    /// scoped by).
+    fn org_of(&self, account_id: i64) -> i64 {
+        self.state
+            .store
+            .get_account_membership(account_id)
+            .expect("membership")
+            .0
+            .expect("the account belongs to an organization")
+    }
+
+    /// Claim `name` for `org_id` and return the created body.
+    async fn claim_domain(&self, org_id: i64, key: &str, name: &str) -> Response {
+        self.post(
+            &format!("/v1/orgs/{org_id}/domains"),
+            Some(key),
+            json!({"name": name}),
+        )
+        .await
+    }
+
+    /// The verification token of a freshly created claim.
+    fn claim_token(response: &Response) -> String {
+        let value = response.body["verification"]["value"]
+            .as_str()
+            .expect("the claim carries the TXT value");
+        value
+            .strip_prefix("pigeon-org-verification=")
+            .expect("the documented prefix")
+            .to_string()
+    }
+}
+
+#[tokio::test]
+async fn an_org_admin_claims_a_domain_and_gets_the_txt_record_to_publish() {
+    let app = TestApp::new();
+    let org_id = app.create_org(&app.full_key, "Acme").await;
+
+    let created = app
+        .claim_domain(org_id, &app.full_key, "  ACME.com.  ")
+        .await;
+    assert_eq!(created.status, StatusCode::CREATED, "{:?}", created.body);
+    assert_eq!(
+        created.body["domain"]["name"], "acme.com",
+        "the claim is stored in the form a lookup will use"
+    );
+    assert_eq!(created.body["domain"]["org_id"], org_id);
+    assert_eq!(created.body["domain"]["verified"], false);
+    let record = &created.body["verification"];
+    assert_eq!(record["type"], "TXT");
+    assert_eq!(record["host"], "_pigeon-org.acme.com");
+    assert_eq!(
+        TestApp::claim_token(&created).len(),
+        43,
+        "32 random bytes as unpadded base64url"
+    );
+
+    // The listing is the organization's and never carries the token.
+    let listing = app
+        .get(&format!("/v1/orgs/{org_id}/domains"), Some(&app.full_key))
+        .await;
+    assert_eq!(listing.status, StatusCode::OK, "{:?}", listing.body);
+    assert_eq!(listing.body.as_array().expect("array").len(), 1);
+    assert_eq!(listing.body[0]["name"], "acme.com");
+    assert_eq!(listing.body[0]["verified"], false);
+    assert!(
+        listing.body[0].get("verification_token").is_none(),
+        "a listing must not hand the token around: {}",
+        listing.body
+    );
+
+    // A name that is not a domain is a validation problem, never a claim.
+    let invalid = app.claim_domain(org_id, &app.full_key, "localhost").await;
+    invalid.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    assert_eq!(invalid.body["errors"][0]["field"], "name");
+
+    // Deleting releases the claim; a second delete is a 404.
+    let deleted = app
+        .delete(
+            &format!("/v1/orgs/{org_id}/domains/acme.com"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(deleted.status, StatusCode::NO_CONTENT, "{:?}", deleted.body);
+    let empty = app
+        .get(&format!("/v1/orgs/{org_id}/domains"), Some(&app.full_key))
+        .await;
+    assert_eq!(empty.body.as_array().expect("array").len(), 0);
+    let gone = app
+        .delete(
+            &format!("/v1/orgs/{org_id}/domains/acme.com"),
+            Some(&app.full_key),
+        )
+        .await;
+    gone.assert_problem(StatusCode::NOT_FOUND, "not-found");
+}
+
+#[tokio::test]
+async fn org_domains_are_administered_by_an_admin_only() {
+    let app = TestApp::new();
+    let (member_id, member_key) = app.org_member("boss@acme.com", "dana@acme.com").await;
+    let org_id = app.org_of(member_id);
+    let base = format!("/v1/orgs/{org_id}/domains");
+    let verify = format!("{base}/acme.com/verify");
+
+    // A plain member administers nothing: claiming a domain decides which tenant
+    // owns it, which is an owner/admin decision.
+    for (method, path, body) in [
+        (Method::GET, base.clone(), None),
+        (
+            Method::POST,
+            base.clone(),
+            Some(json!({"name": "acme.com"})),
+        ),
+        (Method::POST, verify.clone(), Some(json!({}))),
+        (Method::DELETE, format!("{base}/acme.com"), None),
+    ] {
+        let response = app
+            .call(build(method, &path, Some(&member_key), body, &[]))
+            .await;
+        response.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    }
+
+    // Anonymous callers are refused by the scope gate before any handler runs.
+    let anonymous = app.get(&base, None).await;
+    anonymous.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+
+    // A foreign organization id answers exactly like a nonexistent one: the
+    // membership check runs before the organization is loaded.
+    let foreign = app
+        .get(
+            &format!("/v1/orgs/{}/domains", org_id + 999),
+            Some(&member_key),
+        )
+        .await;
+    foreign.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+}
+
+#[tokio::test]
+async fn a_domain_belongs_to_one_organization() {
+    let app = TestApp::new();
+    let acme = app.create_org(&app.full_key, "Acme").await;
+    let first = app.claim_domain(acme, &app.full_key, "acme.com").await;
+    assert_eq!(first.status, StatusCode::CREATED, "{:?}", first.body);
+
+    let (_, other_key) = app.account_with_key("boss@other.com");
+    let other = app.create_org(&other_key, "Other").await;
+    let conflict = app.claim_domain(other, &other_key, "acme.com").await;
+    conflict.assert_problem(StatusCode::CONFLICT, "conflict");
+
+    // The first claim is untouched, and the second organization lists nothing.
+    let owned = app
+        .get(&format!("/v1/orgs/{acme}/domains"), Some(&app.full_key))
+        .await;
+    assert_eq!(owned.body.as_array().expect("array").len(), 1);
+    assert_eq!(owned.body[0]["org_id"], acme);
+    let none = app
+        .get(&format!("/v1/orgs/{other}/domains"), Some(&other_key))
+        .await;
+    assert_eq!(none.body.as_array().expect("array").len(), 0);
+
+    // Verification is not a claim oracle either: the second organization cannot
+    // verify (or read) a claim it does not hold, and the answer is the same as for
+    // a domain nobody claimed.
+    let foreign_verify = app
+        .post(
+            &format!("/v1/orgs/{other}/domains/acme.com/verify"),
+            Some(&other_key),
+            json!({}),
+        )
+        .await;
+    foreign_verify.assert_problem(StatusCode::NOT_FOUND, "not-found");
+    let still_owned = app
+        .get(&format!("/v1/orgs/{acme}/domains"), Some(&app.full_key))
+        .await;
+    assert_eq!(
+        still_owned.body[0]["verified"], false,
+        "another organization's verification attempt must change nothing: {}",
+        still_owned.body
+    );
+}
+
+#[tokio::test]
+async fn a_claim_is_verified_only_when_its_txt_record_is_published() {
+    let zone = Arc::new(TxtZone::default());
+    let app = TestApp::with_txt(ApiConfig::default(), zone.clone());
+    let org_id = app.create_org(&app.full_key, "Acme").await;
+    let created = app.claim_domain(org_id, &app.full_key, "acme.com").await;
+    let token = TestApp::claim_token(&created);
+    let verify_path = format!("/v1/orgs/{org_id}/domains/acme.com/verify");
+    let list_path = format!("/v1/orgs/{org_id}/domains");
+
+    // Nothing published: the claim stays unverified and the answer names the
+    // record that is missing.
+    let missing = app.post(&verify_path, Some(&app.full_key), json!({})).await;
+    missing.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    assert_eq!(missing.body["errors"][0]["code"], "unverified");
+    assert!(
+        missing.body["errors"][0]["message"]
+            .as_str()
+            .expect("message")
+            .contains(&token),
+        "the problem repeats the value to publish: {}",
+        missing.body
+    );
+    assert_eq!(
+        zone.queries(),
+        vec!["_pigeon-org.acme.com".to_string()],
+        "verification looks up the documented host"
+    );
+    let unverified = app.get(&list_path, Some(&app.full_key)).await;
+    assert_eq!(unverified.body[0]["verified"], false);
+
+    // Somebody else's token on the same host is not proof.
+    zone.publish(
+        "_pigeon-org.acme.com",
+        &["v=spf1 -all", "pigeon-org-verification=not-my-token"],
+    );
+    let wrong = app.post(&verify_path, Some(&app.full_key), json!({})).await;
+    wrong.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+
+    // The published record verifies the claim, and a second check is idempotent.
+    zone.publish(
+        "_pigeon-org.acme.com",
+        &[&format!("pigeon-org-verification={token}")],
+    );
+    let verified = app.post(&verify_path, Some(&app.full_key), json!({})).await;
+    assert_eq!(verified.status, StatusCode::OK, "{:?}", verified.body);
+    assert_eq!(verified.body["verified"], true);
+    assert_eq!(verified.body["name"], "acme.com");
+    let again = app.post(&verify_path, Some(&app.full_key), json!({})).await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    assert_eq!(again.body["verified"], true);
+
+    // An unclaimed domain has no claim to verify.
+    let unknown = app
+        .post(
+            &format!("/v1/orgs/{org_id}/domains/ghost.example/verify"),
+            Some(&app.full_key),
+            json!({}),
+        )
+        .await;
+    unknown.assert_problem(StatusCode::NOT_FOUND, "not-found");
+}
+
+#[tokio::test]
+async fn a_resolver_failure_is_a_503_and_never_verifies_a_claim() {
+    let zone = TxtZone::broken();
+    let app = TestApp::with_txt(ApiConfig::default(), zone);
+    let org_id = app.create_org(&app.full_key, "Acme").await;
+    app.claim_domain(org_id, &app.full_key, "acme.com").await;
+
+    let failed = app
+        .post(
+            &format!("/v1/orgs/{org_id}/domains/acme.com/verify"),
+            Some(&app.full_key),
+            json!({}),
+        )
+        .await;
+    failed.assert_problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+
+    let listing = app
+        .get(&format!("/v1/orgs/{org_id}/domains"), Some(&app.full_key))
+        .await;
+    assert_eq!(
+        listing.body[0]["verified"], false,
+        "a resolver outage must never read as proof: {}",
+        listing.body
+    );
 }
 
 /// A raw SMTP dialogue: enough to drive the inbound server from a test.

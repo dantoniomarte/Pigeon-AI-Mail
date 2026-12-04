@@ -188,6 +188,19 @@ use crate::error::Result;
 /// grew with the account's lifetime mail volume while holding the single storage
 /// mutex (Gitea #15). The column order is the predicate order: two equality
 /// columns first, then the range.
+///
+/// `0020` adds `org_domains`: the domains an organization **claims**.
+///
+/// Tenancy in Pigeon is "this organization owns these domains", not "this
+/// hostname may log in" — the webmail hostname stays branding-only — so a claim
+/// is a row an org admin proves control of by publishing a TXT record.
+/// `verification_token` is that record's value (`pigeon-org-verification=<token>`),
+/// stored so the record an admin copies never changes under them, and `verified`
+/// is the state the TXT check flips. `name` is the identity of the claim: UNIQUE
+/// across organizations, and `CHECK (name = lower(name))` because DNS is
+/// case-insensitive and two rows for one domain would be two claims to one
+/// tenant boundary. `org_id` cascades, so a deleted organization leaves no claim
+/// behind.
 pub const MIGRATIONS: &[&str] = &[
     // ---------------------------------------------------------------- 0001
     r#"
@@ -697,6 +710,32 @@ UPDATE messages
 -- and then scan its rows for every send.
 CREATE INDEX IF NOT EXISTS idx_messages_account_direction_created
     ON messages (account_id, direction, created_at);
+"#,
+    // ---------------------------------------------------------------- 0020
+    r#"
+-- The domains an organization claims, and the state of the claim.
+--
+-- Tenancy here is domain ownership, not a per-hostname login gate: an org admin
+-- adds a domain, publishes the TXT record carrying `verification_token`, and
+-- `verified` flips only when that record is actually found in DNS. `name` is the
+-- identity of the claim, so it is UNIQUE across organizations — the second
+-- claimant of a verified domain is refused instead of silently sharing it — and
+-- the CHECK keeps the stored form lowercase, which is the form every lookup
+-- uses.
+CREATE TABLE IF NOT EXISTS org_domains (
+    id                 INTEGER PRIMARY KEY AUTOINCREMENT,
+    org_id             INTEGER NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
+    name               TEXT NOT NULL UNIQUE CHECK (name = lower(name)),
+    verified           INTEGER NOT NULL DEFAULT 0 CHECK (verified IN (0, 1)),
+    -- Always present: a claim with no token could never be proven, so it would be
+    -- a row nobody can act on.
+    verification_token TEXT NOT NULL CHECK (verification_token <> ''),
+    created_at         TEXT NOT NULL DEFAULT (datetime('now'))
+);
+
+-- "Which domains does this organization claim" is the listing, and the only
+-- query keyed by organization.
+CREATE INDEX IF NOT EXISTS idx_org_domains_org ON org_domains (org_id);
 "#,
 ];
 

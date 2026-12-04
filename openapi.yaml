@@ -1699,6 +1699,169 @@ paths:
           $ref: '#/components/responses/Problem'
       x-scopes:
       - full
+  /v1/orgs/{id}/domains:
+    get:
+      tags:
+      - orgs
+      summary: Domains claimed by an organization (owner/admin of that organization only)
+      description: 'A claim is the tenant boundary: the domain belongs to this organization. A claim
+        that was never verified is listed with `verified: false` and grants nothing. The verification
+        token is never listed — it exists only in the creation response.
+
+        '
+      operationId: listOrgDomains
+      security:
+      - bearerKey: []
+      - sessionCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+      responses:
+        '200':
+          description: The organization's claims, oldest first
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/OrgDomain'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Problem'
+      x-scopes:
+      - full
+    post:
+      tags:
+      - orgs
+      summary: Claim a domain for an organization (owner/admin only)
+      description: 'Creates the claim unverified and returns the single TXT record that proves it:
+        `_pigeon-org.<domain>` TXT `pigeon-org-verification=<token>`. The token is generated once and
+        stored, so the value an admin publishes never changes under them. A domain belongs to one
+        organization: claiming a name another organization already holds is `409`.
+
+        '
+      operationId: createOrgDomain
+      security:
+      - bearerKey: []
+      - sessionCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required:
+              - name
+              properties:
+                name:
+                  type: string
+                  maxLength: 253
+                  description: Fully qualified domain; stored lowercased
+      responses:
+        '201':
+          description: Claimed; the domain plus the record to publish
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrgDomainCreated'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '409':
+          $ref: '#/components/responses/Problem'
+        '422':
+          $ref: '#/components/responses/Problem'
+      x-scopes:
+      - full
+  /v1/orgs/{id}/domains/{domain}:
+    delete:
+      tags:
+      - orgs
+      summary: Release a domain claim (owner/admin only)
+      operationId: deleteOrgDomain
+      security:
+      - bearerKey: []
+      - sessionCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: domain
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '204':
+          description: Released
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '404':
+          $ref: '#/components/responses/Problem'
+      x-scopes:
+      - full
+  /v1/orgs/{id}/domains/{domain}/verify:
+    post:
+      tags:
+      - orgs
+      summary: Check the claim's TXT record and mark it verified (owner/admin only)
+      description: 'Resolves `_pigeon-org.<domain>` TXT and looks for `pigeon-org-verification=<token>`.
+        A missing or different record is `422` with `errors[0].code = unverified` and the claim stays
+        unverified; a resolver failure is `503` and never reads as proof. Verifying an already verified
+        claim is idempotent and performs no lookup. A claim held by another organization answers `404`
+        exactly like one that does not exist.
+
+        '
+      operationId: verifyOrgDomain
+      security:
+      - bearerKey: []
+      - sessionCookie: []
+      parameters:
+      - name: id
+        in: path
+        required: true
+        schema:
+          type: integer
+      - name: domain
+        in: path
+        required: true
+        schema:
+          type: string
+      responses:
+        '200':
+          description: Verified (or already verified)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/OrgDomain'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Problem'
+        '404':
+          $ref: '#/components/responses/Problem'
+        '422':
+          $ref: '#/components/responses/Problem'
+        '503':
+          $ref: '#/components/responses/Problem'
+      x-scopes:
+      - full
   /v1/invitations/accept:
     post:
       tags:
@@ -2263,6 +2426,31 @@ paths:
           $ref: '#/components/responses/Problem'
       x-scopes:
       - full
+  /v1/account/org:
+    get:
+      tags:
+      - account
+      summary: The organization the caller belongs to (nulls for a personal workspace)
+      description: 'The webmail brands itself with `org_name` and falls back to the instance display
+        name when it is null. Both fields are null for an account that belongs to no organization —
+        an answer, not an error.
+
+        '
+      operationId: getAccountOrg
+      security:
+      - bearerKey: []
+      - sessionCookie: []
+      responses:
+        '200':
+          description: The organization the account belongs to
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AccountOrg'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+      x-scopes:
+      - read
   /v1/account/settings:
     get:
       tags:
@@ -2465,6 +2653,10 @@ paths:
               schema:
                 type: string
               description: pigeon_session=...; HttpOnly; SameSite=Strict
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/SessionIssued'
         '401':
           $ref: '#/components/responses/Problem'
         '422':
@@ -3892,6 +4084,76 @@ components:
           type: string
           description: 'Shown once. Presenting it in `code` at `POST /v1/auth/login` (or redeeming
             it at `POST /v1/invitations/accept`) burns it; only its Argon2id hash is stored.
+
+            '
+    AccountOrg:
+      type: object
+      required:
+      - org_id
+      - org_name
+      properties:
+        org_id:
+          type: integer
+          nullable: true
+          description: Organization id, or null when the account belongs to none
+        org_name:
+          type: string
+          nullable: true
+          description: Organization name, or null when the account belongs to none
+    SessionIssued:
+      type: object
+      required:
+      - session_id
+      - expires_at
+      - org_name
+      properties:
+        session_id:
+          type: string
+          description: Public session id (`sess_…`)
+        expires_at:
+          type: string
+          format: date-time
+        org_name:
+          type: string
+          nullable: true
+          description: 'Name of the organization the account belongs to, or null for a personal workspace.
+            The webmail brands itself with it and falls back to the instance display name.
+
+            '
+    OrgDomain:
+      type: object
+      required:
+      - id
+      - org_id
+      - name
+      - verified
+      - created_at
+      properties:
+        id:
+          type: integer
+        org_id:
+          type: integer
+        name:
+          type: string
+          description: Lowercase FQDN (the identity of the claim)
+        verified:
+          type: boolean
+          description: True only once the TXT record was found in DNS
+        created_at:
+          type: string
+          format: date-time
+    OrgDomainCreated:
+      type: object
+      required:
+      - domain
+      - verification
+      properties:
+        domain:
+          $ref: '#/components/schemas/OrgDomain'
+        verification:
+          $ref: '#/components/schemas/DnsRecord'
+          description: 'The one TXT record to publish: host `_pigeon-org.<domain>`, value `pigeon-org-verification=<token>`.
+            It is the only response that carries the token.
 
             '
     Invitation:

@@ -37,6 +37,7 @@ import {
   type PageMeta,
 } from './api';
 import { LANGUAGE_STORAGE_KEY, detectLanguage, ensureLanguage, isLanguageCode } from './i18n';
+import { brandingName } from './branding';
 import { type BulkOutcome, nextSurvivor, runBulk } from './bulk';
 import Compose from './components/Compose';
 import AdminPanel from './components/AdminPanel';
@@ -47,7 +48,7 @@ import Settings from './components/Settings';
 import Landing from './components/Landing';
 import Login from './components/Login';
 import Setup from './components/Setup';
-import { clearStoredAccountEmail, clearStoredFrom, fetchInstance, getStoredAccountEmail, hasSession, storeAccountEmail } from './api';
+import { clearStoredAccountEmail, clearStoredFrom, fetchAccountOrg, fetchInstance, getStoredAccountEmail, hasSession, storeAccountEmail } from './api';
 import Sidebar from './components/Sidebar';
 import Toast, { type ToastItem, type ToastKind } from './components/Toast';
 import TopBar from './components/TopBar';
@@ -152,6 +153,9 @@ export default function App(): JSX.Element {
   const { t, i18n: i18nInstance } = useTranslation();
 
   const [instanceName, setInstanceName] = useState<string | null>(null);
+  // The organization of the account, which outranks the host display name in the
+  // branding: the tenant whose mail this is names the workspace.
+  const [orgName, setOrgName] = useState<string | null>(null);
   const [apiKey, setApiKey] = useState<string | null>(() => getStoredKey());
   const [sessionActive, setSessionActive] = useState<boolean>(false);
   const [sessionChecked, setSessionChecked] = useState<boolean>(false);
@@ -159,10 +163,14 @@ export default function App(): JSX.Element {
   const [loginOpen, setLoginOpen] = useState<boolean>(false);
   const [accountEmail, setAccountEmail] = useState<string>(() => getStoredAccountEmail());
 
+  // What the header, the landing page and the document title call this
+  // workspace: the account's organization, else the host's display name.
+  const branding = brandingName(orgName, instanceName);
+
   // Resolve the HttpOnly session cookie once on mount (JD-A-003).
   useEffect(() => {
-    document.title = instanceName ? instanceName : 'Pigeon Mail';
-  }, [instanceName]);
+    document.title = branding ? branding : 'Pigeon Mail';
+  }, [branding]);
 
   useEffect(() => {
     let cancelled = false;
@@ -190,6 +198,28 @@ export default function App(): JSX.Element {
       cancelled = true;
     };
   }, []);
+
+  // The organization behind the branding, once a credential exists: the login
+  // answer carries it, and this is the same pair after a reload restores the
+  // session cookie. Branding is cosmetic — a failure leaves the fallback in place
+  // instead of surfacing an error nobody can act on.
+  useEffect(() => {
+    if (!sessionActive && (apiKey === null || apiKey.length === 0)) {
+      setOrgName(null);
+      return;
+    }
+    let cancelled = false;
+    fetchAccountOrg(apiKey)
+      .then((org) => {
+        if (!cancelled) setOrgName(org.org_name);
+      })
+      .catch(() => {
+        /* branding is cosmetic — keep whatever name is already shown */
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [sessionActive, apiKey]);
   const [view, setView] = useState<View>('inbox');
   const [selectedId, setSelectedId] = useState<string | null>(null);
   const [theme, setTheme] = useState<Theme>(() => readTheme());
@@ -975,7 +1005,7 @@ export default function App(): JSX.Element {
     if (!loginOpen) {
       return (
         <Landing
-          instanceName={instanceName}
+          instanceName={branding}
           onLogin={() => setLoginOpen(true)}
           onApiKey={() => {
             setApiKeyFallback(true);
@@ -1036,7 +1066,7 @@ export default function App(): JSX.Element {
       className={`app${showReading ? ' app--reading' : ''}${view === 'drafts' ? ' app--drafts' : ''}`}
     >
       <TopBar
-        instanceName={instanceName}
+        instanceName={branding}
         lang={lang}
         onLangChange={(code) => {
           if (isLanguageCode(code)) {

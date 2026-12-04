@@ -351,6 +351,25 @@ impl InvitationRow {
     }
 }
 
+/// One domain claimed by an organization.
+///
+/// The claim is what makes a domain *belong* to a tenant: an org admin adds the
+/// name, publishes `pigeon-org-verification=<verification_token>` in DNS, and
+/// [`Storage::mark_org_domain_verified`] records that the record was found. A
+/// claim that was never verified grants nothing — it is a pending intent.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OrgDomainRow {
+    pub id: i64,
+    pub org_id: i64,
+    /// Lowercased FQDN, the form every lookup uses.
+    pub name: String,
+    pub verified: bool,
+    /// Value the organization publishes in the TXT record. Stored, not derived:
+    /// the record an admin copies must not change under them.
+    pub verification_token: String,
+    pub created_at: String,
+}
+
 /// One catch-all rule for an inbound domain.
 ///
 /// The rule is the **domain-level decision** only (`route` or `discard`). Who
@@ -996,8 +1015,38 @@ pub trait Storage {
     /// [`StoreError::NotFound`].
     fn set_account_org(&self, account_id: i64, org_id: Option<i64>, role: OrgRole) -> Result<()>;
 
-    // ------------------------------------------------------- invitations
+    // ------------------------------------------------------- org domains
 
+    /// Claim `name` for `org_id` and return the row, verification token included.
+    ///
+    /// The name is trimmed, lowercased and stored as the identity of the claim, so
+    /// `ACME.com.` and `acme.com` are one claim. [`StoreError::Conflict`] when any
+    /// organization already claims the name — a domain belongs to one tenant, and
+    /// silently sharing it would be the isolation hole this table exists to close.
+    /// [`StoreError::NotFound`] for an unknown organization, so a claim can never
+    /// be orphaned.
+    fn create_org_domain(&self, org_id: i64, name: &str) -> Result<OrgDomainRow>;
+
+    /// The claim on `name`, whoever holds it, or `None` when nobody does.
+    ///
+    /// Deliberately not org-scoped: the uniqueness check ("is this domain already
+    /// claimed?") is the reason the lookup exists.
+    fn get_org_domain(&self, name: &str) -> Result<Option<OrgDomainRow>>;
+
+    /// Every domain claimed by `org_id`, oldest first.
+    fn list_org_domains(&self, org_id: i64) -> Result<Vec<OrgDomainRow>>;
+
+    /// Record that the TXT record of `name` was found.
+    ///
+    /// Scoped to `org_id`, so one organization cannot verify a claim it does not
+    /// hold; [`StoreError::NotFound`] when it holds no such claim. Idempotent: a
+    /// second verification of a verified claim is a no-op success.
+    fn mark_org_domain_verified(&self, org_id: i64, name: &str) -> Result<()>;
+
+    /// Remove the claim `org_id` holds on `name`; `false` when it holds none.
+    fn delete_org_domain(&self, org_id: i64, name: &str) -> Result<bool>;
+
+    // ------------------------------------------------------- invitations
     /// Create (or replace) the pending invitation for `email` in `org_id` and
     /// return the **plaintext** token — the only time it is available.
     ///
@@ -3226,8 +3275,88 @@ impl Storage for SqliteStorage {
         Ok(())
     }
 
-    // --------------------------------------------------------- invitations
+    // ------------------------------------------------------- org domains
 
+    fn create_org_domain(&self, org_id: i64, name: &str) -> Result<OrgDomainRow> {
+        let name = normalize_domain(name.trim().trim_end_matches('.'))?;
+        let mut conn = self.lock();
+        // IMMEDIATE: "the organization exists" and the insert are one decision, so
+        // a claim cannot outlive a concurrent delete of its organization (the FK
+        // would refuse it anyway; this turns that into a documented NotFound).
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        require_org_exists(&tx, org_id)?;
+        tx.execute(
+            "INSERT INTO org_domains (org_id, name, verification_token) VALUES (?1, ?2, ?3)",
+            params![org_id, &name, new_invitation_token()],
+        )
+        .map_err(|error| {
+            if is_constraint_violation(&error) {
+                StoreError::Conflict
+            } else {
+                StoreError::from(error)
+            }
+        })?;
+        let id = tx.last_insert_rowid();
+        let row = tx
+            .query_row(
+                &format!("{ORG_DOMAIN_SELECT} WHERE id = ?1"),
+                [id],
+                map_org_domain,
+            )
+            .optional()?
+            .ok_or(StoreError::NotFound)?;
+        tx.commit()?;
+        Ok(row)
+    }
+
+    fn get_org_domain(&self, name: &str) -> Result<Option<OrgDomainRow>> {
+        let name = normalize_domain(name.trim().trim_end_matches('.'))?;
+        let conn = self.lock();
+        let row = conn
+            .query_row(
+                &format!("{ORG_DOMAIN_SELECT} WHERE name = ?1"),
+                [&name],
+                map_org_domain,
+            )
+            .optional()?;
+        Ok(row)
+    }
+
+    fn list_org_domains(&self, org_id: i64) -> Result<Vec<OrgDomainRow>> {
+        let conn = self.lock();
+        let mut statement = conn.prepare(&format!(
+            "{ORG_DOMAIN_SELECT} WHERE org_id = ?1 ORDER BY id"
+        ))?;
+        let rows = statement
+            .query_map([org_id], map_org_domain)?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn mark_org_domain_verified(&self, org_id: i64, name: &str) -> Result<()> {
+        let name = normalize_domain(name.trim().trim_end_matches('.'))?;
+        let conn = self.lock();
+        let updated = conn.execute(
+            "UPDATE org_domains SET verified = 1 WHERE org_id = ?1 AND name = ?2",
+            params![org_id, &name],
+        )?;
+        if updated == 0 {
+            return Err(StoreError::NotFound);
+        }
+        Ok(())
+    }
+
+    fn delete_org_domain(&self, org_id: i64, name: &str) -> Result<bool> {
+        let name = normalize_domain(name.trim().trim_end_matches('.'))?;
+        let conn = self.lock();
+        let removed = conn.execute(
+            "DELETE FROM org_domains WHERE org_id = ?1 AND name = ?2",
+            params![org_id, &name],
+        )?;
+        Ok(removed > 0)
+    }
+
+    // --------------------------------------------------------- invitations
     fn create_invitation(
         &self,
         org_id: i64,
@@ -4031,6 +4160,19 @@ fn require_account_exists(conn: &Connection, account_id: i64) -> Result<()> {
     Ok(())
 }
 
+/// Refuse a write whose organization does not exist, as [`StoreError::NotFound`].
+fn require_org_exists(conn: &Connection, org_id: i64) -> Result<()> {
+    let exists: bool = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM orgs WHERE id = ?1)",
+        [org_id],
+        |row| row.get(0),
+    )?;
+    if !exists {
+        return Err(StoreError::NotFound);
+    }
+    Ok(())
+}
+
 /// Refuse a write whose alias does not exist, as [`StoreError::NotFound`].
 fn require_alias_exists(conn: &Connection, alias_id: i64) -> Result<()> {
     let exists: bool = conn.query_row(
@@ -4046,6 +4188,10 @@ fn require_alias_exists(conn: &Connection, alias_id: i64) -> Result<()> {
 
 /// Columns [`Storage::get_org`] and its listings select, in [`map_org`] order.
 const ORG_SELECT: &str = "SELECT id, name, created_at FROM orgs";
+
+/// Columns the organization-domain queries select, in [`map_org_domain`] order.
+const ORG_DOMAIN_SELECT: &str =
+    "SELECT id, org_id, name, verified, verification_token, created_at FROM org_domains";
 
 /// Columns the invitation queries select, in [`map_raw_invitation`] order.
 ///
@@ -4113,6 +4259,18 @@ fn map_org(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrgRow> {
         id: row.get(0)?,
         name: row.get(1)?,
         created_at: row.get(2)?,
+    })
+}
+
+/// Map one [`ORG_DOMAIN_SELECT`] row.
+fn map_org_domain(row: &rusqlite::Row<'_>) -> rusqlite::Result<OrgDomainRow> {
+    Ok(OrgDomainRow {
+        id: row.get(0)?,
+        org_id: row.get(1)?,
+        name: row.get(2)?,
+        verified: row.get::<_, i64>(3)? != 0,
+        verification_token: row.get(4)?,
+        created_at: row.get(5)?,
     })
 }
 

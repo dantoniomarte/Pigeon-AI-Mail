@@ -3564,6 +3564,156 @@ fn invitations_never_grant_ownership_and_never_move_a_foreign_account() {
 }
 
 #[test]
+fn org_domains_are_claimed_verified_listed_and_deleted() {
+    let fixture = fixture();
+    let acme = fixture.storage.create_org("Acme").expect("org");
+    let other = fixture.storage.create_org("Other").expect("org");
+
+    let created = fixture
+        .storage
+        .create_org_domain(acme, "  Acme.COM.  ")
+        .expect("claim");
+    assert_eq!(
+        created.name, "acme.com",
+        "the stored name is the lowercased, dot-trimmed form a lookup will use"
+    );
+    assert_eq!(created.org_id, acme);
+    assert!(!created.verified, "a fresh claim is unverified");
+    assert!(
+        !created.verification_token.is_empty(),
+        "the claim carries the token the org publishes in DNS"
+    );
+    assert!(!created.created_at.is_empty());
+
+    // The lookup is by name alone: a domain is claimed by one organization, not
+    // one per organization, and the claim has to be visible to a would-be
+    // second claimant.
+    let found = fixture
+        .storage
+        .get_org_domain("ACME.com")
+        .expect("lookup")
+        .expect("claimed");
+    assert_eq!(found.id, created.id);
+    assert!(fixture
+        .storage
+        .get_org_domain("nobody.example")
+        .expect("lookup")
+        .is_none());
+
+    // A second claim of the same name — from any organization — is a conflict.
+    assert!(matches!(
+        fixture.storage.create_org_domain(other, "acme.com"),
+        Err(StoreError::Conflict)
+    ));
+    // An unknown organization is a not-found, never an orphan row.
+    assert!(matches!(
+        fixture
+            .storage
+            .create_org_domain(acme + 100, "ghost.example"),
+        Err(StoreError::NotFound)
+    ));
+    // An empty name is refused, never repaired.
+    assert!(matches!(
+        fixture.storage.create_org_domain(acme, "   "),
+        Err(StoreError::InvalidArgument(_))
+    ));
+
+    fixture
+        .storage
+        .create_org_domain(other, "other.example")
+        .expect("second organization's claim");
+    assert_eq!(
+        fixture.storage.list_org_domains(acme).expect("list").len(),
+        1
+    );
+    let other_domains = fixture.storage.list_org_domains(other).expect("list");
+    assert_eq!(other_domains.len(), 1);
+    assert_eq!(other_domains[0].name, "other.example");
+
+    // Verification is org-scoped: another organization cannot verify a claim it
+    // does not own, and the miss is reported instead of silently doing nothing.
+    assert!(matches!(
+        fixture.storage.mark_org_domain_verified(other, "acme.com"),
+        Err(StoreError::NotFound)
+    ));
+    fixture
+        .storage
+        .mark_org_domain_verified(acme, "ACME.com")
+        .expect("verify");
+    assert!(
+        fixture
+            .storage
+            .get_org_domain("acme.com")
+            .expect("lookup")
+            .expect("claimed")
+            .verified
+    );
+    assert!(
+        !fixture.storage.list_org_domains(other).expect("list")[0].verified,
+        "verifying one claim never verifies another organization's"
+    );
+
+    // Deleting is org-scoped too, and reports whether it removed anything.
+    assert!(!fixture
+        .storage
+        .delete_org_domain(other, "acme.com")
+        .expect("delete miss"));
+    assert!(fixture
+        .storage
+        .delete_org_domain(acme, "acme.com")
+        .expect("delete"));
+    assert!(fixture
+        .storage
+        .get_org_domain("acme.com")
+        .expect("lookup")
+        .is_none());
+}
+
+#[test]
+fn the_org_domain_table_enforces_lowercase_uniqueness_and_cascade() {
+    let fixture = fixture();
+    let org_id = fixture.storage.create_org("Acme").expect("org");
+    fixture
+        .storage
+        .create_org_domain(org_id, "acme.com")
+        .expect("claim");
+
+    // The schema itself refuses a mixed-case name: the store normalizes on write,
+    // and a row written around the store must not create a second identity for
+    // one domain.
+    let raw = fixture.storage.raw_conn();
+    let mixed = raw.execute(
+        "INSERT INTO org_domains (org_id, name, verification_token) VALUES (?1, 'MixedCase.com', 'x')",
+        [org_id],
+    );
+    assert!(mixed.is_err(), "a mixed-case name must violate the CHECK");
+    let duplicate = raw.execute(
+        "INSERT INTO org_domains (org_id, name, verification_token) VALUES (?1, 'acme.com', 'y')",
+        [org_id],
+    );
+    assert!(
+        duplicate.is_err(),
+        "the name is unique across organizations"
+    );
+    drop(raw);
+
+    // The claim dies with its organization: a deleted team must not leave a
+    // domain bound to a row that no longer exists.
+    fixture
+        .storage
+        .delete_org(org_id)
+        .expect("delete empty org");
+    assert_eq!(
+        count(&fixture.storage, "SELECT COUNT(*) FROM org_domains"),
+        0,
+        "ON DELETE CASCADE removes the claims of a deleted organization"
+    );
+    assert!(MIGRATIONS
+        .iter()
+        .any(|m| m.contains("CREATE TABLE IF NOT EXISTS org_domains")));
+}
+
+#[test]
 fn catchall_rules_upsert_by_domain() {
     let fixture = fixture();
     new_account(&fixture.storage);

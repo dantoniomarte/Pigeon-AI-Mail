@@ -21,6 +21,25 @@ export async function fetchInstance(): Promise<InstanceInfo> {
   return (await response.json()) as InstanceInfo;
 }
 
+/** The organization the account belongs to (`GET /v1/account/org`). */
+export interface AccountOrg {
+  /** Organization id, or `null` for a personal workspace. */
+  org_id: number | null;
+  /** Organization name, or `null` for a personal workspace. */
+  org_name: string | null;
+}
+
+/**
+ * The organization of the authenticated account.
+ *
+ * Used for branding after a reload: the login answer carries `org_name` once, and
+ * this is the same pair for a session restored from the cookie. A personal
+ * workspace answers nulls, which is an answer — not an error.
+ */
+export async function fetchAccountOrg(key: string | null): Promise<AccountOrg> {
+  return request<AccountOrg>(key, '/v1/account/org');
+}
+
 export type Theme = 'light' | 'dark';
 
 export type Scope = 'send' | 'read' | 'full';

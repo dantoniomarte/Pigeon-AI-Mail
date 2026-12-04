@@ -93,6 +93,13 @@ pub struct IssuedSession {
     pub token: String,
     /// ISO 8601 expiry, ready for the response body.
     pub expires_at: String,
+    /// Name of the organization the account belongs to, or `None` for a personal
+    /// workspace.
+    ///
+    /// Resolved here, once, because the login response is the first thing the
+    /// webmail sees: the tenant's name is what it brands itself with, and asking
+    /// the client to fetch it separately would make the branding arrive late.
+    pub org_name: Option<String>,
 }
 
 impl IssuedSession {
@@ -183,7 +190,26 @@ pub fn issue(state: &AppState, account_id: i64) -> Result<IssuedSession, Problem
         token,
         // The row stores SQLite's `YYYY-MM-DD HH:MM:SS`; the API speaks ISO 8601.
         expires_at: time::iso_from_sqlite(&expires_at),
+        org_name: organization_name(state, account_id)?,
     })
+}
+
+/// The name of the organization `account_id` belongs to, or `None`.
+///
+/// A personal workspace (`org_id IS NULL`) is `None` — never an invented
+/// "personal organization": the webmail falls back to the instance branding, and
+/// a made-up name would be a tenant the account does not have.
+pub fn organization_name(state: &AppState, account_id: i64) -> Result<Option<String>, Problem> {
+    let (org_id, _) = state
+        .store
+        .get_account_membership(account_id)
+        .map_err(Problem::from)?;
+    match org_id {
+        Some(org_id) => Ok(Some(
+            state.store.get_org(org_id).map_err(Problem::from)?.name,
+        )),
+        None => Ok(None),
+    }
 }
 
 /// Redeem a bootstrap/invitation token for `account_id`, burning it.
@@ -467,6 +493,7 @@ mod tests {
             session_id: "sess_0000000000000001".to_string(),
             token: "sess_0000000000000001.secret".to_string(),
             expires_at: "2026-11-06T00:00:00Z".to_string(),
+            org_name: None,
         };
         let cookie = session.set_cookie();
         assert!(cookie.starts_with(&format!("{SESSION_COOKIE}=")));
@@ -484,6 +511,7 @@ mod tests {
             session_id: "sess_0000000000000001".to_string(),
             token: "sess_0000000000000001.secret".to_string(),
             expires_at: "2026-11-06T00:00:00Z".to_string(),
+            org_name: None,
         };
 
         set_secure_cookies(false);

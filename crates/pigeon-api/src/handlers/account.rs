@@ -25,7 +25,8 @@ use crate::db::KeyRow;
 use crate::handlers::{blocking, ProblemJson};
 use crate::ids;
 use crate::models::{
-    AccountSettings, AccountSettingsPatch, ApiKeyCreate, ApiKeyCreated, ApiKeyPatch, ApiKeyView,
+    AccountOrg, AccountSettings, AccountSettingsPatch, ApiKeyCreate, ApiKeyCreated, ApiKeyPatch,
+    ApiKeyView,
 };
 use crate::problem::{not_found, validation, FieldError, Problem};
 use crate::state::AppState;
@@ -169,6 +170,34 @@ pub async fn delete_key(
     .await;
     match result {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
+        Err(problem) => problem.into_response(),
+    }
+}
+
+/// `GET /v1/account/org` — the organization the caller belongs to.
+///
+/// The webmail rehydrates its branding from here after a reload: the login answer
+/// carries the organization once, and this is the same pair without a new login. A
+/// personal workspace answers `{org_id: null, org_name: null}` — an answer, not an
+/// error, because that is the normal state of a single-account deployment.
+pub async fn get_account_org(
+    State(state): State<AppState>,
+    Extension(context): Extension<ApiKeyContext>,
+) -> Response {
+    let result = blocking(move || {
+        let (org_id, _) = state
+            .store
+            .get_account_membership(context.account_id)
+            .map_err(Problem::from)?;
+        let org_name = match org_id {
+            Some(org_id) => Some(state.store.get_org(org_id).map_err(Problem::from)?.name),
+            None => None,
+        };
+        Ok(AccountOrg { org_id, org_name })
+    })
+    .await;
+    match result {
+        Ok(org) => Json(org).into_response(),
         Err(problem) => problem.into_response(),
     }
 }

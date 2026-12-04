@@ -18,6 +18,7 @@ pub mod drafts;
 pub mod health;
 pub mod messages;
 pub mod org;
+pub mod org_domains;
 pub mod send;
 pub use send::send_email_pipeline;
 pub mod sessions;

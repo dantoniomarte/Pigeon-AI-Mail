@@ -2018,6 +2018,7 @@ dependencies = [
  "axum",
  "base64",
  "hex",
+ "hickory-resolver",
  "pigeon-core",
  "pigeon-crypto",
  "pigeon-dkim",

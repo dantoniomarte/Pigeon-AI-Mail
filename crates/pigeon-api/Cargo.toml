@@ -21,6 +21,10 @@ sha1 = "0.10"
 # SMTP, and `webpki-roots` supplies the CA bundle the image does not ship.
 rustls.workspace = true
 webpki-roots.workspace = true
+# TXT lookups for organization domain verification. The same workspace dependency
+# the SMTP crate resolves with (system resolver via /etc/resolv.conf), so the API
+# process does not gain a second DNS implementation.
+hickory-resolver.workspace = true
 axum.workspace = true
 base64.workspace = true
 hex.workspace = true

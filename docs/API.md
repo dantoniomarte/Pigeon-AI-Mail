@@ -265,6 +265,12 @@ Payloads are the `Event` schema (openapi) — field names match the internal con
 | `GET /v1/account/settings` | `read` | `200 {trash_retention_days}` (default **30**). |
 | `PATCH /v1/account/settings` {trash_retention_days} | `send` | `200` with the stored policy. Range `0..=365`: `0` = **keep trash forever**, `1`–`365` = days until the purge deletes it. Outside the range → `422 validation` (never a silent clamp: a clamped retention would delete mail nobody asked to delete). |
 
+**Organization of the account** (a session cookie or any API key):
+
+| Endpoint | Scope | Purpose |
+|---|---|---|
+| `GET /v1/account/org` | `read` | `200 {org_id, org_name}` — the organization the account belongs to, or `{org_id: null, org_name: null}` for a personal workspace (an answer, not an error). The webmail reads it after a reload to brand itself. |
+
 **Trash retention behavior.** The countdown starts when a message **enters** the trash (`PATCH /v1/messages/{id}` with `folder: trash`) and stops when it leaves it again, so restoring a message cancels its deletion. A message trashed before this feature existed has no start time and is never purged until it is moved to the trash again. Changing the setting applies to the whole trash on the next sweep: lowering `30` to `7` deletes what is already older than seven days.
 
 **Dashboard/webmail sessions & 2FA** (session cookie realm):
@@ -281,7 +287,7 @@ Payloads are the `Event` schema (openapi) — field names match the internal con
 
 **The login challenge.** `POST /v1/auth/login` takes `{email, code?}` (`password` accepted but ignored) and answers with one success shape and two **existence-blind** failure shapes — an address the instance has never heard of gets the byte-identical document an existing account gets, so the login is never an account-existence oracle (OWASP Authentication Cheat Sheet):
 
-- `200` + `Set-Cookie: pigeon_session=…; HttpOnly; SameSite=Strict` — a valid `code` was supplied (a 6- or 8-digit TOTP, a one-time recovery code, or a bootstrap/invitation token). Add `PIGEON_SESSION_COOKIE_SECURE=true` on an HTTPS deployment and the cookie also carries `Secure` (see [DEPLOY.md](DEPLOY.md#https-in-front-of-the-webmail)).
+- `200` + `Set-Cookie: pigeon_session=…; HttpOnly; SameSite=Strict` — a valid `code` was supplied (a 6- or 8-digit TOTP, a one-time recovery code, or a bootstrap/invitation token). The body is `{session_id, expires_at, org_name}`: `org_name` is the name of the organization the account belongs to, or `null` for a personal workspace (explicit `null`, never an absent key). Add `PIGEON_SESSION_COOKIE_SECURE=true` on an HTTPS deployment and the cookie also carries `Secure` (see [DEPLOY.md](DEPLOY.md#https-in-front-of-the-webmail)).
 - **`403` with problem type `mfa-required`** — the `code` is missing. That 403 *is* the challenge, not a hard failure: the client re-posts the same body plus `code` (a 6- or 8-digit TOTP, or a one-time recovery code). Recovery codes are accepted at login **and** at `POST /v1/account/2fa/disable`, so a lost authenticator is never a lockout.
 - **`401` with problem type `unauthorized`** — a `code` was supplied and matches nothing: a wrong TOTP step, a spent or foreign recovery code, an address with no pending invitation, **or an address that does not exist at all**. One document covers every one of those cases; which of them happened is never disclosed, and an unknown address pays comparable verification work so it is not the measurably fast path either.
 
@@ -318,6 +324,36 @@ Every `/v1/orgs/{id}/…` operation requires the caller to be an `owner` or `adm
 Tokens are 32 OS-random bytes as unpadded base64url; only their Argon2id hash is stored, the expiry is seven days, and **ownership is never grantable by invitation** — promoting somebody is the `PATCH` above, which is visible in the member list.
 
 Honest limits of this surface: accepting an invitation links an existing account rather than creating a mailbox (account creation is `POST /v1/orgs/{id}/members`, which returns the bootstrap token), there is no invitation email, and the cross-organization operator panel is a separate (next) surface — these endpoints are tenant-scoped.
+
+## Organization domains (tenant verification)
+
+A verified domain is what binds a tenant to its mail: an organization **claims** the domains it owns, proves the claim in DNS, and the session then carries the organization (`org_name`). The webmail hostname stays **branding-only** — there is no host-based login rejection — so tenancy is decided by domain ownership, not by which URL a browser used.
+
+Every route below is `/v1/orgs/{id}/domains…` and requires an `owner` or `admin` **of that organization** (`403` otherwise; a foreign organization id answers exactly like a nonexistent one). A domain belongs to **one** organization.
+
+| Endpoint | Purpose |
+|---|---|
+| `POST /v1/orgs/{id}/domains` {name} | Claim a domain → `201 {domain, verification}`. The name is normalized to lowercase; claiming a name another organization already holds is `409 conflict`. |
+| `GET /v1/orgs/{id}/domains` | The organization's claims, oldest first. The verification token is **never** listed — only the creation response carries it. |
+| `POST /v1/orgs/{id}/domains/{domain}/verify` | Resolve the TXT record and mark the claim verified → `200` with the claim. |
+| `DELETE /v1/orgs/{id}/domains/{domain}` | Release the claim → `204`; `404` when this organization holds none. |
+
+**The record to publish** (returned by the creation response as `verification`, `priority` absent):
+
+| Type | Host | Value |
+|---|---|---|
+| TXT | `_pigeon-org.<domain>` | `pigeon-org-verification=<token>` |
+
+The token is 32 OS-random bytes as unpadded base64url, generated **once** at claim time and stored, so the value an admin copies into the zone never changes under them. A dedicated `_pigeon-org` host is used instead of the apex so the proof never mixes with SPF, DMARC or another provider's ownership record.
+
+**Verification semantics:**
+
+- **No record, or a different value** → `422 validation` with `errors[0].code = "unverified"`; the claim stays `verified: false` and the message repeats the exact value to publish.
+- **Resolver failure** (DNS unreachable) → `503 unavailable`. "Could not check" never reads as "checked and fine"; the claim is unchanged, and a retry re-checks.
+- **Already verified** → `200` idempotently, with no DNS lookup.
+- Verification only reads `_pigeon-org.<domain>`; nothing else about the domain (MX, SPF, DKIM) is checked here — those belong to `GET /v1/domains/{id}/dns`.
+
+**Branding precedence in the webmail:** `org_name` (the account's organization) → the host's display name (`GET /v1/instance`, `PIGEON_INSTANCE_NAMES`) → the default `Pigeon Mail` wordmark. A failed `/v1/account/org` lookup leaves the fallback in place: branding is cosmetic and never blocks the workspace.
 
 ## Sender aliases
 

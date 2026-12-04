@@ -8,6 +8,7 @@ use store::SqliteStorage;
 
 use crate::auth::AuthState;
 use crate::db::ApiDb;
+use crate::dns::{HickoryTxtResolver, TxtResolver};
 use crate::rate_limit::{RateLimiter, BURST, SUSTAINED_RPS};
 use crate::wkd::{HttpsFetcher, KeyFetcher};
 
@@ -177,6 +178,11 @@ pub struct AppState {
     /// loopback HTTP server, so one Pigeon instance can discover another's
     /// published key without a CA-signed certificate for `127.0.0.1`.
     pub key_fetcher: Arc<dyn KeyFetcher>,
+    /// How the TXT record of an organization domain is looked up.
+    ///
+    /// Production wires [`HickoryTxtResolver`] (the system resolver); tests
+    /// inject a zone, so verification is proven without reaching real DNS.
+    pub txt_resolver: Arc<dyn TxtResolver>,
 }
 
 impl AppState {
@@ -196,6 +202,7 @@ impl AppState {
             wkd_limiter: Arc::new(RateLimiter::for_wkd()),
             config: Arc::new(config),
             key_fetcher: Arc::new(HttpsFetcher::default()),
+            txt_resolver: Arc::new(HickoryTxtResolver::new()),
         }
     }
 
@@ -203,6 +210,12 @@ impl AppState {
     /// internal mirror).
     pub fn with_key_fetcher(mut self, fetcher: Arc<dyn KeyFetcher>) -> Self {
         self.key_fetcher = fetcher;
+        self
+    }
+
+    /// Replace the TXT resolver (tests; a deployment uses the system resolver).
+    pub fn with_txt_resolver(mut self, resolver: Arc<dyn TxtResolver>) -> Self {
+        self.txt_resolver = resolver;
         self
     }
 

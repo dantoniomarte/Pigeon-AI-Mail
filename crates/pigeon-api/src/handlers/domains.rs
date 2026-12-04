@@ -307,7 +307,11 @@ fn to_view(row: &DomainRow) -> Domain {
 }
 
 /// Validate and normalize a hostname: lowercase, LDH labels, at least two.
-fn validate_hostname(raw: &str) -> Result<String, Problem> {
+///
+/// `pub(crate)` because organization domain claims (`handlers::org_domains`) use
+/// the same rule: one definition of "a domain this server accepts", so a claim can
+/// never be stored under a name the managed-domain surface would refuse.
+pub(crate) fn validate_hostname(raw: &str) -> Result<String, Problem> {
     let name = raw.trim().trim_end_matches('.').to_ascii_lowercase();
     let mut errors = Vec::new();
     if name.is_empty() {

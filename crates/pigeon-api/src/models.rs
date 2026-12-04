@@ -1535,6 +1535,26 @@ pub struct SessionIssued {
     pub session_id: String,
     /// ISO 8601 expiry of the session (and of the cookie).
     pub expires_at: String,
+    /// Name of the organization the account belongs to, or `null` for a personal
+    /// workspace.
+    ///
+    /// Carried in the login answer so the webmail can brand itself with the
+    /// tenant's name without a second round trip. Explicit `null` (not an absent
+    /// key): "this account belongs to no organization" is an answer, and a client
+    /// that had to guess between absent and null would get it wrong.
+    pub org_name: Option<String>,
+}
+
+/// `GET /v1/account/org` response: the organization the caller belongs to.
+///
+/// Both fields are `null` for a personal workspace (`org_id IS NULL`), which is
+/// the normal state of a single-account deployment — not an error.
+#[derive(Debug, Clone, Serialize)]
+pub struct AccountOrg {
+    /// Organization id, or `null` when the account belongs to none.
+    pub org_id: Option<i64>,
+    /// Organization name, or `null` when the account belongs to none.
+    pub org_name: Option<String>,
 }
 
 /// `POST /v1/account/2fa/enroll` response: provisioning data.
@@ -1673,6 +1693,38 @@ pub struct OrgMemberCreated {
     /// Shown exactly once. Logging in with it in `code` (or redeeming it at
     /// `POST /v1/invitations/accept`) burns it; only its Argon2id hash is stored.
     pub bootstrap_token: String,
+}
+
+/// `OrgDomainCreate` — the domain an organization claims.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OrgDomainCreate {
+    /// Fully qualified domain name; normalized to lowercase on write.
+    pub name: String,
+}
+
+/// `OrgDomain` — one domain claimed by an organization.
+///
+/// The verification token is **not** part of this view: it exists only in the
+/// creation response ([`OrgDomainCreated`]), where it is the value to publish.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgDomainView {
+    pub id: i64,
+    pub org_id: i64,
+    /// Lowercase FQDN.
+    pub name: String,
+    /// True once the TXT record was found in DNS.
+    pub verified: bool,
+    pub created_at: String,
+}
+
+/// `OrgDomainCreated` — the claim plus the DNS record that proves it.
+#[derive(Debug, Clone, Serialize)]
+pub struct OrgDomainCreated {
+    pub domain: OrgDomainView,
+    /// The single TXT record to publish; verification reads exactly this host and
+    /// value.
+    pub verification: DnsRecord,
 }
 
 /// `Invitation` — one invitation to join an organization.

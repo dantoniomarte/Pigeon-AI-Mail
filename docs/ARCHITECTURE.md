@@ -82,6 +82,19 @@ on an exponential 1 min → 6 h ladder (ten retries) and dropping any other
 cannot delay or fail a message; pending retries live in memory and are lost on
 restart (`docs/API.md`).
 
+## Tenancy
+
+Tenancy is **domain ownership**, not a per-hostname login gate. An organization
+claims the domains it owns (`org_domains`, one row per domain, unique across
+organizations) and proves the claim by publishing one TXT record
+(`_pigeon-org.<domain>` → `pigeon-org-verification=<token>`, resolved through
+`pigeon-api/src/dns.rs`). The login answer carries the account's organization
+(`org_name`) and `GET /v1/account/org` rehydrates it for a restored session, so
+the webmail brands itself with the tenant's name. The hostname a browser used
+stays **branding-only**: serving several webmail hostnames from one instance does
+not change who may log in — that is decided by the mailbox's own credentials and
+its organization's claims.
+
 ## Security layers
 
 Pigeon applies three independent layers, documented in
