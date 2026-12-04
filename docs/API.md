@@ -349,7 +349,7 @@ The token is 32 OS-random bytes as unpadded base64url, generated **once** at cla
 **Verification semantics:**
 
 - **No record, or a different value** → `422 validation` with `errors[0].code = "unverified"`; the claim stays `verified: false` and the message repeats the exact value to publish.
-- **Resolver failure** (DNS unreachable) → `503 unavailable`. "Could not check" never reads as "checked and fine"; the claim is unchanged, and a retry re-checks.
+- **Resolver failure** (DNS unreachable) → `503 unavailable`. "Could not check" never reads as "checked and fine"; the claim is unchanged, and a retry re-checks. The retry is effective immediately: the resolver keeps no negative cache, so a record published after a failed check is found on the next verify (no wait for a TTL to expire).
 - **Already verified** → `200` idempotently, with no DNS lookup.
 - Verification only reads `_pigeon-org.<domain>`; nothing else about the domain (MX, SPF, DKIM) is checked here — those belong to `GET /v1/domains/{id}/dns`.
 

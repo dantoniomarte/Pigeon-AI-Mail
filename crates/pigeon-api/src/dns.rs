@@ -99,6 +99,19 @@ impl HickoryTxtResolver {
                     "cannot read the system resolver configuration: {error}"
                 ))
             })?
+            .with_options({
+                // A claim that was just published must verify on the immediate
+                // retry: hickory's negative cache would otherwise serve the
+                // earlier "no records" answer until the SOA-controlled negative
+                // TTL expires, and the admin would keep seeing 422 for a record
+                // that is already live (review advisory R4-001). The claim state
+                // was never at risk — this is about the documented retry being
+                // effective now rather than minutes later.
+                let mut options = hickory_resolver::config::ResolverOpts::default();
+                options.negative_min_ttl = Some(std::time::Duration::ZERO);
+                options.negative_max_ttl = Some(std::time::Duration::ZERO);
+                options
+            })
             .build();
         // Another request may have won the race; either value is a working client.
         let _ = self.resolver.set(built);
