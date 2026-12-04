@@ -2948,17 +2948,73 @@ async fn login_carries_the_organization_and_the_account_org_endpoint_rehydrates_
     );
     assert!(none.body["org_name"].is_null());
 
-    // Losing the organization (an admin moves the member out) is visible at once.
+    // Joining an organization is visible at once, and losing it (an admin moves
+    // the member out) too — both through the joined lookup, with a real join
+    // (invitation accepted with the member's own credential). The previous
+    // version of this block "lost" an account that had never joined, so it
+    // passed no matter how the endpoint resolved membership (review advisory
+    // R2-005).
+    let invited = app
+        .post(
+            &format!("/v1/orgs/{org_id}/invitations"),
+            Some(&app.full_key),
+            json!({"email": "solo@example.net"}),
+        )
+        .await;
+    assert_eq!(invited.status, StatusCode::CREATED, "{:?}", invited.body);
+    let invitation_token = invited.body["token"].as_str().expect("token").to_string();
+    let joined = app
+        .post(
+            "/v1/invitations/accept",
+            Some(&solo_key),
+            json!({"token": invitation_token}),
+        )
+        .await;
+    assert_eq!(joined.status, StatusCode::OK, "{:?}", joined.body);
+    let member = app.get("/v1/account/org", Some(&solo_key)).await;
+    assert_eq!(member.status, StatusCode::OK, "{:?}", member.body);
+    assert_eq!(member.body["org_id"], org_id);
+    assert_eq!(member.body["org_name"], "test-org");
+
+    // An admin moves the member out. The product has no member-removal endpoint
+    // yet (PATCH only changes role/display name), so the loss is exercised at
+    // the store boundary the operator tooling uses — after a real join through
+    // the invitation API above. When a removal route lands, switch this poke to
+    // that route (issue: review advisory R2-005).
     app.state
         .store
         .set_account_org(solo_id, None, pigeon_core::types::OrgRole::Member)
-        .expect("still a personal workspace");
-    let still_none = app.get("/v1/account/org", Some(&solo_key)).await;
-    assert!(still_none.body["org_id"].is_null());
+        .expect("member moved out");
+    let still_member = app.get("/v1/account/org", Some(&solo_key)).await;
+    assert_eq!(
+        still_member.status,
+        StatusCode::OK,
+        "{:?}",
+        still_member.body
+    );
+    assert!(still_member.body["org_id"].is_null());
+    assert!(still_member.body["org_name"].is_null());
 
     // The endpoint is account-scoped: no credential, no answer.
     let anonymous = app.get("/v1/account/org", None).await;
     anonymous.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+#[tokio::test]
+async fn account_org_answers_a_read_scope_key() {
+    // Issue #8 (review advisory R3-004): docs/API.md and openapi.yaml advertise
+    // the endpoint for read-scope API keys too, so that grant is pinned here —
+    // not just full-scope keys and session cookies.
+    let app = TestApp::new();
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let read_key = app.key_with(&[ApiKeyScope::Read], false);
+    let org = app.get("/v1/account/org", Some(&read_key)).await;
+    assert_eq!(org.status, StatusCode::OK, "{:?}", org.body);
+    assert_eq!(org.body["org_name"], "test-org");
 }
 
 #[tokio::test]

@@ -139,11 +139,36 @@ impl TxtResolver for HickoryTxtResolver {
                     })
                     .collect()),
                 // "Not published" and NXDOMAIN are answers, not failures.
-                Err(error) if error.is_no_records_found() || error.is_nx_domain() => Ok(Vec::new()),
+                Err(error) if !is_dns_outage(&error) => Ok(Vec::new()),
                 Err(error) => Err(DnsError::new(format!(
                     "TXT lookup of {name} failed: {error}"
                 ))),
             }
         })
+    }
+}
+
+/// `true` when the lookup failure means "the resolver could not answer" — an
+/// outage that the verify handler turns into a `503`. "The name exists but has
+/// no TXT records" and NXDOMAIN are answers (the claim is simply unverified)
+/// and map to an empty record list instead.
+fn is_dns_outage(error: &hickory_resolver::ResolveError) -> bool {
+    !(error.is_no_records_found() || error.is_nx_domain())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resolver_that_cannot_answer_is_an_outage() {
+        // The outage direction of the classification: anything that is not an
+        // "answer" maps to DnsError and the verify handler answers 503. The
+        // answer direction (no-records / NXDOMAIN) is pinned end-to-end by the
+        // integration tests and the published-record flow.
+        let error = hickory_resolver::ResolveError::from(
+            hickory_resolver::ResolveErrorKind::Message("simulated: nameservers unreachable"),
+        );
+        assert!(is_dns_outage(&error));
     }
 }
