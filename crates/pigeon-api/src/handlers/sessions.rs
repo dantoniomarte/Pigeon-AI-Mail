@@ -74,6 +74,32 @@ use crate::problem::{internal, unauthorized, validation, FieldError, Problem, Pr
 use crate::session::{self, IssuedSession};
 use crate::state::AppState;
 
+/// The one `403 mfa-required` challenge document, byte-identical for every
+/// address — known or not. Uniformity is the feature: a body that differs
+/// between "unknown address" and "existing account" is an existence oracle
+/// (OWASP Authentication Cheat Sheet).
+const MFA_REQUIRED_DETAIL: &str = "this account requires a second factor: resend the TOTP code, a \
+                                   recovery code, or the invitation/bootstrap token in `code`";
+
+/// The one `401` rejection document for a code that matches nothing — same for
+/// a wrong TOTP step, a burned or foreign recovery code, a spent invitation
+/// token, and an address that does not exist. It keeps the word "replay" so
+/// the replay test stays pinned, and it never says which kind of failure
+/// happened, for the same oracle reason.
+const SECOND_FACTOR_REJECTED_DETAIL: &str =
+    "the code was not accepted (wrong code, expired step, a \
+                                             replay of a code that was already used, or a code \
+                                             that matches nothing)";
+
+/// Build the shared code-less challenge problem.
+fn mfa_required_challenge() -> Problem {
+    Problem::new(
+        StatusCode::FORBIDDEN,
+        ProblemType::MfaRequired,
+        MFA_REQUIRED_DETAIL,
+    )
+}
+
 /// `POST /v1/auth/login` — identify the account, check 2FA, issue a session.
 pub async fn login(
     State(state): State<AppState>,
@@ -150,9 +176,17 @@ fn login_blocking(
         .get_account_by_email(&email.normalized())
         .map_err(Problem::from)?
     else {
-        // The same problem document an existing account would produce for a bad
-        // code: the login form must not become an account-existence oracle.
-        return Err(unauthorized("no account matches that address and code"));
+        // Uniform, existence-blind responses: an unknown address gets exactly
+        // the documents an existing one gets — the `403 mfa-required` challenge
+        // without a code, the `401` rejection with one — so status, type and
+        // body can never reveal whether the address exists. The dummy work in
+        // `equalize_second_factor_work` keeps the unknown path from also being
+        // the measurably fast path.
+        if let Some(code) = code {
+            session::equalize_second_factor_work(code);
+            return Err(unauthorized(SECOND_FACTOR_REJECTED_DETAIL));
+        }
+        return Err(mfa_required_challenge());
     };
 
     let enrollment = state
@@ -162,18 +196,10 @@ fn login_blocking(
     match enrollment.filter(|enrollment| enrollment.confirmed) {
         Some(enrollment) => {
             let Some(code) = code else {
-                return Err(Problem::new(
-                    StatusCode::FORBIDDEN,
-                    ProblemType::MfaRequired,
-                    "this account requires a second factor: resend the TOTP code, a recovery \
-                     code, or the invitation/bootstrap token in `code`",
-                ));
+                return Err(mfa_required_challenge());
             };
             if !session::consume_second_factor(state, account_id, &enrollment, code)? {
-                return Err(unauthorized(
-                    "the second factor was not accepted (wrong code, expired step, or a replay of a \
-                     code that was already used)",
-                ));
+                return Err(unauthorized(SECOND_FACTOR_REJECTED_DETAIL));
             }
         }
         None => {
@@ -181,18 +207,10 @@ fn login_blocking(
             // alone must never issue a session (owner security review: the
             // email-only shortcut let anyone knowing the address log in).
             let Some(code) = code else {
-                return Err(Problem::new(
-                    StatusCode::FORBIDDEN,
-                    ProblemType::MfaRequired,
-                    "this account requires a second factor: resend the TOTP code, a recovery \
-                     code, or the invitation/bootstrap token in `code`",
-                ));
+                return Err(mfa_required_challenge());
             };
             if !session::consume_bootstrap_token(state, account_id, &email.normalized(), code)? {
-                return Err(unauthorized(
-                    "no pending invitation or bootstrap token matches that code for this \
-                     address",
-                ));
+                return Err(unauthorized(SECOND_FACTOR_REJECTED_DETAIL));
             }
         }
     }

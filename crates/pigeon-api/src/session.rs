@@ -27,6 +27,7 @@
 //! reason — the hash is removed from the list when it matches.
 
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::OnceLock;
 
 use axum::http::{header, HeaderMap};
 use base64::Engine;
@@ -386,6 +387,33 @@ pub fn consume_second_factor(
     Ok(false)
 }
 
+/// Burn comparable second-factor work for an address that does not exist, so
+/// the uniform rejection is not also the measurably fast one.
+///
+/// The goal is response uniformity, not perfect timing equality: a TOTP-shaped
+/// code pays one HMAC verification against a constant dummy secret, a
+/// recovery-shaped code pays one Argon2id comparison against a constant dummy
+/// hash — the same primitives the real paths run. Deeper channels remain (a
+/// recovery check compares up to ten hashes, an invitation check is one DB
+/// read); they are a documented residual, and the per-account/per-address
+/// login budgets cap the samples any observer can collect.
+pub fn equalize_second_factor_work(code: &str) {
+    if is_totp_code(code) {
+        let secret = [0x5eu8; 20];
+        if let Ok(totp) = Totp::try_new(&secret) {
+            let now = time::now_unix().max(0) as u64;
+            let _ = totp.verify(code, now, TOTP_WINDOW);
+        }
+        return;
+    }
+    static DUMMY_HASH: OnceLock<String> = OnceLock::new();
+    let dummy = DUMMY_HASH
+        .get_or_init(|| hash_token("pigeon:uniform-login:dummy-recovery").unwrap_or_default());
+    if !dummy.is_empty() {
+        token_matches(code, dummy);
+    }
+}
+
 /// Percent-encode a URI component (RFC 3986 unreserved characters pass through).
 /// `url`-crate semantics for the tiny alphabet an `otpauth://` label needs.
 fn encode_component(value: &str) -> String {
@@ -550,6 +578,16 @@ mod tests {
         );
         // A `+` in the address must not survive as a space in a QR decoder.
         assert!(otpauth_uri("a+b@example.com", &secret).contains("a%2Bb%40example.com"));
+    }
+
+    #[test]
+    fn uniform_login_work_is_burned_for_every_code_shape() {
+        // The dummy work must accept any shape an attacker may send and never
+        // panic: TOTP-shaped pays an HMAC, anything else pays one Argon2id.
+        equalize_second_factor_work("123456");
+        equalize_second_factor_work("12345678");
+        equalize_second_factor_work("aaaaaaaaaaaaaaaaaaaa");
+        equalize_second_factor_work("");
     }
 
     #[test]

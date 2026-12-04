@@ -2889,9 +2889,12 @@ async fn login_issues_a_session_cookie_that_authenticates_full_scope_routes() {
     let after = app.get_with_session("/v1/account/keys", &cookie).await;
     after.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
 
-    // An unknown address and a malformed one are different problems.
+    // An unknown address gets the same code-less challenge an existing one
+    // gets (`403 mfa-required`): the login must not reveal whether the address
+    // exists. A malformed address is a different problem — `422` validation,
+    // which says nothing about existence.
     let unknown = app.login(json!({"email": "nobody@example.com"})).await;
-    unknown.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    unknown.assert_problem(StatusCode::FORBIDDEN, "mfa-required");
     let malformed = app.login(json!({"email": "not-an-address"})).await;
     malformed.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
     assert_eq!(malformed.body["errors"][0]["field"], "email");
@@ -2901,7 +2904,12 @@ async fn login_issues_a_session_cookie_that_authenticates_full_scope_routes() {
 async fn repeated_login_failures_are_rate_limited() {
     let app = TestApp::new();
     for attempt in 0..5 {
-        let failed = app.login(json!({"email": "nobody@example.com"})).await;
+        // A rejected code charges both budgets; the code-less challenge would
+        // be exempt from the account bucket by design (it is the documented
+        // first step of a login, not a guessed credential).
+        let failed = app
+            .login(json!({"email": "nobody@example.com", "code": "000000"}))
+            .await;
         assert_eq!(
             failed.status,
             StatusCode::UNAUTHORIZED,
@@ -3122,6 +3130,55 @@ async fn bootstrap_token_burns_on_login_and_replay_is_rejected() {
         .login(json!({"email": "owner@example.com", "code": &token}))
         .await;
     replay.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+}
+
+#[tokio::test]
+async fn login_never_reveals_whether_the_address_exists() {
+    // An address the instance has never heard of must be indistinguishable,
+    // status for status and byte for byte, from one that exists: the login is
+    // not an account-existence oracle (OWASP Authentication Cheat Sheet).
+    let app = TestApp::new();
+
+    // Code-less: both addresses get the same `403 mfa-required` challenge.
+    let unknown = app.login(json!({"email": "ghost@example.com"})).await;
+    let existing = app.login(json!({"email": "owner@example.com"})).await;
+    unknown.assert_problem(StatusCode::FORBIDDEN, "mfa-required");
+    existing.assert_problem(StatusCode::FORBIDDEN, "mfa-required");
+    assert_eq!(unknown.body, existing.body, "identical challenge documents");
+
+    // A TOTP-shaped code that matches nothing: the same `401` document for both.
+    let unknown_code = app
+        .login(json!({"email": "ghost@example.com", "code": "000000"}))
+        .await;
+    let existing_code = app
+        .login(json!({"email": "owner@example.com", "code": "000000"}))
+        .await;
+    unknown_code.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    existing_code.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    assert_eq!(
+        unknown_code.body, existing_code.body,
+        "identical rejection documents"
+    );
+
+    // A recovery-code-shaped code behaves the same on both addresses.
+    let unknown_recovery = app
+        .login(json!({
+            "email": "ghost@example.com",
+            "code": "aaaaaaaaaaaaaaaaaaaa"
+        }))
+        .await;
+    let existing_recovery = app
+        .login(json!({
+            "email": "owner@example.com",
+            "code": "aaaaaaaaaaaaaaaaaaaa"
+        }))
+        .await;
+    unknown_recovery.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    existing_recovery.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    assert_eq!(
+        unknown_recovery.body, existing_recovery.body,
+        "identical rejection documents"
+    );
 }
 
 #[tokio::test]
@@ -5524,7 +5581,9 @@ fn trusting_loopback() -> ApiConfig {
 async fn a_trusted_proxy_gives_every_forwarded_client_its_own_login_budget() {
     let app = TestApp::with_config(trusting_loopback());
 
-    // Drain client A's address ceiling from behind the proxy.
+    // Drain client A's address ceiling from behind the proxy. The code-less
+    // challenge is the right probe here: it is exempt from the account budget
+    // but still costs the *address* bucket — exactly the property under test.
     for attempt in 0..MAX_LOGIN_FAILURES_PER_ADDRESS {
         let failed = app
             .login_from(
@@ -5535,7 +5594,7 @@ async fn a_trusted_proxy_gives_every_forwarded_client_its_own_login_budget() {
             .await;
         assert_eq!(
             failed.status,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             "attempt {attempt}: {:?}",
             failed.body
         );
@@ -5561,7 +5620,7 @@ async fn a_trusted_proxy_gives_every_forwarded_client_its_own_login_budget() {
         .await;
     assert_eq!(
         other.status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "a second client behind the same proxy keeps its own budget: {:?}",
         other.body
     );
@@ -5577,7 +5636,7 @@ async fn a_trusted_proxy_gives_every_forwarded_client_its_own_login_budget() {
         .await;
     assert_eq!(
         chained.status,
-        StatusCode::UNAUTHORIZED,
+        StatusCode::FORBIDDEN,
         "the trusted hop is skipped, so this is a third bucket: {:?}",
         chained.body
     );
@@ -5587,6 +5646,9 @@ async fn a_trusted_proxy_gives_every_forwarded_client_its_own_login_budget() {
 async fn an_untrusted_peer_cannot_spoof_its_address_with_x_forwarded_for() {
     // No `PIGEON_TRUSTED_PROXIES`: today's behavior, and the safe default.
     let app = TestApp::new();
+    // The code-less challenge is the right probe: it is exempt from the
+    // account budget but still costs the *peer address* bucket, which is what
+    // forged X-Forwarded-For headers must not refresh.
     for attempt in 0..MAX_LOGIN_FAILURES_PER_ADDRESS {
         let failed = app
             .login_from(
@@ -5597,7 +5659,7 @@ async fn an_untrusted_peer_cannot_spoof_its_address_with_x_forwarded_for() {
             .await;
         assert_eq!(
             failed.status,
-            StatusCode::UNAUTHORIZED,
+            StatusCode::FORBIDDEN,
             "attempt {attempt}: {:?}",
             failed.body
         );
@@ -5617,9 +5679,16 @@ async fn an_untrusted_peer_cannot_spoof_its_address_with_x_forwarded_for() {
 #[tokio::test]
 async fn login_failures_are_budgeted_per_account_not_only_per_address() {
     let app = TestApp::new();
+    // A rejected *code* is what charges the account bucket: the code-less
+    // challenge is exempt from it by design, so the probe must carry a code
+    // that matches nothing.
     for attempt in 0..5 {
         let failed = app
-            .login_from(TEST_PEER, None, json!({ "email": "a@example.org" }))
+            .login_from(
+                TEST_PEER,
+                None,
+                json!({ "email": "a@example.org", "code": "000000" }),
+            )
             .await;
         assert_eq!(
             failed.status,
@@ -5637,7 +5706,11 @@ async fn login_failures_are_budgeted_per_account_not_only_per_address() {
     // ...while another account from the very same address still gets an answer:
     // one user's typos must not lock everybody else out.
     let other = app
-        .login_from(TEST_PEER, None, json!({ "email": "b@example.org" }))
+        .login_from(
+            TEST_PEER,
+            None,
+            json!({ "email": "b@example.org", "code": "000000" }),
+        )
         .await;
     assert_eq!(
         other.status,
