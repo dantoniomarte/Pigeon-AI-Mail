@@ -21,6 +21,11 @@ if [ "$LOCAL" = "$REMOTE" ]; then exit 0; fi
 
 echo "$(date -Is) deploying ${LOCAL:0:7} -> ${REMOTE:0:7}" >> "$LOG"
 git reset --hard "origin/$BRANCH" >>"$LOG" 2>&1
-docker build --network host -t pigeon-mail:local . >>"$LOG" 2>&1
+# The webmail bundle lives in a separate Dockerfile target: the default
+# target is binary-only (see docs/DEPLOY.md "The optional webmail bundle").
+# A host serving the webmail UI must build the pigeon-webmail target with
+# WITH_WEBMAIL=1, or `/` answers 404 with the API routes still alive.
+docker build --network host --target pigeon-webmail --build-arg WITH_WEBMAIL=1 \
+  -t pigeon-mail:local . >>"$LOG" 2>&1
 /opt/pigeon/recreate.sh >>"$LOG" 2>&1
 echo "$(date -Is) deployed $(git rev-parse --short HEAD)" >> "$LOG"

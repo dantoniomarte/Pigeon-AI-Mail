@@ -520,3 +520,8 @@ With the timer in place the deploy flow is: merge to `main` (Gitea or GitHub) �
 within 2 minutes the host rebuilds and recreates the container → verify with
 `curl https://<webmail-host>/v1/instance` and a login probe. `tail
 /opt/pigeon/deploy.log` shows what the timer did and when.
+
+> **Timer note:** `scripts/deploy-pull.sh` builds the `pigeon-webmail` target
+> with `WITH_WEBMAIL=1` — the same two variables the compose flow needs. A
+> binary-only build answers `404` on `/` with the API routes still alive; that
+> asymmetry is how you notice a build that skipped the webmail stage.
