@@ -3632,13 +3632,22 @@ fn org_domains_are_claimed_verified_listed_and_deleted() {
 
     // Verification is org-scoped: another organization cannot verify a claim it
     // does not own, and the miss is reported instead of silently doing nothing.
+    // The write is also token-guarded: the caller must pass the token its lookup
+    // returned (see verifying_a_claim_requires_the_token_that_was_looked_up).
     assert!(matches!(
-        fixture.storage.mark_org_domain_verified(other, "acme.com"),
+        fixture
+            .storage
+            .mark_org_domain_verified(other, "acme.com", "whatever"),
         Err(StoreError::NotFound)
     ));
+    let claim = fixture
+        .storage
+        .get_org_domain("ACME.com")
+        .expect("lookup")
+        .expect("claimed");
     fixture
         .storage
-        .mark_org_domain_verified(acme, "ACME.com")
+        .mark_org_domain_verified(acme, "ACME.com", &claim.verification_token)
         .expect("verify");
     assert!(
         fixture
@@ -4923,4 +4932,105 @@ fn a_sealed_private_key_roundtrips_through_the_database() {
         open_content(&opened_key, &stored[4 + wrapped_len..], b"pgp:2").is_err(),
         "the AAD binds the key to its account"
     );
+}
+
+#[test]
+fn verifying_a_claim_requires_the_token_that_was_looked_up() {
+    // Review advisories R3-001 / R4-002: the write that records the verdict is
+    // conditional on the token the lookup returned, so a claim deleted and
+    // re-created while DNS was being checked is never marked verified.
+    let fixture = fixture();
+    let acme = fixture.storage.create_org("Acme").expect("org");
+    let first = fixture
+        .storage
+        .create_org_domain(acme, "acme.com")
+        .expect("claim");
+
+    // A token that is not the one the lookup returned writes nothing.
+    let written = fixture
+        .storage
+        .mark_org_domain_verified(acme, "acme.com", "a-token-that-never-was")
+        .expect("cas verdict");
+    assert!(!written, "a foreign token never verifies a claim");
+    let row = fixture
+        .storage
+        .get_org_domain("acme.com")
+        .expect("lookup")
+        .expect("claim");
+    assert!(!row.verified, "the claim stays unverified");
+
+    // The token the caller actually looked up is the only key that verifies.
+    let written = fixture
+        .storage
+        .mark_org_domain_verified(acme, "acme.com", &first.verification_token)
+        .expect("cas verdict");
+    assert!(written, "the looked-up token verifies the claim");
+    let row = fixture
+        .storage
+        .get_org_domain("acme.com")
+        .expect("lookup")
+        .expect("claim");
+    assert!(row.verified);
+
+    // A re-created claim (fresh token) is not verifiable with the old proof.
+    fixture
+        .storage
+        .delete_org_domain(acme, "acme.com")
+        .expect("release");
+    let second = fixture
+        .storage
+        .create_org_domain(acme, "acme.com")
+        .expect("re-claim");
+    let written = fixture
+        .storage
+        .mark_org_domain_verified(acme, "acme.com", &first.verification_token)
+        .expect("cas verdict");
+    assert!(!written, "the previous claim's token verifies nothing");
+    let row = fixture
+        .storage
+        .get_org_domain("acme.com")
+        .expect("lookup")
+        .expect("claim");
+    assert!(!row.verified);
+    assert_ne!(
+        first.verification_token, second.verification_token,
+        "a re-created claim carries a fresh token"
+    );
+}
+
+#[test]
+fn the_account_org_name_lookup_answers_in_one_query() {
+    // Review advisory R3-002: membership and name resolve together, so a
+    // concurrent organization deletion cannot split the answer.
+    let fixture = fixture();
+    let acme = fixture.storage.create_org("Acme").expect("org");
+    let account = fixture
+        .storage
+        .create_account(&addr("member@example.com"))
+        .expect("account");
+
+    // A personal workspace answers None, not an error.
+    let org = fixture
+        .storage
+        .get_account_org_name(account)
+        .expect("lookup");
+    assert!(org.is_none(), "no membership: {org:?}");
+
+    fixture
+        .storage
+        .set_account_org(account, Some(acme), OrgRole::Member)
+        .expect("join");
+    let (org_id, name) = fixture
+        .storage
+        .get_account_org_name(account)
+        .expect("lookup")
+        .expect("member of Acme");
+    assert_eq!(org_id, acme);
+    assert_eq!(name, "Acme");
+
+    // An unknown account is NotFound, never a silent None.
+    assert!(matches!(
+        fixture.storage.get_account_org_name(999_999),
+        Err(StoreError::NotFound)
+    ));
 }

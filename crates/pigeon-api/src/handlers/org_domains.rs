@@ -49,6 +49,11 @@ pub const ORG_VERIFICATION_LABEL: &str = "_pigeon-org";
 /// unambiguous.
 pub const ORG_VERIFICATION_PREFIX: &str = "pigeon-org-verification=";
 
+/// Application-level bound on one verification lookup: a stale resolver
+/// configuration answers `503` in seconds instead of staying open for the
+/// resolver's full retry ladder (review advisory R4-003).
+const DNS_LOOKUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
 /// `POST /v1/orgs/{id}/domains` — claim a domain (admin+).
 pub async fn create_org_domain(
     State(state): State<AppState>,
@@ -159,9 +164,10 @@ pub async fn verify_org_domain(
 
     let expected = format!("{ORG_VERIFICATION_PREFIX}{}", row.verification_token);
     let host = txt_host(&row.name);
-    let records = match state.txt_resolver.txt(&host).await {
-        Ok(records) => records,
-        Err(error) => {
+    let lookup = state.txt_resolver.txt(&host);
+    let records = match tokio::time::timeout(DNS_LOOKUP_TIMEOUT, lookup).await {
+        Ok(Ok(records)) => records,
+        Ok(Err(error)) => {
             // "Could not check" is never "checked and fine".
             tracing::warn!(%error, host, "organization domain verification lookup failed");
             return Problem::new(
@@ -170,6 +176,18 @@ pub async fn verify_org_domain(
                 format!(
                     "the TXT record of {host} could not be looked up right now: {error}. The claim \
                      is unchanged; retry once DNS answers"
+                ),
+            )
+            .into_response();
+        }
+        Err(_) => {
+            tracing::warn!(host, "organization domain verification lookup timed out");
+            return Problem::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                ProblemType::Unavailable,
+                format!(
+                    "the TXT record of {host} could not be looked up in time. The claim is \
+                     unchanged; retry once DNS answers"
                 ),
             )
             .into_response();
@@ -189,14 +207,38 @@ pub async fn verify_org_domain(
 
     let org_id = row.org_id;
     let name = row.name.clone();
+    let token = row.verification_token.clone();
     let written = {
         let state = state.clone();
         let name = name.clone();
         blocking(move || {
-            state
+            // Compare-and-swap on the token the lookup read: a claim deleted and
+            // re-created while DNS was being checked carries a different,
+            // never-published token, and that race must not mark it verified
+            // (review advisories R3-001 / R4-002).
+            if !state
                 .store
-                .mark_org_domain_verified(org_id, &name)
-                .map_err(Problem::from)?;
+                .mark_org_domain_verified(org_id, &name, &token)
+                .map_err(Problem::from)?
+            {
+                return match state.store.get_org_domain(&name).map_err(Problem::from)? {
+                    // Gone: answer like a claim that never existed.
+                    None => Err(not_found(format!(
+                        "organization {org_id} holds no claim on {name}"
+                    ))),
+                    // Re-created with a fresh token: the proof just found in DNS
+                    // belongs to the previous claim, and nothing was written.
+                    Some(_) => Err(Problem::new(
+                        StatusCode::CONFLICT,
+                        ProblemType::Conflict,
+                        format!(
+                            "the claim on {name} changed while its TXT record was being checked: \
+                             the verdict was not recorded; check the current verification record \
+                             and retry"
+                        ),
+                    )),
+                };
+            }
             state
                 .store
                 .get_org_domain(&name)
@@ -274,7 +316,9 @@ fn to_view(row: &OrgDomainRow) -> OrgDomainView {
         org_id: row.org_id,
         name: row.name.clone(),
         verified: row.verified,
-        created_at: row.created_at.clone(),
+        // openapi declares `format: date-time`; the row stores SQLite's
+        // `YYYY-MM-DD HH:MM:SS` (review advisory R2-001).
+        created_at: crate::time::iso_from_sqlite(&row.created_at),
     }
 }
 
@@ -309,5 +353,15 @@ mod tests {
         assert!(!json.contains("token"), "{json}");
         assert_eq!(view.name, "acme.com");
         assert!(!view.verified);
+    }
+
+    #[test]
+    fn the_view_carries_created_at_as_iso_8601() {
+        let view = to_view(&row());
+        assert_eq!(
+            view.created_at, "2026-01-01T00:00:00Z",
+            "openapi declares date-time; the raw SQLite form leaked: {}",
+            view.created_at
+        );
     }
 }

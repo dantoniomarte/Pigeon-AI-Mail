@@ -200,16 +200,15 @@ pub fn issue(state: &AppState, account_id: i64) -> Result<IssuedSession, Problem
 /// "personal organization": the webmail falls back to the instance branding, and
 /// a made-up name would be a tenant the account does not have.
 pub fn organization_name(state: &AppState, account_id: i64) -> Result<Option<String>, Problem> {
-    let (org_id, _) = state
+    // One joined lookup: a concurrent organization deletion can no longer split
+    // an answer that succeeded at the baseline (review advisory R3-002), and
+    // `get_account_org_name` is the single tenant-resolution seam shared by the
+    // login and `GET /v1/account/org`.
+    Ok(state
         .store
-        .get_account_membership(account_id)
-        .map_err(Problem::from)?;
-    match org_id {
-        Some(org_id) => Ok(Some(
-            state.store.get_org(org_id).map_err(Problem::from)?.name,
-        )),
-        None => Ok(None),
-    }
+        .get_account_org_name(account_id)
+        .map_err(Problem::from)?
+        .map(|(_, name)| name))
 }
 
 /// Redeem a bootstrap/invitation token for `account_id`, burning it.

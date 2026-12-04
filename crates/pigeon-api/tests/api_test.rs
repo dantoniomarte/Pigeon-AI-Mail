@@ -3854,6 +3854,20 @@ impl TxtResolver for NoTxt {
     }
 }
 
+/// A resolver that never answers within any sane bound: the verification
+/// endpoint must cut it off with its application-level timeout and answer a
+/// fast `503`, never hang (review advisory R4-003).
+struct SlowTxt;
+
+impl TxtResolver for SlowTxt {
+    fn txt<'a>(&'a self, _name: &'a str) -> TxtFuture<'a> {
+        Box::pin(async {
+            tokio::time::sleep(std::time::Duration::from_secs(120)).await;
+            Ok(Vec::new())
+        })
+    }
+}
+
 impl TestApp {
     /// The organization an account belongs to (the membership every org route is
     /// scoped by).
@@ -4123,6 +4137,31 @@ async fn a_resolver_failure_is_a_503_and_never_verifies_a_claim() {
         listing.body[0]["verified"], false,
         "a resolver outage must never read as proof: {}",
         listing.body
+    );
+}
+
+#[tokio::test]
+async fn a_verification_lookup_that_never_answers_is_a_fast_503() {
+    // Review advisory R4-003: the lookup is bounded by an application-level
+    // timeout — an unreachable resolver answers `503` in seconds, not after the
+    // resolver's full retry ladder.
+    let started = std::time::Instant::now();
+    let app = TestApp::with_txt(ApiConfig::default(), Arc::new(SlowTxt));
+    let org_id = app.create_org(&app.full_key, "Acme").await;
+    app.claim_domain(org_id, &app.full_key, "acme.com").await;
+
+    let failed = app
+        .post(
+            &format!("/v1/orgs/{org_id}/domains/acme.com/verify"),
+            Some(&app.full_key),
+            json!({}),
+        )
+        .await;
+    failed.assert_problem(StatusCode::SERVICE_UNAVAILABLE, "unavailable");
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(30),
+        "the application timeout must cut the lookup, not wait out the resolver: {:?}",
+        started.elapsed()
     );
 }
 

@@ -185,14 +185,16 @@ pub async fn get_account_org(
     Extension(context): Extension<ApiKeyContext>,
 ) -> Response {
     let result = blocking(move || {
-        let (org_id, _) = state
+        // The same joined lookup the login uses — one tenant-resolution seam,
+        // so membership and name move together or not at all (review advisory
+        // R3-002).
+        let org = state
             .store
-            .get_account_membership(context.account_id)
+            .get_account_org_name(context.account_id)
             .map_err(Problem::from)?;
-        let org_name = match org_id {
-            Some(org_id) => Some(state.store.get_org(org_id).map_err(Problem::from)?.name),
-            None => None,
-        };
+        let (org_id, org_name) = org
+            .map(|(id, name)| (Some(id), Some(name)))
+            .unwrap_or((None, None));
         Ok(AccountOrg { org_id, org_name })
     })
     .await;

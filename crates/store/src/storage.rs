@@ -966,6 +966,16 @@ pub trait Storage {
     /// missing account for an unprivileged one.
     fn get_account_membership(&self, account_id: i64) -> Result<(Option<i64>, OrgRole)>;
 
+    /// The organization `account_id` belongs to with its name, in one query.
+    ///
+    /// `None` is the personal workspace; [`StoreError::NotFound`] when the
+    /// account does not exist. One joined SELECT instead of a
+    /// membership-then-org pair: a concurrent organization deletion can no
+    /// longer split an answer that succeeded at the baseline (review advisory
+    /// R3-002), and this is the single tenant-resolution seam the login and
+    /// `GET /v1/account/org` share.
+    fn get_account_org_name(&self, account_id: i64) -> Result<Option<(i64, String)>>;
+
     /// Every account of one organization, oldest first.
     fn list_org_accounts(&self, org_id: i64) -> Result<Vec<OrgAccountRow>>;
 
@@ -1036,12 +1046,22 @@ pub trait Storage {
     /// Every domain claimed by `org_id`, oldest first.
     fn list_org_domains(&self, org_id: i64) -> Result<Vec<OrgDomainRow>>;
 
-    /// Record that the TXT record of `name` was found.
+    /// Record that the TXT record of `name` was found, guarded by the token the
+    /// caller looked up.
     ///
     /// Scoped to `org_id`, so one organization cannot verify a claim it does not
-    /// hold; [`StoreError::NotFound`] when it holds no such claim. Idempotent: a
-    /// second verification of a verified claim is a no-op success.
-    fn mark_org_domain_verified(&self, org_id: i64, name: &str) -> Result<()>;
+    /// hold, and conditional on `expected_token`: a claim deleted and re-created
+    /// between the lookup and the write carries a different, never-published
+    /// token, and that race must not mark it verified (review advisories R3-001
+    /// / R4-002). `Ok(false)` means nothing was written — the claim holds a
+    /// different token now or is already verified; the caller re-reads to tell
+    /// those apart. [`StoreError::NotFound`] when `org_id` holds no such claim.
+    fn mark_org_domain_verified(
+        &self,
+        org_id: i64,
+        name: &str,
+        expected_token: &str,
+    ) -> Result<bool>;
 
     /// Remove the claim `org_id` holds on `name`; `false` when it holds none.
     fn delete_org_domain(&self, org_id: i64, name: &str) -> Result<bool>;
@@ -3099,6 +3119,22 @@ impl Storage for SqliteStorage {
         Ok((raw.0, decode_org_role(account_id, &raw.1)?))
     }
 
+    fn get_account_org_name(&self, account_id: i64) -> Result<Option<(i64, String)>> {
+        let conn = self.lock();
+        conn.query_row(
+            "SELECT a.org_id, o.name FROM accounts a
+               LEFT JOIN orgs o ON o.id = a.org_id WHERE a.id = ?1",
+            [account_id],
+            |row| {
+                let org_id: Option<i64> = row.get(0)?;
+                let name: Option<String> = row.get(1)?;
+                Ok(org_id.zip(name))
+            },
+        )
+        .optional()?
+        .ok_or(StoreError::NotFound)
+    }
+
     fn list_org_accounts(&self, org_id: i64) -> Result<Vec<OrgAccountRow>> {
         let conn = self.lock();
         let mut statement = conn.prepare(
@@ -3333,17 +3369,38 @@ impl Storage for SqliteStorage {
         Ok(rows)
     }
 
-    fn mark_org_domain_verified(&self, org_id: i64, name: &str) -> Result<()> {
+    fn mark_org_domain_verified(
+        &self,
+        org_id: i64,
+        name: &str,
+        expected_token: &str,
+    ) -> Result<bool> {
         let name = normalize_domain(name.trim().trim_end_matches('.'))?;
         let conn = self.lock();
         let updated = conn.execute(
-            "UPDATE org_domains SET verified = 1 WHERE org_id = ?1 AND name = ?2",
-            params![org_id, &name],
+            "UPDATE org_domains SET verified = 1
+               WHERE org_id = ?1 AND name = ?2 AND verification_token = ?3 AND verified = 0",
+            params![org_id, &name, expected_token],
         )?;
-        if updated == 0 {
-            return Err(StoreError::NotFound);
+        if updated > 0 {
+            return Ok(true);
         }
-        Ok(())
+        // Nothing matched: a claim that is gone is NotFound; one that exists
+        // with a different token (deleted and re-created mid-verification) or
+        // one already verified is a `false` verdict, never a verified write.
+        let exists = conn
+            .query_row(
+                "SELECT 1 FROM org_domains WHERE org_id = ?1 AND name = ?2",
+                params![org_id, &name],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if exists {
+            Ok(false)
+        } else {
+            Err(StoreError::NotFound)
+        }
     }
 
     fn delete_org_domain(&self, org_id: i64, name: &str) -> Result<bool> {
