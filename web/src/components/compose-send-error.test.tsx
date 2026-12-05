@@ -49,7 +49,7 @@ function composeProps(): ComposeProps {
 
 async function fillAndSend(user: ReturnType<typeof userEvent.setup>): Promise<void> {
   await user.type(screen.getByLabelText('From'), 'opendesign@example.org');
-  await user.type(screen.getByLabelText('To'), 'support@open-design.ai');
+  await user.type(screen.getByLabelText('To'), 'support@pigeonmail.dev');
   await user.click(screen.getByRole('button', { name: 'Send' }));
 }
 

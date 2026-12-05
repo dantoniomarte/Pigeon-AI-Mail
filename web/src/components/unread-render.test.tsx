@@ -32,7 +32,7 @@ describe('unread row affordance', () => {
         {...mailListProps([
           {
             id: 'row-unread',
-            from: 'Mara Alvarez <mara@estudio-norte.com>',
+            from: 'Mara Alvarez <mara@estudio-norte.example>',
             subject: 'Unread report',
             createdAt: null,
             preview: 'Numbers inside',
@@ -41,7 +41,7 @@ describe('unread row affordance', () => {
           },
           {
             id: 'row-read',
-            from: 'Bruno Diaz <bruno@estudio-norte.com>',
+            from: 'Bruno Diaz <bruno@estudio-norte.example>',
             subject: 'Read receipt',
             createdAt: null,
             preview: 'Already seen',
@@ -69,7 +69,7 @@ describe('unread row affordance', () => {
 function messageFixture(partial: Partial<MessageDetail>): MessageDetail {
   return {
     id: 'msg-1',
-    from_addr: 'Mara Alvarez <mara@estudio-norte.com>',
+    from_addr: 'Mara Alvarez <mara@estudio-norte.example>',
     subject: 'Quarterly numbers',
     created_at: '2026-02-03T10:00:00Z',
     read: false,
@@ -206,7 +206,7 @@ describe('selected row vs unread row', () => {
     const props = mailListProps([
       {
         id: 'row-open',
-        from: 'Ines Duarte <ines@duarte.dev>',
+        from: 'Ines Duarte <ines@duarte.example>',
         subject: 'Reading now',
         createdAt: null,
         preview: null,
@@ -215,7 +215,7 @@ describe('selected row vs unread row', () => {
       },
       {
         id: 'row-other',
-        from: 'Tomas Lindqvist <tomas@northlight.se>',
+        from: 'Tomas Lindqvist <tomas@northlight.example>',
         subject: 'Still unread',
         createdAt: null,
         preview: null,

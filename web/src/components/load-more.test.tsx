@@ -39,7 +39,7 @@ interface DraftRow {
 function row(id: string, subject: string): Row {
   return {
     id,
-    from_addr: 'Mara Velez <mara@estudio-norte.com>',
+    from_addr: 'Mara Velez <mara@estudio-norte.example>',
     subject,
     created_at: new Date().toISOString(),
     read: true,
@@ -49,7 +49,7 @@ function row(id: string, subject: string): Row {
 function draft(id: string, subject: string): DraftRow {
   return {
     id,
-    from: 'mara@estudio-norte.com',
+    from: 'mara@estudio-norte.example',
     to: ['client@example.com'],
     cc: [],
     bcc: [],

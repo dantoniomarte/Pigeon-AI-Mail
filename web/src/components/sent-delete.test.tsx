@@ -14,7 +14,7 @@ function mailListProps(view: 'inbox' | 'sent'): MailListProps {
     items: [
       {
         id: 'row-1',
-        from: 'Mara Alvarez <mara@estudio-norte.com>',
+        from: 'Mara Alvarez <mara@estudio-norte.example>',
         subject: 'Cover final',
         createdAt: null,
         preview: null,

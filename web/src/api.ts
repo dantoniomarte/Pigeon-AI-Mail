@@ -558,7 +558,7 @@ interface DemoMessage extends MessageDetail {
 const DEMO_MESSAGES: DemoMessage[] = [
   {
     id: 'msg_demo7f3a9c21',
-    from_addr: 'Mara Vélez <mara@estudio-norte.com>',
+    from_addr: 'Mara Vélez <mara@estudio-norte.example>',
     to: ['you@pigeon.local'],
     subject: 'Final cover — tell me what you feel',
     created_at: minutesAgo(24),
@@ -585,7 +585,7 @@ const DEMO_MESSAGES: DemoMessage[] = [
   },
   {
     id: 'msg_demo9a1c7e42',
-    from_addr: 'Ines Duarte <ines@duarte.dev>',
+    from_addr: 'Ines Duarte <ines@duarte.example>',
     to: ['you@pigeon.local'],
     subject: 'Re: the encryption model doc',
     created_at: minutesAgo(60 * 5),
@@ -611,7 +611,7 @@ const DEMO_MESSAGES: DemoMessage[] = [
   },
   {
     id: 'msg_demo6d2a3b77',
-    from_addr: 'Tomas Lindqvist <tomas@northlight.se>',
+    from_addr: 'Tomas Lindqvist <tomas@northlight.example>',
     to: ['you@pigeon.local'],
     subject: 'Invitation: design systems dinner, Nov 14',
     created_at: minutesAgo(60 * 49),
@@ -645,7 +645,7 @@ const DEMO_SENT: SentMessage[] = [
     status: 'sent',
     created_at: minutesAgo(42),
     from: 'you@pigeon.local',
-    to: ['mara@estudio-norte.com'],
+    to: ['mara@estudio-norte.example'],
     subject: 'Re: Final cover — tell me what you feel',
   },
   {
@@ -653,7 +653,7 @@ const DEMO_SENT: SentMessage[] = [
     status: 'sent',
     created_at: minutesAgo(60 * 4),
     from: 'you@pigeon.local',
-    to: ['ines@duarte.dev'],
+    to: ['ines@duarte.example'],
     subject: 'Re: the encryption model doc',
   },
   {
@@ -661,7 +661,7 @@ const DEMO_SENT: SentMessage[] = [
     status: 'deferred',
     created_at: minutesAgo(60 * 22),
     from: 'you@pigeon.local',
-    to: ['hello@northlight.se'],
+    to: ['hello@northlight.example'],
     subject: 'Dinner on the 14th',
   },
   {
