@@ -498,5 +498,10 @@
     "pointAgents": "Servidor MCP de 25 tools: qualquer agente de IA opera toda a plataforma",
     "pointSelfHosted": "Um binário Rust, SQLite, Docker ou systemd",
     "footerTagline": "Pigeon Mail — AGPL-3.0 · infraestrutura de e-mail self-hosted"
+  },
+  "reader": {
+    "details": "Detalhes",
+    "sealedWith": "Selado com",
+    "receivedVia": "Recebido via"
   }
 }

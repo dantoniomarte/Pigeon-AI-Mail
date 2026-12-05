@@ -1174,6 +1174,11 @@ const CSP_ALLOW_REMOTE = `${CSP_BASE} img-src https: http: data: blob:; font-src
  *   plugins and, by default, remote requests are dead;
  * - `<base target="_blank">` so links open new tabs without navigation
  *   scripts inside the frame;
+ * - `dir="auto"` plus a `lang` on the document element, because a message is
+ *   written by a stranger in an unknown language: the browser resolves the
+ *   direction from the message's own first strong character (senders that
+ *   mark `dir` on their blocks keep winning), and hyphenation, font fallback
+ *   and assistive tech get a real language instead of a guess;
  * - a small base stylesheet the email's own styles can override.
  *
  * The iframe itself carries `sandbox` without `allow-scripts` or
@@ -1184,8 +1189,13 @@ export function buildEmailFrame(
   bodyHtml: string,
   allowRemoteImages: boolean,
   scheme: 'light' | 'dark' = 'light',
+  lang = 'en',
 ): string {
   const csp = allowRemoteImages ? CSP_ALLOW_REMOTE : CSP_BLOCK_REMOTE;
+  // The document language is a BCP-47 tag from the message, not markup from
+  // the sender: keep only tag characters so a crafted value can never escape
+  // the attribute, and fall back to the frame default when nothing is left.
+  const documentLang = lang.replace(/[^A-Za-z0-9-]/g, '').slice(0, 35) || 'en';
   // Keep the email's own <style> blocks (head or body): many providers style
   // tables, code and callouts there. They are re-injected after our base
   // stylesheet, so they override the base exactly as the sender intended, and
@@ -1209,8 +1219,12 @@ export function buildEmailFrame(
   // `overflow-wrap: anywhere` keeps unbreakable email URLs inside the frame,
   // and the table/img rules scale fixed-width newsletter layouts down to
   // the frame the way mainstream mail readers do.
+  // Body defaults are the reading scale the app's `.reader__body` uses
+  // (15px/1.65), so the mail and the chrome around it share one reading size.
+  // They are inherited defaults — never element rules and never `!important` —
+  // so a sender's stylesheet, block or inline style always wins.
   const lightBase =
-    'html{background:#fff;overflow-x:auto;max-width:100%}body{margin:0;padding:12px 14px;color:#24292f;font:14px/1.5 system-ui,sans-serif;overflow-wrap:break-word;max-width:100%}a{color:#0b57d0}table{max-width:100%}td,th{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}img{max-width:100%;height:auto}';
+    'html{background:#fff;overflow-x:auto;max-width:100%}body{margin:0;padding:12px 14px;color:#24292f;font-family:system-ui,sans-serif;font-size:15px;line-height:1.65;overflow-wrap:break-word;max-width:100%}a{color:#0b57d0}table{max-width:100%}td,th{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}img{max-width:100%;height:auto}';
   // Dark scheme: the frame background is transparent so the app's dark
   // surface shows through, and a layered override neutralizes light-styled
   // mail — backgrounds/images reset, text lifted to the dark palette,
@@ -1218,7 +1232,7 @@ export function buildEmailFrame(
   // anything it declares without a background/border (links, spacing).
   // Images, inline SVG fills, video and canvas are left untouched.
   const darkBase =
-    'html{background:transparent;color-scheme:dark;overflow-x:auto;max-width:100%}body{margin:0;padding:12px 14px;color:#e6edf3;font:14px/1.5 system-ui,sans-serif;overflow-wrap:break-word;max-width:100%}a{color:#58a6ff}table{max-width:100%}td,th{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}img{max-width:100%;height:auto}';
+    'html{background:transparent;color-scheme:dark;overflow-x:auto;max-width:100%}body{margin:0;padding:12px 14px;color:#e6edf3;font-family:system-ui,sans-serif;font-size:15px;line-height:1.65;overflow-wrap:break-word;max-width:100%}a{color:#58a6ff}table{max-width:100%}td,th{overflow-wrap:anywhere}pre{white-space:pre-wrap;overflow-wrap:anywhere;max-width:100%}img{max-width:100%;height:auto}';
   // Legibility rules for the override, learned from real newsletters:
   // - never `color: inherit` in the universal rule: a nested element that the
   //   email painted dark over its own light background inherits a dark parent
@@ -1246,7 +1260,7 @@ export function buildEmailFrame(
     '})()</script>';
   return [
     '<!doctype html>',
-    '<html><head>',
+    `<html dir="auto" lang="${documentLang}"><head>`,
     '<meta charset="utf-8">',
     `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
     '<base target="_blank">',

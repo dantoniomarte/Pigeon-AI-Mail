@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import type { TFunction } from 'i18next';
+import { Search, X } from 'lucide-react';
 
 import {
   ApiError,
@@ -149,6 +150,13 @@ export function selectionBackupNotices(
   return notices;
 }
 
+/* Platform-aware hint for the global search shortcut (review note: the
+   binding is Ctrl+K everywhere and Cmd+K on Apple keyboards). */
+const SEARCH_KEY_HINT =
+  typeof navigator !== 'undefined' && /Mac/i.test(navigator.platform || navigator.userAgent || '')
+    ? '\u2318K'
+    : 'Ctrl K';
+
 export default function App(): JSX.Element {
   const { t, i18n: i18nInstance } = useTranslation();
 
@@ -260,6 +268,12 @@ export default function App(): JSX.Element {
   const [deliveredOptions, setDeliveredOptions] = useState<DeliveredOption[]>([]);
   const [fromFilter, setFromFilter] = useState<string | null>(null);
   const activeFolder = view === 'inbox' || view === 'sent' || view === 'spam' || view === 'trash' ? view : null;
+
+  // The single global search (approved 04 direction): the query lives here so
+  // the ONE search surface — the top-bar input — and the list it filters read
+  // the same state. The list-local box it replaced is gone.
+  const [query, setQuery] = useState('');
+  const searchInputRef = useRef<HTMLInputElement | null>(null);
 
   const [detail, setDetail] = useState<MessageDetail | null>(null);
   const [detailState, setDetailState] = useState<LoadState>('idle');
@@ -908,6 +922,7 @@ export default function App(): JSX.Element {
     setSidebarOpen(false);
     setDeliveredFilter(null);
     setFromFilter(null);
+    setQuery('');
     setComposeOpen(false);
     setComposeSeed(emptySeed(''));
     notify('info', t('toast.signedOut'));
@@ -936,6 +951,38 @@ export default function App(): JSX.Element {
     window.addEventListener('keydown', onKeyDown);
     return () => window.removeEventListener('keydown', onKeyDown);
   }, [sidebarOpen]);
+
+  /* ⌘K / Ctrl+K (declared new, S5): the top-bar search is the workspace's only
+     search surface, so the shortcut focuses it from anywhere. Two guards: a
+     keydown typed into a field is never hijacked (focusing the search would
+     pull the caret out of what the user is writing), and an open dialog owns
+     the keyboard while it is up. */
+  useEffect(() => {
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (!(event.metaKey || event.ctrlKey) || event.key.toLowerCase() !== 'k') {
+        return;
+      }
+      const target = event.target;
+      if (target instanceof HTMLElement) {
+        const tag = target.tagName;
+        if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT' || target.isContentEditable) {
+          return;
+        }
+      }
+      if (document.querySelector('[aria-modal="true"]') !== null) {
+        return;
+      }
+      event.preventDefault();
+      const input = searchInputRef.current;
+      if (input === null) {
+        return;
+      }
+      input.focus();
+      input.select();
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
 
   const startCompose = useCallback(() => {
     setComposeSeed(emptySeed(accountEmail));
@@ -1079,9 +1126,43 @@ export default function App(): JSX.Element {
         onToggleMotion={() => setMotion((current) => !current)}
         onOpenSidebar={() => setSidebarOpen((open) => !open)}
         sidebarOpen={sidebarOpen}
-        onCompose={startCompose}
-        onSignOut={handleSignOut}
       />
+
+      {/* Global search (approved 04 direction): ONE search surface for the
+          workspace, centred in the top bar. It is mounted only where there is
+          a listing to narrow — the mailbox folders — so Settings, Admin and
+          Drafts never show a box that filters nothing. */}
+      {activeFolder !== null ? (
+        <div className="topbar-search">
+          <div className="global-search">
+            <Search size={15} aria-hidden="true" className="global-search__icon" />
+            <input
+              ref={searchInputRef}
+              id="global-search"
+              className="global-search__input"
+              type="search"
+              value={query}
+              placeholder={t('mail.searchPlaceholder')}
+              aria-label={t('common.search')}
+              autoComplete="off"
+              onChange={(event) => setQuery(event.target.value)}
+            />
+            {query.length > 0 ? (
+              <button
+                type="button"
+                className="global-search__clear"
+                onClick={() => setQuery('')}
+                aria-label={t('common.close')}
+              >
+                <X size={14} aria-hidden="true" />
+              </button>
+            ) : null}
+            <kbd className="global-search__key" aria-hidden="true">
+              {SEARCH_KEY_HINT}
+            </kbd>
+          </div>
+        </div>
+      ) : null}
 
       <span className="app__grain" aria-hidden="true" />
 
@@ -1137,6 +1218,7 @@ export default function App(): JSX.Element {
               view={view}
               items={items}
               state={listState}
+              query={query}
               selectedId={selectedId}
               demo={demo}
               counts={counts}
@@ -1214,6 +1296,7 @@ export default function App(): JSX.Element {
           type="button"
           className={`mobile-tabs__item${view === 'inbox' ? ' is-active' : ''}`}
           onClick={() => handleSelectView('inbox')}
+          aria-current={view === 'inbox' ? 'page' : undefined}
         >
           {t('nav.inbox')}
         </button>
@@ -1221,6 +1304,7 @@ export default function App(): JSX.Element {
           type="button"
           className={`mobile-tabs__item${view === 'sent' ? ' is-active' : ''}`}
           onClick={() => handleSelectView('sent')}
+          aria-current={view === 'sent' ? 'page' : undefined}
         >
           {t('nav.sent')}
         </button>
@@ -1228,6 +1312,7 @@ export default function App(): JSX.Element {
           type="button"
           className={`mobile-tabs__item${view === 'settings' ? ' is-active' : ''}`}
           onClick={() => handleSelectView('settings')}
+          aria-current={view === 'settings' ? 'page' : undefined}
         >
           {t('nav.settings')}
         </button>

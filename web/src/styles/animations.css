@@ -94,9 +94,7 @@ body[data-motion='on'] .select__input,
 body[data-motion='on'] .toast__close,
 body[data-motion='on'] .attachment,
 body[data-motion='on'] .field__input,
-body[data-motion='on'] .input,
-body[data-motion='on'] .mail-list__search input,
-body[data-motion='on'] .mail-list__search-clear {
+body[data-motion='on'] .input {
   transition-property: background-color, border-color, color, box-shadow, transform, opacity, filter, left;
   transition-duration: var(--dur-2);
   transition-timing-function: var(--ease);

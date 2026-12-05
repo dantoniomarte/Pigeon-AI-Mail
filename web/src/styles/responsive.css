@@ -8,6 +8,32 @@
 @media (max-width: 1280px) {
   :root {
     --list-w: 344px;
+    /* Below this width the bar cannot host brand + a centred search field + the
+       secure pill + the controls. The field moves to its own band under the
+       bar and the bar grows by that band, so every pane height that reads
+       --topbar-h keeps fitting the viewport. */
+    --topbar-row: 60px;
+    --topbar-h: calc(var(--topbar-row) + 46px);
+  }
+
+  .topbar {
+    padding-bottom: calc(var(--topbar-h) - var(--topbar-row));
+  }
+
+  /* The pill already steps aside on tablet; the centred field needs its room
+     here too, and the claim it makes is stated in Settings. */
+  .topbar__center {
+    display: none;
+  }
+
+  .topbar-search {
+    top: var(--topbar-row);
+    right: 0;
+    left: 0;
+    width: auto;
+    height: 46px;
+    padding: 0 var(--gutter) 8px;
+    transform: none;
   }
 }
 
@@ -33,10 +59,6 @@
 
   .topbar__menu {
     display: grid;
-  }
-
-  .topbar__center {
-    display: none;
   }
 
   .sidebar {
@@ -81,11 +103,17 @@
     display: block;
     padding: 0;
     border: 0;
-    background: color-mix(in srgb, #0b0d12 42%, transparent);
+    background: color-mix(in srgb, color-mix(in srgb, var(--text) 44%, black) 42%, transparent);
     backdrop-filter: blur(3px);
     opacity: 0;
     visibility: hidden;
     pointer-events: none;
+  }
+
+  /* The same near-black reached from the dark page background, so the drawer
+     scrim is a token expression in both schemes. */
+  :root[data-theme='dark'] .scrim {
+    background: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, black) 42%, transparent);
   }
 
   .scrim.is-open {
@@ -136,7 +164,8 @@
 @media (max-width: 768px) {
   :root {
     --gutter: 12px;
-    --topbar-h: 56px;
+    --topbar-row: 56px;
+    --topbar-h: calc(var(--topbar-row) + 46px);
   }
 
   .app {
@@ -151,7 +180,7 @@
 
   .topbar {
     gap: 10px;
-    padding: 0 12px;
+    padding: 0 12px calc(var(--topbar-h) - var(--topbar-row));
   }
 
   .brand__name {
@@ -161,14 +190,6 @@
   .topbar__right {
     gap: 4px;
     margin-left: auto;
-  }
-
-  .topbar__compose {
-    display: none;
-  }
-
-  .topbar__signout {
-    display: grid;
   }
 
   .motion-switch__state {
@@ -216,6 +237,15 @@
 
   .reader__bar-actions .btn span {
     display: none;
+  }
+
+  /* The state-changing actions keep their labels: the trash-folder button and
+     the permanent delete both live in this bar, and two 14px glyphs that differ
+     only in hue must not be the only thing telling them apart. Reply/Forward
+     (neutral navigation) stay icon-only. */
+  .reader__bar-actions .reader__bar-delete span,
+  .reader__bar-actions .reader__bar-label {
+    display: inline;
   }
 
   /* Icon-only mode: the permanent delete reads danger-red so it cannot be
@@ -560,10 +590,6 @@
     padding: 6px;
   }
 
-  .reader__bar-actions .btn span {
-    display: none;
-  }
-
   .verdict {
     padding: 3px 8px;
     font-size: 10.5px;
@@ -577,11 +603,9 @@
     font-size: 10.5px;
     padding: 9px 3px;
   }
-}
 
-/* Very narrow phones: the topbar min-content exceeds 360px with the sign-out
-   button added — drop the motion switch there (toggle lives in Settings). */
-@media (max-width: 420px) {
+  /* Very narrow phones: the topbar min-content exceeds 360px — drop the motion
+     switch there (the toggle lives in Settings too). */
   .topbar .motion-switch {
     display: none;
   }

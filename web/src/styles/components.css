@@ -203,8 +203,109 @@ body {
 .topbar__center {
   flex: 1;
   display: flex;
-  justify-content: center;
+  /* The secure pill moves to the right of the bar (approved 04): the centre
+     belongs to the global search. */
+  justify-content: flex-end;
   min-width: 0;
+}
+
+/* Global search (approved 04 direction): the workspace's ONE search surface,
+   centred in the top bar. TopBar owns the bar; App mounts the input into its
+   centre slot, pinned to the bar's height so it reads as chrome and not as a
+   second toolbar. The wrapper is a transparent overlay (the bar's empty space
+   stays clickable); only the field itself takes the pointer. Below 1280px the
+   bar cannot host brand + centred field + pill + controls, so responsive.css
+   moves the field to its own band under the bar. */
+.topbar-search {
+  position: absolute;
+  top: 0;
+  left: 50%;
+  z-index: 41;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: clamp(220px, calc(100% - 1040px), 560px);
+  height: var(--topbar-h);
+  transform: translateX(-50%);
+  pointer-events: none;
+}
+
+.global-search {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 7px 10px 7px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-btn);
+  background: var(--surface);
+  box-shadow: var(--shadow-xs);
+  color: var(--muted);
+  font-size: 13px;
+  pointer-events: auto;
+  transition: border-color var(--dur-1) var(--ease), box-shadow var(--dur-1) var(--ease);
+}
+
+.global-search:focus-within {
+  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
+  box-shadow: 0 0 0 3px var(--accent-soft);
+}
+
+.global-search__icon {
+  flex: none;
+  color: var(--muted);
+}
+
+.global-search__input {
+  flex: 1;
+  min-width: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+}
+
+.global-search__input:focus {
+  outline: none;
+}
+
+.global-search__input::placeholder {
+  color: var(--muted);
+}
+
+.global-search__input::-webkit-search-cancel-button {
+  display: none;
+}
+
+.global-search__clear {
+  display: grid;
+  flex: none;
+  place-items: center;
+  width: 22px;
+  height: 22px;
+  padding: 0;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+}
+
+.global-search__clear:hover {
+  background: var(--surface-3);
+  color: var(--text);
+}
+
+.global-search__key {
+  flex: none;
+  padding: 1px 6px;
+  border: 1px solid var(--border-strong);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--surface-2);
+  color: var(--muted);
+  font-family: var(--font-mono);
+  font-size: 10.5px;
+  line-height: 1.5;
 }
 
 .topbar__menu {
@@ -233,7 +334,7 @@ body {
 
 .brand__instance {
   margin-left: 6px;
-  color: var(--text-muted);
+  color: var(--muted);
   font-weight: 500;
   font-size: 14px;
 }
@@ -557,9 +658,12 @@ body {
 .mail-list__head {
   display: grid;
   grid-template-columns: minmax(0, 1fr) auto;
+  /* The bulk bar keeps its own row above the filters row: a live selection is
+     an action strip over the folder controls, never a replacement for them.
+     There is no search row: the one search surface lives in the top bar. */
   grid-template-areas:
     'title tools'
-    'search search'
+    'bulk bulk'
     'filter filter';
   gap: 10px;
   padding: 15px 15px 12px;
@@ -592,64 +696,6 @@ body {
   display: flex;
   align-items: center;
   gap: 4px;
-}
-
-.mail-list__search {
-  grid-area: search;
-  position: relative;
-  display: flex;
-  align-items: center;
-}
-
-.mail-list__search input {
-  width: 100%;
-  padding: 9px 32px 9px 33px;
-  border: 1px solid var(--border);
-  border-radius: 10px;
-  background: var(--surface-2);
-  color: var(--text);
-  font-size: 13px;
-}
-
-.mail-list__search input::placeholder {
-  color: var(--muted);
-}
-
-.mail-list__search input:focus {
-  outline: none;
-  border-color: color-mix(in srgb, var(--accent) 45%, var(--border));
-  background: var(--surface);
-  box-shadow: 0 0 0 3px var(--accent-soft);
-}
-
-.mail-list__search input::-webkit-search-cancel-button {
-  display: none;
-}
-
-.mail-list__search-icon {
-  position: absolute;
-  left: 11px;
-  color: var(--muted);
-  pointer-events: none;
-}
-
-.mail-list__search-clear {
-  position: absolute;
-  right: 6px;
-  display: grid;
-  place-items: center;
-  width: 24px;
-  height: 24px;
-  padding: 0;
-  border: 0;
-  border-radius: 7px;
-  background: transparent;
-  color: var(--muted);
-}
-
-.mail-list__search-clear:hover {
-  background: var(--surface-3);
-  color: var(--text);
 }
 
 .segmented {
@@ -765,7 +811,10 @@ body {
   align-items: flex-start;
   gap: 11px;
   width: 100%;
-  padding: 11px 10px;
+  /* Approved 04 density: 10px of vertical padding over a 46px floor, with the
+     three production lines (name+time / subject / snippet+flags) intact. */
+  padding: 10px;
+  min-height: 46px;
   border: 0;
   border-radius: 11px;
   background: transparent;
@@ -823,13 +872,15 @@ body {
 }
 
 /* Dark: unread text carries a warm tint (plain --text at w690 was too close
-   to read rows' --text-soft at w460 on the dark surface). */
+   to read rows' --text-soft at w460 on the dark surface). The tint is the dark
+   accent lifted toward white — 51% of --accent-strong is #ffc9b9 — so it stays
+   a token expression instead of a literal. */
 :root[data-theme='dark'] .mail-row.is-unread .mail-row__from {
-  color: #ffc9b8;
+  color: color-mix(in srgb, var(--accent-strong) 51%, white);
 }
 
 :root[data-theme='dark'] .mail-row.is-unread .mail-row__subject {
-  color: #ffe4da;
+  color: color-mix(in srgb, var(--accent-strong) 26%, white);
 }
 
 .mail-row:focus-visible {
@@ -840,8 +891,10 @@ body {
   --avatar-hue: 18;
   display: grid;
   place-items: center;
-  width: 30px;
-  height: 30px;
+  /* 32px: the compact list row (approved 04). The reader's `avatar--lg` keeps
+     its own, larger size. */
+  width: 32px;
+  height: 32px;
   flex: none;
   border-radius: 9px;
   background: hsl(var(--avatar-hue) 74% 92%);
@@ -943,11 +996,13 @@ body {
 }
 
 :root[data-theme='dark'] .mail-row:not(.is-unread) .mail-row__from {
-  color: #8a91a5;
+  /* A shade under --muted (90% of it is #8b91a3): the sender stays quieter
+     than the subject without a literal. */
+  color: color-mix(in srgb, var(--muted) 90%, black);
 }
 
 :root[data-theme='dark'] .mail-row:not(.is-unread) .mail-row__subject {
-  color: #9aa1b5;
+  color: var(--muted);
 }
 
 .mail-row:not(.is-unread) .mail-row__subject {
@@ -1247,12 +1302,77 @@ body {
   color: var(--muted);
 }
 
+/* Technical details (approved 04 direction): the reader's meta disclosure.
+   A quiet accent summary over a recessed definition grid — mono values that
+   wrap anywhere, so a long TLS suite never deforms the sheet. */
+.reader__details {
+  margin-top: 2px;
+}
+
+.reader__details > summary {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  color: var(--accent-strong);
+  font-size: 12px;
+  font-weight: 600;
+  cursor: pointer;
+  list-style: none;
+}
+
+.reader__details > summary::-webkit-details-marker {
+  display: none;
+}
+
+.reader__details > summary:hover {
+  text-decoration: underline;
+}
+
+.reader__details > summary svg {
+  transition: transform var(--dur-1) var(--ease);
+}
+
+.reader__details[open] > summary svg {
+  transform: rotate(180deg);
+}
+
+.reader__details-grid {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 5px 18px;
+  margin: 9px 0 0;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-btn);
+  background: var(--surface-2);
+  font-size: 12px;
+}
+
+.reader__details-grid dt {
+  color: var(--muted);
+}
+
+.reader__details-grid dd {
+  margin: 0;
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 11px;
+  overflow-wrap: anywhere;
+}
+
+/* Reading type (approved 04 direction): the email body is read at 15px over
+   1.65 and a 64ch measure — the prototype's `.email` scale. It applies to the
+   email DOCUMENT only: the reader's chrome (bar, header, meta) keeps its own
+   scale, so the mail reads like a letter inside the app instead of the app
+   turning into the letter. The HTML frame carries its own stylesheet (the
+   sandboxed document in api.ts), so this rule is the plain-text measure and
+   the wrapper the frame sits in. */
 .reader__body {
-  max-width: 72ch;
+  max-width: 64ch;
   padding: 22px 0 6px;
   color: var(--text-soft);
-  font-size: 14.5px;
-  line-height: 1.75;
+  font-size: 15px;
+  line-height: 1.65;
 }
 
 /* Long URLs and code must wrap inside the reader instead of stretching it. */
@@ -1288,7 +1408,8 @@ body {
 }
 
 /* Sandboxed frame for HTML mail: the email scrolls inside its own document.
-   Graphic newsletters need more room than the 72ch text column. */
+   Graphic newsletters need more room than the 64ch text measure, so the frame
+   keeps the wide box: its typography lives inside the frame document. */
 .reader__body--html {
   width: 100%;
   max-width: 920px;
@@ -1301,7 +1422,7 @@ body {
   margin-top: 14px;
   border: 1px solid var(--border);
   border-radius: 12px;
-  background: #fff;
+  background: var(--surface);
 }
 
 /* Dark theme: the frame box must not paint white under a dark email
@@ -1620,9 +1741,16 @@ body {
   display: grid;
   place-items: center;
   padding: 20px;
-  background: color-mix(in srgb, #0b0d12 48%, transparent);
+  background: color-mix(in srgb, color-mix(in srgb, var(--text) 44%, black) 48%, transparent);
   backdrop-filter: blur(7px);
   -webkit-backdrop-filter: blur(7px);
+}
+
+/* The scrim ink is theme-stable by design: 44% of the light ink and 76% of the
+   dark page background both land on the same near-black, so the overlay dims
+   the page the same way in both schemes without a colour literal. */
+:root[data-theme='dark'] .compose-overlay {
+  background: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, black) 48%, transparent);
 }
 
 .compose {
@@ -2055,6 +2183,7 @@ body {
 }
 
 .panel__empty {
+  margin: 0;
   padding: 16px;
   border: 1px dashed var(--border-strong);
   border-radius: 10px;
@@ -2834,7 +2963,7 @@ body {
 }
 
 body[data-motion="on"] .overview__stat {
-  animation: fade-in-up 0.25s ease-out backwards;
+  animation: fade-in-up var(--dur-3) var(--ease) backwards;
 }
 
 body[data-motion="on"] .overview__stat:nth-child(2) {
@@ -2852,13 +2981,6 @@ body[data-motion="on"] .overview__stat:nth-child(4) {
 /* ---------------------------------------------------------------------------
    Management panels (templates / domains / suppressions)
    --------------------------------------------------------------------------- */
-
-.panel__empty {
-  padding: 18px 20px;
-  color: var(--muted);
-  font-size: 13px;
-  margin: 0;
-}
 
 .tpl-list,
 .domain-list,
@@ -3697,10 +3819,11 @@ body[data-motion="off"] .mail-row__select {
   }
 }
 
-/* Bulk bar replaces the segmented filter row while a selection is live, so it
-   is sticky with the list header and never scrolls away. */
+/* Bulk bar sits above the segmented filter row while a selection is live
+   (both stay visible), so it is sticky with the list header and never
+   scrolls away. */
 .bulk-bar {
-  grid-area: filter;
+  grid-area: bulk;
   display: flex;
   align-items: center;
   flex-wrap: wrap;
@@ -4032,11 +4155,9 @@ body[data-motion="on"] .admin__body > *:nth-child(3) {
   border-radius: 999px;
 }
 
-@media (prefers-color-scheme: light) {
-  :root:not([data-theme="dark"]) .landing__badge {
-    color: var(--ok-strong, #146c43);
-  }
-}
+/* The landing badge keeps the signal token in every scheme; the old
+   prefers-color-scheme override pinned a hardcoded darker green (#146c43)
+   for light-system schemes, a value the token set no longer carries. */
 
 .landing__hero {
   flex: 1;
@@ -4103,7 +4224,7 @@ body[data-motion="on"] .admin__body > *:nth-child(3) {
 }
 
 body[data-motion="on"] .landing__hero > * {
-  animation: fade-in-up 0.4s ease-out backwards;
+  animation: fade-in-up var(--dur-3) var(--ease) backwards;
 }
 
 body[data-motion="on"] .landing__hero > *:nth-child(2) { animation-delay: 0.08s; }
@@ -4239,8 +4360,3 @@ body[data-motion="on"] .landing__hero > *:nth-child(4) { animation-delay: 0.24s;
   gap: 6px;
 }
 
-
-/* Mobile-only sign-out in the top bar (desktop has it in the sidebar footer) */
-.topbar__signout {
-  display: none;
-}

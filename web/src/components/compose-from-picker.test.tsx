@@ -2,7 +2,7 @@ import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
-import Compose, { type ComposeProps } from './Compose';
+import Compose, { focusableWithin, type ComposeProps } from './Compose';
 import type { AliasView } from '../api';
 
 // The compose box reads several endpoints on mount; only the alias list drives
@@ -67,5 +67,47 @@ describe('compose From picker', () => {
       'admin@example.org',
     ]);
     expect(screen.getByLabelText('From')).toHaveValue('admin@example.org');
+  });
+});
+
+/**
+ * The compose box is declared as a modal (`role="dialog" aria-modal="true"`)
+ * and `App` makes the page behind it inert, but the dialog itself had no focus
+ * trap: Tab walked out of the overlay into the browser chrome and closing the
+ * box dropped focus on `<body>` instead of the button that opened it.
+ */
+describe('compose dialog focus', () => {
+  it('traps Tab inside the dialog and returns focus to the trigger', async () => {
+    const user = userEvent.setup();
+    const trigger = document.createElement('button');
+    trigger.textContent = 'Open compose';
+    document.body.append(trigger);
+    trigger.focus();
+
+    const { unmount } = render(<Compose {...composeProps()} />);
+    const dialog = screen.getByRole('dialog');
+
+    // Opening the box moves focus inside it.
+    expect(dialog.contains(document.activeElement)).toBe(true);
+
+    const items = focusableWithin(dialog);
+    expect(items.length).toBeGreaterThan(1);
+    const first = items[0];
+    const last = items[items.length - 1];
+
+    // Tab off the last control wraps to the first one, inside the dialog.
+    last.focus();
+    await user.tab();
+    expect(document.activeElement).toBe(first);
+
+    // Shift+Tab off the first wraps back to the last one.
+    first.focus();
+    await user.tab({ shift: true });
+    expect(document.activeElement).toBe(last);
+
+    // Closing hands focus back to whatever opened the box.
+    unmount();
+    expect(document.activeElement).toBe(trigger);
+    trigger.remove();
   });
 });

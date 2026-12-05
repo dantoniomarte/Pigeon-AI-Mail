@@ -1,0 +1,11 @@
+<p onclick="steal()" onmouseover="track()">Legit paragraph with hostile attributes (must be stripped)</p>
+<a href="java	script:alert(1)">tab-obfuscated scheme</a>
+<a href="&#106;avascript:alert(2)">entity scheme</a>
+<a href=" JAVASCRIPT:alert(3)">uppercase padded scheme</a>
+<div style="color:red" onfocus="x()">styled div</div>
+<scr<script>ipt>alert(4)</scr</script>ipt>
+<img src="x" onerror="alert(5)">
+<iframe src="https://evil.example"></iframe>
+<form action="javascript:alert(6)"><input></form>
+<style>@import 'https://evil.example/x.css';</style>
+<p>After the hostile block, this sentence must render normally.</p>

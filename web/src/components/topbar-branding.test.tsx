@@ -9,8 +9,8 @@ import TopBar from './TopBar';
  * display name second — see `branding.test.ts`), so this test pins that whatever
  * reaches it is actually shown, and that no name leaves the header clean.
  */
-function renderTopBar(brandingName: string | null): void {
-  render(
+function renderTopBar(brandingName: string | null) {
+  return render(
     <TopBar
       brandingName={brandingName}
       lang="en"
@@ -21,8 +21,6 @@ function renderTopBar(brandingName: string | null): void {
       onToggleMotion={vi.fn()}
       onOpenSidebar={vi.fn()}
       sidebarOpen={false}
-      onCompose={vi.fn()}
-      onSignOut={vi.fn()}
     />,
   );
 }
@@ -36,5 +34,21 @@ describe('top bar branding', () => {
   it('shows nothing extra when no name is configured', () => {
     renderTopBar(null);
     expect(screen.queryByText(/^·/)).not.toBeInTheDocument();
+  });
+
+  // Compose lives only in the sidebar head (top-left). A second trigger in
+  // the top bar is duplication; this pins its absence structurally so the
+  // rule survives copy, icon, or i18n changes.
+  it('does not render a compose trigger', () => {
+    const { container } = renderTopBar(null);
+    expect(container.querySelector('.topbar__compose')).toBeNull();
+    expect(container.querySelector('.compose-btn')).toBeNull();
+  });
+
+  // Sign-out lives only in the sidebar footer account block. The top-bar
+  // icon was a second, competing sign-out; pin its absence structurally.
+  it('does not render a sign-out trigger', () => {
+    const { container } = renderTopBar(null);
+    expect(container.querySelector('.topbar__signout')).toBeNull();
   });
 });

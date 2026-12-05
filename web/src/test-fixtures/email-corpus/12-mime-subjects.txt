@@ -1,0 +1,6 @@
+Fixture list for reader-header mime word tests.
+Subjects to encode in the harness (B/Q encoding, ISO-8859-1):
+- =?ISO-8859-1?Q?Res=FAmen_de_la_reuni=F3n?= 
+- =?utf-8?B?UGlnZW9uIE1haWwg4oCuchbCusOWwHg=?=
+- adjacent encoded words: =?utf-8?Q?Hello?= =?utf-8?Q?_world?=
+- unknown charset fallback: =?x-unknown?Q?fall_back?= plain

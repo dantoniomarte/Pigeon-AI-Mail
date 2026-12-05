@@ -1,3 +1,6 @@
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
 import { describe, expect, it } from 'vitest';
 
 import { buildEmailFrame, decodeMimeWords, linkifyText } from './api';
@@ -276,5 +279,264 @@ describe('scheme obfuscation hardening (judge round)', () => {
     );
     expect(doc).not.toContain('svg+xml');
     expect(doc).toContain('data:image/png;base64');
+  });
+});
+
+describe('buildEmailFrame reading direction and language', () => {
+  /**
+   * T4 (S3): an email is written by a stranger in an unknown language, so the
+   * frame cannot hardcode `dir="ltr"` and cannot pretend it knows the language.
+   * `dir="auto"` resolves direction from the message's own first strong
+   * character (senders that mark `dir` on their blocks keep winning), and a
+   * `lang` gives hyphenation, font fallback and screen readers a real value
+   * instead of a guess.
+   */
+  it('declares dir=auto and an english default on the document element', () => {
+    expect(buildEmailFrame('<p>hi</p>', false)).toContain('<html dir="auto" lang="en">');
+  });
+
+  it('keeps dir=auto in the dark scheme too', () => {
+    expect(buildEmailFrame('<p>hi</p>', false, 'dark')).toContain('<html dir="auto" lang="en">');
+  });
+
+  it('lets an explicit language flow through to the document', () => {
+    expect(buildEmailFrame('<p>hola</p>', false, 'light', 'es')).toContain('<html dir="auto" lang="es">');
+    expect(buildEmailFrame('<p>مرحبا</p>', false, 'dark', 'ar')).toContain('<html dir="auto" lang="ar">');
+  });
+
+  it('falls back to english when the language is empty', () => {
+    expect(buildEmailFrame('<p>hi</p>', false, 'light', '')).toContain('lang="en"');
+  });
+
+  it('keeps a hostile language from escaping the attribute', () => {
+    const doc = buildEmailFrame('<p>x</p>', false, 'light', '"><script>alert(1)</script>');
+    // The value is a BCP-47 tag, not markup: only tag characters survive, so
+    // the frame still ships exactly one script (its height bootstrap).
+    expect(doc.match(/<script/g)).toHaveLength(1);
+    expect(doc).not.toContain('<script>alert(1)</script>');
+    expect(doc.match(/<html[^>]*>/)?.[0]).toBe('<html dir="auto" lang="scriptalert1script">');
+  });
+
+  it('leaves the csp and the existing base pins untouched', () => {
+    const doc = buildEmailFrame('<p>hi</p>', false);
+    expect(doc).toContain("default-src 'none'");
+    expect(doc).toContain('html{background:#fff;overflow-x:auto');
+    expect(doc).toContain('table{max-width:100%}');
+    expect(doc).toContain('img{max-width:100%;height:auto}');
+    expect(doc).toContain('overflow-wrap:anywhere');
+  });
+});
+
+describe('buildEmailFrame reading typography', () => {
+  /**
+   * T4 (S3) + the approved reading comfort work: the message document is read
+   * at the same 15px/1.65 the reader chrome uses, so the mail and the app
+   * around it share one reading scale instead of two. Both numbers are BODY
+   * DEFAULTS — inherited values a sender overrides with one declaration — never
+   * element rules and never `!important`.
+   */
+  const baseStyle = (doc: string): string => {
+    const match = /<style>([^<]*)<\/style>/.exec(doc);
+    if (match === null) throw new Error('frame ships no base stylesheet');
+    return match[1] ?? '';
+  };
+
+  it('sets 15px/1.65 as the body default in the light base', () => {
+    const base = baseStyle(buildEmailFrame('<p>Body</p>', false));
+    expect(base).toMatch(/body\{[^}]*font-size:15px;/);
+    expect(base).toMatch(/body\{[^}]*line-height:1\.65;/);
+    // One font size in the whole base block: it belongs to the body default.
+    expect(base.match(/font-size/g)).toHaveLength(1);
+    expect(base).not.toContain('!important');
+  });
+
+  it('sets the same reading size in the dark base', () => {
+    const base = baseStyle(buildEmailFrame('<p>Body</p>', false, 'dark'));
+    // The dark block is the base plus the `pigeon-dark-email` override layer;
+    // the reading size belongs to the base half, and only the frozen override
+    // layer uses `!important`.
+    const baseHalf = base.slice(0, base.indexOf('@layer pigeon-dark-email'));
+    expect(baseHalf).toMatch(/body\{[^}]*font-size:15px;/);
+    expect(baseHalf).toMatch(/body\{[^}]*line-height:1\.65;/);
+    expect(baseHalf).not.toContain('!important');
+    expect(base).toContain('@layer pigeon-dark-email');
+  });
+
+  it('keeps the newsletter scaling pins in the same base block', () => {
+    const base = baseStyle(buildEmailFrame('<table><tr><td>x</td></tr></table>', false));
+    expect(base).toContain('table{max-width:100%}');
+    expect(base).toContain('img{max-width:100%;height:auto}');
+    expect(base).toContain('overflow-wrap:break-word');
+    expect(base).toContain('td,th{overflow-wrap:anywhere}');
+  });
+
+  it('lets the email own stylesheet beat the base reading size', () => {
+    const doc = buildEmailFrame(
+      '<style>p{font-size:11px;line-height:1.2}</style><p>fine print</p>',
+      false,
+    );
+    const styles = [...doc.matchAll(/<style>([^<]*)<\/style>/g)].map((match) => match[1] ?? '');
+    expect(styles).toHaveLength(2);
+    // Base first, sender stylesheet second: document order breaks the
+    // equal-specificity tie, and the sender rule targets the element while the
+    // base only sets an inherited body default.
+    expect(styles[0]).toMatch(/body\{[^}]*font-size:15px/);
+    expect(styles[1]).toContain('p{font-size:11px');
+    expect(doc.indexOf(styles[0])).toBeLessThan(doc.indexOf(styles[1]));
+  });
+
+  it('keeps an inline font-size on the element itself', () => {
+    const doc = buildEmailFrame('<p style="font-size:11px">fine print</p>', false);
+    expect(doc).toContain('style="font-size:11px"');
+    expect(doc).toContain('font-size:15px');
+    // The base never paints over the sender's own surface rules.
+    expect(baseStyle(doc)).toMatch(/^html\{background:#fff/);
+  });
+});
+
+describe('email corpus render pins (S3)', () => {
+  /** The 12 real-world shapes the render matrix screenshots, kept as repo
+   *  fixtures so the DOM-level contract is pinned even when no browser is
+   *  available to take the pictures. */
+  const corpus = (name: string): string =>
+    readFileSync(join(__dirname, 'test-fixtures', 'email-corpus', name), 'utf8');
+
+  it('ships all twelve corpus fixtures', () => {
+    const names = [
+      '01-newsletter-tables.html',
+      '02-inline-images.html',
+      '03-remote-images.html',
+      '04-dark-painted.html',
+      '05-light-painted.html',
+      '06-rtl.html',
+      '07-quoted-reply.html',
+      '08-plain-urls.txt',
+      '09-hostile-obfuscated.html',
+      '10-otp-chip.html',
+      '11-long-unicode.html',
+      '12-mime-subjects.txt',
+    ];
+    for (const name of names) {
+      expect(corpus(name).length, name).toBeGreaterThan(0);
+    }
+  });
+
+  it('renders the hostile fixture inert', () => {
+    const doc = buildEmailFrame(corpus('09-hostile-obfuscated.html'), false);
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    // Scripts: the only script left is the frame's own height bootstrap. The
+    // fixture's mangled `<scr<script>ipt>` converges to an inert tag named
+    // `scr<script`, so this is asserted on the parse tree, not on raw text.
+    const scripts = [...parsed.querySelectorAll('script')];
+    expect(scripts).toHaveLength(1);
+    expect(scripts[0]?.textContent ?? '').toContain('pigeon-frame-height');
+    expect(parsed.body.querySelectorAll('script')).toHaveLength(0);
+
+    const bodyNodes = [...parsed.body.querySelectorAll('*')];
+    // No inline handler survived, in any casing or element.
+    for (const node of bodyNodes) {
+      for (const attribute of Array.from(node.attributes)) {
+        expect(attribute.name.toLowerCase().startsWith('on'), `${node.tagName}.${attribute.name}`).toBe(false);
+        expect(attribute.value).not.toMatch(/^\s*(?:javascript|vbscript)\s*:/i);
+      }
+    }
+    // Hostile payload call sites are gone; the copy around them stays.
+    expect(doc).not.toContain('steal(');
+    expect(doc).not.toContain('track(');
+    // Embedding elements are dropped outright.
+    for (const tag of ['iframe', 'object', 'embed', 'svg', 'math']) {
+      expect(parsed.querySelectorAll(tag), tag).toHaveLength(0);
+    }
+    // The sentence after the hostile block still renders: the sanitizer
+    // neutralizes, it does not truncate the message.
+    expect(parsed.body.textContent ?? '').toContain(
+      'After the hostile block, this sentence must render normally.',
+    );
+    expect(parsed.body.textContent ?? '').toContain('Legit paragraph with hostile attributes');
+  });
+
+  it('never lets the hostile stylesheet fetch a remote stylesheet', () => {
+    const doc = buildEmailFrame(corpus('09-hostile-obfuscated.html'), false);
+    const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(doc)?.[1] ?? '';
+    // The sender's <style> block is preserved verbatim (CSS is the sender's
+    // intent, and the frozen sanitizer zone does not parse stylesheets), so an
+    // `@import` may survive as TEXT. What makes it inert is the frame CSP:
+    // style-src has no remote origin, so the import cannot load and the
+    // fixture stays a dead stylesheet rather than a remote fetch.
+    expect(csp).toMatch(/style-src [^;]*'unsafe-inline'/);
+    expect(csp).not.toMatch(/style-src [^;]*(?:https?:|\*)/);
+    expect(doc.match(/@import/g)?.length ?? 0).toBeLessThanOrEqual(1);
+  });
+
+  it('keeps the raster inline image and drops the svg data uri', () => {
+    const doc = buildEmailFrame(corpus('02-inline-images.html'), false);
+    expect(doc).toContain('data:image/png;base64,');
+    expect(doc).not.toContain('svg+xml');
+    expect(doc).not.toContain('PHN2Zz48c2NyaXB0');
+  });
+
+  it('keeps remote image markup but blocks it in the frame csp', () => {
+    const doc = buildEmailFrame(corpus('03-remote-images.html'), false);
+    // The markup stays so the reader can offer "load images" for it.
+    expect(doc).toContain('https://cdn.example.com/hero.png');
+    expect(doc).toContain('https://track.example.com/pixel.gif');
+    // ...and the default CSP keeps both locked out (no https/http anywhere).
+    const csp = /<meta http-equiv="Content-Security-Policy" content="([^"]+)"/.exec(doc)?.[1] ?? '';
+    expect(csp).toContain('img-src data: blob:;');
+    expect(csp).not.toContain('https:');
+    expect(csp).not.toContain('http:');
+  });
+
+  it('carries the rtl fixture direction (dir=auto html, sender dir=rtl block)', () => {
+    const doc = buildEmailFrame(corpus('06-rtl.html'), false, 'light', 'ar');
+    expect(doc).toContain('<html dir="auto" lang="ar">');
+    // The sender's own direction survives sanitization, so the Arabic block
+    // keeps flowing right-to-left even while the document is dir=auto.
+    expect(doc).toContain('<div dir="rtl" lang="ar"');
+    expect(doc).toContain('مرحبا توماس');
+    expect(doc).toContain('dir="ltr" lang="he"');
+  });
+
+  it('keeps the painted otp chip in both schemes', () => {
+    const light = buildEmailFrame(corpus('10-otp-chip.html'), false);
+    expect(light).toContain('background:#eef2ff');
+    expect(light).toContain('letter-spacing:6px');
+    // In dark the chip is a short-text painted surface, so the adapter keeps
+    // its fill instead of flattening it into the canvas.
+    const dark = buildEmailFrame(corpus('10-otp-chip.html'), false, 'dark');
+    expect(dark).toContain('data-pk="1"');
+    expect(dark).toContain('background-color:rgb(238, 242, 255)!important');
+  });
+
+  it('neutralizes the long light-painted surface in dark', () => {
+    const dark = buildEmailFrame(corpus('05-light-painted.html'), false, 'dark');
+    // Long text is not a button: the fill is stripped so no white glare.
+    expect(dark).not.toContain('data-pk=');
+    expect(dark).not.toContain('background:#ffffff');
+    // The copy is still there, lifted to the dark palette by the override.
+    expect(dark).toContain('White painted surface');
+  });
+
+  it('scales the newsletter table instead of overflowing', () => {
+    const doc = buildEmailFrame(corpus('01-newsletter-tables.html'), false);
+    expect(doc).toContain('<table width="100%"');
+    expect(doc).toContain('table{max-width:100%}');
+    expect(doc).toContain('@media (max-width:600px)');
+  });
+
+  it('keeps a quoted reply nested through its quote levels', () => {
+    const doc = buildEmailFrame(corpus('07-quoted-reply.html'), false);
+    expect(doc.match(/<blockquote/g)).toHaveLength(2);
+    expect(doc).toContain('The rotation window shortened from 90 to 45 days');
+    expect(doc).toContain('Answering below.');
+    expect(doc).toContain('Break-glass is appendix B');
+  });
+
+  it('survives the unicode stress fixture without dropping text', () => {
+    const doc = buildEmailFrame(corpus('11-long-unicode.html'), false);
+    expect(doc).toContain('ピジョンメールは暗号化されたメールサーバーです');
+    expect(doc).toContain('鸽子邮件是一个加密的电子邮件服务器');
+    expect(doc).toContain('📨');
+    expect(doc).toContain('word-break:break-all');
   });
 });

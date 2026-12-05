@@ -49,6 +49,24 @@ export interface ComposeProps {
 
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
+/**
+ * The tabbable controls inside `root`, in DOM order (B-009 focus trap).
+ *
+ * Disabled controls, `aria-hidden` decoration and `tabindex="-1"` elements are
+ * skipped — the hidden file input that backs the attachment button is all
+ * three — because focusing them would either do nothing or pull the trap onto a
+ * control the user cannot see.
+ */
+export function focusableWithin(root: HTMLElement): HTMLElement[] {
+  const selector = 'a[href], button, input, select, textarea, [contenteditable="true"], [tabindex]';
+  return [...root.querySelectorAll<HTMLElement>(selector)].filter((element) => {
+    if (element.hasAttribute('disabled') || element.getAttribute('aria-hidden') === 'true') {
+      return false;
+    }
+    return element.tabIndex >= 0;
+  });
+}
+
 /** Server limits (docs/API.md): ≤ 10 attachments, ≤ 25 MB decoded total. */
 const MAX_ATTACHMENTS = 10;
 const MAX_TOTAL_BYTES = 25 * 1024 * 1024;
@@ -282,6 +300,7 @@ export default function Compose({
   const bodyRef = useRef<HTMLDivElement>(null);
   const formRef = useRef<HTMLFormElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dialogRef = useRef<HTMLDivElement>(null);
   const attachmentSeq = useRef((seed.attachments ?? []).length);
 
   // Set initial rich-text content once (contentEditable is uncontrolled).
@@ -294,6 +313,63 @@ export default function Compose({
       initialised.current = true;
     }
   }, [seed.body]);
+
+  /**
+   * B-009: the compose box is a real modal.
+   *
+   * `role="dialog" aria-modal="true"` plus the inert page behind it only stop
+   * the *page* from being reached; without a trap, Tab walked out of the
+   * overlay into the browser chrome, and closing the box left focus on `<body>`
+   * instead of the control that opened it. So: focus lands inside the dialog on
+   * open (the seed effect below then moves it to the To field, or to the body of
+   * a reply), Tab and Shift+Tab cycle within the dialog, and unmounting returns
+   * focus to the opener.
+   */
+  useEffect(() => {
+    const opener = document.activeElement instanceof HTMLElement ? document.activeElement : null;
+    const dialog = dialogRef.current;
+    if (dialog !== null) {
+      focusableWithin(dialog)[0]?.focus();
+    }
+
+    const onKeyDown = (event: KeyboardEvent) => {
+      if (event.key !== 'Tab') {
+        return;
+      }
+      const root = dialogRef.current;
+      if (root === null) {
+        return;
+      }
+      const items = focusableWithin(root);
+      if (items.length === 0) {
+        event.preventDefault();
+        return;
+      }
+      const first = items[0];
+      const last = items[items.length - 1];
+      const active = document.activeElement;
+      const outside = active === null || !root.contains(active);
+      if (event.shiftKey) {
+        if (outside || active === first) {
+          event.preventDefault();
+          last.focus();
+        }
+      } else if (outside || active === last) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      // The opener may already be gone (the message list re-rendered under the
+      // dialog); focusing a detached node would throw away the user's place.
+      if (opener !== null && opener.isConnected) {
+        opener.focus();
+      }
+    };
+  }, []);
 
   useEffect(() => {
     if (seed.to.length > 0) {
@@ -650,7 +726,7 @@ export default function Compose({
         close();
       }
     }}>
-      <div className="compose" role="dialog" aria-modal="true" aria-labelledby="compose-title">
+      <div className="compose" role="dialog" aria-modal="true" aria-labelledby="compose-title" ref={dialogRef}>
         <header className="compose__head">
           <span className="compose__glyph" aria-hidden="true">
             <PenLine size={17} />

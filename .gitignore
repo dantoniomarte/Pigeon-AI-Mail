@@ -38,3 +38,6 @@ Thumbs.db
 
 # Local-only private-name patterns for the hygiene gate (never commit)
 scripts/hygiene.private.patterns
+
+# Generated email render matrix screenshots (reports are tracked)
+web/render-matrix/*.png

@@ -83,4 +83,48 @@ describe('filter popover (issue #143 redesign)', () => {
     render(<MailList {...baseProps({ items: [], deliveredOptions: undefined })} />);
     expect(screen.queryByRole('button', { name: /filters/i })).toBeNull();
   });
+
+  /**
+   * T3 / audit item 10: the bulk bar sits ABOVE the filters row instead of
+   * replacing it.
+   *
+   * Replacing the segmented control and the Filters button while a selection
+   * was live hid the only way to narrow the list — the user had to drop the
+   * selection to change which rows they were selecting in the first place.
+   * Both stay visible now; the bulk bar keeps every behaviour it had.
+   */
+  it('keeps the filters row visible while a bulk selection is active', () => {
+    const props = baseProps({
+      items,
+      onMarkReadBulk: vi.fn().mockResolvedValue({ applied: [], failed: [] }),
+      onMoveBulk: vi.fn().mockResolvedValue({ applied: [], failed: [] }),
+    });
+    render(<MailList {...props} />);
+
+    // Idle: the filters row is on screen and no bulk bar exists yet.
+    expect(screen.getByRole('button', { name: /filters/i })).toBeTruthy();
+    expect(document.querySelector('.bulk-bar')).toBeNull();
+
+    // Select every visible row (the master checkbox) — the bulk bar appears.
+    fireEvent.click(screen.getByLabelText('Select all'));
+    const bar = document.querySelector('.bulk-bar');
+    expect(bar).not.toBeNull();
+
+    // ...and the filter affordances are still there, both of them.
+    expect(screen.getByRole('button', { name: /filters/i })).toBeTruthy();
+    expect(screen.getByRole('group', { name: 'All' })).toBeTruthy();
+
+    // Both live in the header, bulk bar first: it is an action strip over the
+    // filters, not a replacement for them.
+    const head = document.querySelector('.mail-list__head') as HTMLElement;
+    const filtersRow = head.querySelector('.mail-list__filters') as HTMLElement;
+    expect(filtersRow).not.toBeNull();
+    expect(
+      (bar as HTMLElement).compareDocumentPosition(filtersRow) & Node.DOCUMENT_POSITION_FOLLOWING,
+    ).toBeTruthy();
+
+    // The filters still work with the selection live.
+    fireEvent.click(screen.getByRole('button', { name: /filters/i }));
+    expect(screen.getByText(/delivered to/i)).toBeTruthy();
+  });
 });

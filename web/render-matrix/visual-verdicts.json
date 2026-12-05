@@ -1,0 +1,98 @@
+{
+  "01-newsletter-tables.light": {
+    "verdict": "PASS",
+    "notes": "600px digest table centered inside the 900px frame (x~150-750), two-column row aligned, orange CTA with white label, footer band. No horizontal overflow."
+  },
+  "01-newsletter-tables.dark": {
+    "verdict": "PASS",
+    "notes": "Header band and orange cells preserved as painted surfaces with contrasting text; body copy lifted to light ink; light gray bands neutralized so there is no white glare. Symmetric with light."
+  },
+  "02-inline-images.light": {
+    "verdict": "PASS-NOTE",
+    "notes": "Raster data-URI dot renders (24px red square). The SVG data-URI image keeps its alt text and renders as a broken-image glyph because the frozen sanitizer strips the src and keeps the element."
+  },
+  "02-inline-images.dark": {
+    "verdict": "PASS-NOTE",
+    "notes": "Same geometry on the dark canvas; copy legible; raster dot visible; SVG attempt still a broken-image glyph (src stripped)."
+  },
+  "03-remote-images.light": {
+    "verdict": "PASS",
+    "notes": "Remote hero renders as a broken-image glyph with alt 'hero' (CSP blocks the fetch) and the 1x1 tracking pixel is invisible: the default CSP is doing its job."
+  },
+  "03-remote-images.dark": {
+    "verdict": "PASS",
+    "notes": "Identical blocking behavior on the dark canvas; copy legible."
+  },
+  "04-dark-painted.light": {
+    "verdict": "PASS",
+    "notes": "Sender's dark card preserved with rounded corners, orange heading and light body copy; legible on the white frame."
+  },
+  "04-dark-painted.dark": {
+    "verdict": "PASS-NOTE",
+    "notes": "Card fill neutralized into the dark canvas (no double adaptation, no dark-on-dark) and all copy is legible; the sender's orange accent is flattened to the frame's light ink by the frozen override layer."
+  },
+  "05-light-painted.light": {
+    "verdict": "PASS",
+    "notes": "White card with hairline border, dark primary copy and muted secondary line."
+  },
+  "05-light-painted.dark": {
+    "verdict": "PASS-NOTE",
+    "notes": "White fill neutralized to the dark canvas, border dimmed, copy light: no white box left. The muted secondary line loses its tonal step because the frozen override lifts every text color."
+  },
+  "06-rtl.light": {
+    "verdict": "PASS",
+    "notes": "Arabic block flows right-to-left (heading and body right-aligned), mixed English inline sits correctly inside the Arabic sentence, and the Hebrew dir=ltr paragraph stays left-aligned."
+  },
+  "06-rtl.dark": {
+    "verdict": "PASS",
+    "notes": "Same RTL geometry and bidi behavior on the dark canvas; text legible."
+  },
+  "07-quoted-reply.light": {
+    "verdict": "PASS",
+    "notes": "Two nested quote rails with indentation, muted quote ink, answer above and after the quote; readable hierarchy."
+  },
+  "07-quoted-reply.dark": {
+    "verdict": "PASS",
+    "notes": "Rails dimmed to the dark border tone, quote copy legible, hierarchy intact."
+  },
+  "08-plain-urls.light": {
+    "verdict": "PASS",
+    "notes": "Plain-text message: paragraphs and single line breaks preserved, https and www URLs linkified, no overflow, signature block intact."
+  },
+  "08-plain-urls.dark": {
+    "verdict": "PASS",
+    "notes": "Same layout on the dark canvas with the dark link color; legible."
+  },
+  "09-hostile-obfuscated.light": {
+    "verdict": "PASS-NOTE",
+    "notes": "Nothing executed: no script ran, all on* handlers and scriptable hrefs are gone, and the trailing sentence renders. Visible residue, all inert: three href-stripped anchors still read as link-colored text, the mangled <scr<script> converges to literal 'ipt>alert(4)ipt>', and the stripped-action <form><input> renders as an empty text box."
+  },
+  "09-hostile-obfuscated.dark": {
+    "verdict": "PASS-NOTE",
+    "notes": "Same inert result on the dark canvas; the leftover input box is dark-styled and the literal residue is legible."
+  },
+  "10-otp-chip.light": {
+    "verdict": "PASS",
+    "notes": "Lavender chip with indigo monospace code, wide letter spacing and rounded corners; expiry line in amber."
+  },
+  "10-otp-chip.dark": {
+    "verdict": "PASS",
+    "notes": "Chip preserved as a light lavender surface with indigo code (intentional painted-surface preservation, readable and copyable); expiry line legible though its amber accent is flattened."
+  },
+  "11-long-unicode.light": {
+    "verdict": "PASS",
+    "notes": "CJK, emoji and combining marks render; the 100-character unbreakable run wraps inside the 900px frame instead of overflowing."
+  },
+  "11-long-unicode.dark": {
+    "verdict": "PASS",
+    "notes": "Same glyph coverage and wrapping on the dark canvas; legible."
+  },
+  "12-mime-subjects.light": {
+    "verdict": "PASS",
+    "notes": "Header-subject fixture rendered as a text body verbatim; the encoded words are decodeMimeWords' contract and are pinned in api.textrender.test.ts, not in a body render."
+  },
+  "12-mime-subjects.dark": {
+    "verdict": "PASS",
+    "notes": "Same text on the dark canvas; legible."
+  }
+}

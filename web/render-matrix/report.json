@@ -1,0 +1,330 @@
+{
+  "task": "T4 (S3) email render matrix",
+  "generatedAt": "2026-12-05T23:04:52.569Z",
+  "viewport": {
+    "width": 900,
+    "height": 1200
+  },
+  "corpus": "src/test-fixtures/email-corpus",
+  "browserAvailable": true,
+  "browser": {
+    "kind": "chrome",
+    "label": "playwright cache chromium_headless_shell-1243/chrome-headless-shell-linux64/chrome-headless-shell"
+  },
+  "fixtures": [
+    {
+      "id": "01-newsletter-tables",
+      "file": "01-newsletter-tables.html",
+      "scheme": "light",
+      "bytes": 3162,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/01-newsletter-tables.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "600px digest table centered inside the 900px frame (x~150-750), two-column row aligned, orange CTA with white label, footer band. No horizontal overflow."
+      }
+    },
+    {
+      "id": "01-newsletter-tables",
+      "file": "01-newsletter-tables.html",
+      "scheme": "dark",
+      "bytes": 5714,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/01-newsletter-tables.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Header band and orange cells preserved as painted surfaces with contrasting text; body copy lifted to light ink; light gray bands neutralized so there is no white glare. Symmetric with light."
+      }
+    },
+    {
+      "id": "02-inline-images",
+      "file": "02-inline-images.html",
+      "scheme": "light",
+      "bytes": 2092,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/02-inline-images.light.png",
+      "verdict": {
+        "verdict": "PASS-NOTE",
+        "notes": "Raster data-URI dot renders (24px red square). The SVG data-URI image keeps its alt text and renders as a broken-image glyph because the frozen sanitizer strips the src and keeps the element."
+      }
+    },
+    {
+      "id": "02-inline-images",
+      "file": "02-inline-images.html",
+      "scheme": "dark",
+      "bytes": 3012,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/02-inline-images.dark.png",
+      "verdict": {
+        "verdict": "PASS-NOTE",
+        "notes": "Same geometry on the dark canvas; copy legible; raster dot visible; SVG attempt still a broken-image glyph (src stripped)."
+      }
+    },
+    {
+      "id": "03-remote-images",
+      "file": "03-remote-images.html",
+      "scheme": "light",
+      "bytes": 2041,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/03-remote-images.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Remote hero renders as a broken-image glyph with alt 'hero' (CSP blocks the fetch) and the 1x1 tracking pixel is invisible: the default CSP is doing its job."
+      }
+    },
+    {
+      "id": "03-remote-images",
+      "file": "03-remote-images.html",
+      "scheme": "dark",
+      "bytes": 2961,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/03-remote-images.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Identical blocking behavior on the dark canvas; copy legible."
+      }
+    },
+    {
+      "id": "04-dark-painted",
+      "file": "04-dark-painted.html",
+      "scheme": "light",
+      "bytes": 2146,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/04-dark-painted.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Sender's dark card preserved with rounded corners, orange heading and light body copy; legible on the white frame."
+      }
+    },
+    {
+      "id": "04-dark-painted",
+      "file": "04-dark-painted.html",
+      "scheme": "dark",
+      "bytes": 2997,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/04-dark-painted.dark.png",
+      "verdict": {
+        "verdict": "PASS-NOTE",
+        "notes": "Card fill neutralized into the dark canvas (no double adaptation, no dark-on-dark) and all copy is legible; the sender's orange accent is flattened to the frame's light ink by the frozen override layer."
+      }
+    },
+    {
+      "id": "05-light-painted",
+      "file": "05-light-painted.html",
+      "scheme": "light",
+      "bytes": 2107,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/05-light-painted.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "White card with hairline border, dark primary copy and muted secondary line."
+      }
+    },
+    {
+      "id": "05-light-painted",
+      "file": "05-light-painted.html",
+      "scheme": "dark",
+      "bytes": 2972,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/05-light-painted.dark.png",
+      "verdict": {
+        "verdict": "PASS-NOTE",
+        "notes": "White fill neutralized to the dark canvas, border dimmed, copy light: no white box left. The muted secondary line loses its tonal step because the frozen override lifts every text color."
+      }
+    },
+    {
+      "id": "06-rtl",
+      "file": "06-rtl.html",
+      "scheme": "light",
+      "bytes": 2264,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/06-rtl.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Arabic block flows right-to-left (heading and body right-aligned), mixed English inline sits correctly inside the Arabic sentence, and the Hebrew dir=ltr paragraph stays left-aligned."
+      }
+    },
+    {
+      "id": "06-rtl",
+      "file": "06-rtl.html",
+      "scheme": "dark",
+      "bytes": 3184,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/06-rtl.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Same RTL geometry and bidi behavior on the dark canvas; text legible."
+      }
+    },
+    {
+      "id": "07-quoted-reply",
+      "file": "07-quoted-reply.html",
+      "scheme": "light",
+      "bytes": 2401,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/07-quoted-reply.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Two nested quote rails with indentation, muted quote ink, answer above and after the quote; readable hierarchy."
+      }
+    },
+    {
+      "id": "07-quoted-reply",
+      "file": "07-quoted-reply.html",
+      "scheme": "dark",
+      "bytes": 3307,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/07-quoted-reply.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Rails dimmed to the dark border tone, quote copy legible, hierarchy intact."
+      }
+    },
+    {
+      "id": "08-plain-urls",
+      "file": "08-plain-urls.txt",
+      "scheme": "light",
+      "bytes": 2320,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/08-plain-urls.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Plain-text message: paragraphs and single line breaks preserved, https and www URLs linkified, no overflow, signature block intact."
+      }
+    },
+    {
+      "id": "08-plain-urls",
+      "file": "08-plain-urls.txt",
+      "scheme": "dark",
+      "bytes": 3240,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/08-plain-urls.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Same layout on the dark canvas with the dark link color; legible."
+      }
+    },
+    {
+      "id": "09-hostile-obfuscated",
+      "file": "09-hostile-obfuscated.html",
+      "scheme": "light",
+      "bytes": 2190,
+      "scripts": 1,
+      "scriptTagsRaw": 3,
+      "screenshot": "render-matrix/09-hostile-obfuscated.light.png",
+      "verdict": {
+        "verdict": "PASS-NOTE",
+        "notes": "Nothing executed: no script ran, all on* handlers and scriptable hrefs are gone, and the trailing sentence renders. Visible residue, all inert: three href-stripped anchors still read as link-colored text, the mangled <scr<script> converges to literal 'ipt>alert(4)ipt>', and the stripped-action <form><input> renders as an empty text box."
+      }
+    },
+    {
+      "id": "09-hostile-obfuscated",
+      "file": "09-hostile-obfuscated.html",
+      "scheme": "dark",
+      "bytes": 3092,
+      "scripts": 1,
+      "scriptTagsRaw": 3,
+      "screenshot": "render-matrix/09-hostile-obfuscated.dark.png",
+      "verdict": {
+        "verdict": "PASS-NOTE",
+        "notes": "Same inert result on the dark canvas; the leftover input box is dark-styled and the literal residue is legible."
+      }
+    },
+    {
+      "id": "10-otp-chip",
+      "file": "10-otp-chip.html",
+      "scheme": "light",
+      "bytes": 2133,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/10-otp-chip.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Lavender chip with indigo monospace code, wide letter spacing and rounded corners; expiry line in amber."
+      }
+    },
+    {
+      "id": "10-otp-chip",
+      "file": "10-otp-chip.html",
+      "scheme": "dark",
+      "bytes": 3644,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/10-otp-chip.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Chip preserved as a light lavender surface with indigo code (intentional painted-surface preservation, readable and copyable); expiry line legible though its amber accent is flattened."
+      }
+    },
+    {
+      "id": "11-long-unicode",
+      "file": "11-long-unicode.html",
+      "scheme": "light",
+      "bytes": 2273,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/11-long-unicode.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "CJK, emoji and combining marks render; the 100-character unbreakable run wraps inside the 900px frame instead of overflowing."
+      }
+    },
+    {
+      "id": "11-long-unicode",
+      "file": "11-long-unicode.html",
+      "scheme": "dark",
+      "bytes": 3193,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/11-long-unicode.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Same glyph coverage and wrapping on the dark canvas; legible."
+      }
+    },
+    {
+      "id": "12-mime-subjects",
+      "file": "12-mime-subjects.txt",
+      "scheme": "light",
+      "bytes": 2146,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/12-mime-subjects.light.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Header-subject fixture rendered as a text body verbatim; the encoded words are decodeMimeWords' contract and are pinned in api.textrender.test.ts, not in a body render."
+      }
+    },
+    {
+      "id": "12-mime-subjects",
+      "file": "12-mime-subjects.txt",
+      "scheme": "dark",
+      "bytes": 3066,
+      "scripts": 1,
+      "scriptTagsRaw": 1,
+      "screenshot": "render-matrix/12-mime-subjects.dark.png",
+      "verdict": {
+        "verdict": "PASS",
+        "notes": "Same text on the dark canvas; legible."
+      }
+    }
+  ],
+  "status": "ok",
+  "screenshotCount": 24
+}

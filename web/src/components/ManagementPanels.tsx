@@ -121,7 +121,7 @@ export function TemplatesPanel({ apiKey, notify }: PanelsProps): JSX.Element {
         <p>{t('settings.templatesBody')}</p>
       </div>
       {state === 'loading' ? <Loader2 className="spin" aria-hidden="true" /> : null}
-      {state === 'error' ? <p role="alert" className="settings__error"><AlertTriangle size={14} /> {t('common.error')}</p> : null}
+      {state === 'error' ? <p role="alert" className="field__error"><AlertTriangle size={14} /> {t('common.error')}</p> : null}
       {state === 'ready' ? (
         templates.length === 0 ? (
           <p className="panel__empty">{t('settings.noTemplates')}</p>
@@ -194,7 +194,7 @@ export function TemplatesPanel({ apiKey, notify }: PanelsProps): JSX.Element {
           <span className="field__label">{t('settings.tplBody')}</span>
           <textarea className="input" rows={3} value={text} onChange={(e) => setText(e.target.value)} placeholder={t('settings.tplBodyPlaceholder')} />
         </label>
-        {error !== null ? <p className="settings__error" role="alert">{error}</p> : null}
+        {error !== null ? <p className="field__error" role="alert">{error}</p> : null}
         <button type="submit" className="btn btn--primary" disabled={creating}>
           {creating ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <Plus size={15} aria-hidden="true" />}
           {t('settings.createTemplate')}
@@ -241,7 +241,7 @@ export function DomainsPanel({ apiKey }: PanelsProps): JSX.Element {
         <p>{t('settings.domainsBody')}</p>
       </div>
       {state === 'loading' ? <Loader2 className="spin" aria-hidden="true" /> : null}
-      {state === 'error' ? <p role="alert" className="settings__error"><AlertTriangle size={14} /> {t('common.error')}</p> : null}
+      {state === 'error' ? <p role="alert" className="field__error"><AlertTriangle size={14} /> {t('common.error')}</p> : null}
       {state === 'ready' ? (
         domains.length === 0 ? (
           <p className="panel__empty">{t('settings.noDomains')}</p>
@@ -334,7 +334,7 @@ export function SuppressionsPanel({ apiKey, notify }: PanelsProps): JSX.Element 
         <p>{t('settings.suppressionsBody')}</p>
       </div>
       {state === 'loading' ? <Loader2 className="spin" aria-hidden="true" /> : null}
-      {state === 'error' ? <p role="alert" className="settings__error"><AlertTriangle size={14} /> {t('common.error')}</p> : null}
+      {state === 'error' ? <p role="alert" className="field__error"><AlertTriangle size={14} /> {t('common.error')}</p> : null}
       {state === 'ready' ? (
         entries.length === 0 ? (
           <p className="panel__empty">{t('settings.noSuppressions')}</p>

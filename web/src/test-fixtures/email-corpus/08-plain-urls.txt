@@ -1,0 +1,11 @@
+Hi Tomás,
+
+Here is the staging link: https://staging.stellarworks.io/keys?rotate=45 please review before Thursday.
+Short form also works: www.stellarworks.io/blog/rtl-support
+Ping me at nora@stellarworks.io or check issue #4128.
+
+Sent from my pigeon.
+
+--
+Nora Vega
+Stellarworks — Legal & Ops

@@ -1,15 +1,18 @@
 import { render, screen } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 
 import { SecurityPanel } from './SecurityPanel';
 
-// The panel reads the enrollment state at mount; only enroll2fa drives the
-// enrollment screen under test here.
+// The panel reads the enrollment state at mount; only enroll2fa and activate2fa
+// drive the enrollment screen under test here.
 vi.mock('../api', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../api')>();
   return {
     ...actual,
+    activate2fa: vi.fn(),
     enroll2fa: vi.fn(() =>
       Promise.resolve({
         secret_base32: 'JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP',
@@ -57,5 +60,33 @@ describe('security panel enrollment', () => {
     await user.click(screen.getByRole('button', { name: 'Enroll 2FA' }));
 
     expect(await screen.findByText('JBSWY3DPEHPK3PXPJBSWY3DPEHPK3PXP')).toBeInTheDocument();
+  });
+});
+
+/**
+ * Audit S5: the panel's error line carried `settings__error`, a class with no
+ * rule anywhere — the failure rendered as unstyled body text next to the styled
+ * `.field__error` lines of every other settings panel.
+ */
+describe('security panel error styling', () => {
+  it('renders the failure with the settings error hook that has a rule', async () => {
+    const api = await import('../api');
+    vi.mocked(api.activate2fa).mockRejectedValueOnce(new Error('bad code'));
+    const user = userEvent.setup();
+    render(<SecurityPanel notify={vi.fn()} />);
+
+    await user.click(screen.getByRole('button', { name: 'Enroll 2FA' }));
+    await screen.findByRole('img', { name: '2FA QR code' });
+    await user.type(screen.getByLabelText('6-digit code'), '000000');
+    await user.click(screen.getByRole('button', { name: 'Activate' }));
+
+    const alert = await screen.findByRole('alert');
+    expect(alert).toHaveTextContent('Wrong or expired code');
+    // The class must be one the stylesheet actually styles.
+    expect(alert.className).toBe('field__error');
+
+    const css = readFileSync(join(__dirname, '..', 'styles', 'components.css'), 'utf8');
+    const rule = css.slice(css.indexOf('.field__error {'));
+    expect(rule.slice(0, rule.indexOf('}'))).toContain('color: var(--bad)');
   });
 });

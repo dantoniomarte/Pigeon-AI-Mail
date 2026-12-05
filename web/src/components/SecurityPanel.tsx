@@ -228,7 +228,7 @@ export function SecurityPanel({ notify }: SecurityPanelProps): JSX.Element {
               placeholder="123456"
             />
           </label>
-          {error !== null ? <p className="settings__error" role="alert"><AlertTriangle size={14} /> {error}</p> : null}
+          {error !== null ? <p className="field__error" role="alert"><AlertTriangle size={14} /> {error}</p> : null}
           <div className="security__actions">
             <button type="button" className="btn btn--primary" onClick={confirmActivate} disabled={busy || !code.trim()}>
               {busy ? <Loader2 size={15} className="spin" aria-hidden="true" /> : <ShieldCheck size={15} aria-hidden="true" />}

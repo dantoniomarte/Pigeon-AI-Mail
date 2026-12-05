@@ -331,3 +331,75 @@ describe('folder pagination (Gitea #7)', () => {
     expect(draftUrls).toContain('/v1/drafts?limit=100&offset=2');
   });
 });
+
+/**
+ * T3 (approved 04 direction): ONE global search.
+ *
+ * Production had a search box inside the mail list header — a per-folder search
+ * that vanished when the pane did. The approved direction keeps a single
+ * search surface for the whole workspace, centred in the top bar, with ⌘K /
+ * Ctrl+K focusing it from anywhere. Both are declared-new (S5): the list-local
+ * box is gone, and the shortcut did not exist before.
+ */
+describe('global top-bar search (T3)', () => {
+  beforeEach(() => {
+    localStorage.setItem(API_KEY_STORAGE, 'pk_test_key');
+  });
+
+  afterEach(() => {
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it('keeps exactly one search input, in the top bar, and filters the list with it', async () => {
+    installApi();
+    const user = userEvent.setup();
+    render(<App />);
+    await waitFor(() => expect(screen.getByText('Message one')).toBeInTheDocument());
+
+    // One search surface for the whole document, and it lives in the top bar.
+    const inputs = [...document.querySelectorAll<HTMLInputElement>('input[type="search"]')];
+    expect(inputs).toHaveLength(1);
+    const input = inputs[0];
+    expect(input.closest('.topbar-search')).not.toBeNull();
+    // The list-local box is gone, not merely hidden.
+    expect(document.querySelector('.mail-list__search')).toBeNull();
+    expect(input.getAttribute('placeholder')).toBe('Search sender or subject');
+
+    await user.type(input, 'two');
+    await waitFor(() => expect(screen.queryByText('Message one')).not.toBeInTheDocument());
+    expect(screen.getByText('Message two')).toBeInTheDocument();
+
+    // Clear empties the field and restores the whole listing.
+    await user.click(within(input.closest('.global-search') as HTMLElement).getByRole('button', { name: 'Close' }));
+    expect(input.value).toBe('');
+    await waitFor(() => expect(screen.getByText('Message one')).toBeInTheDocument());
+    expect(screen.getByText('Message two')).toBeInTheDocument();
+  });
+
+  it('focuses the global search with ⌘K and Ctrl+K, but never while typing', async () => {
+    installApi();
+    render(<App />);
+    await waitFor(() => expect(document.querySelector('.topbar-search input')).not.toBeNull());
+    const input = document.querySelector('.topbar-search input') as HTMLInputElement;
+
+    // ⌘K from the document body.
+    input.blur();
+    fireEvent.keyDown(window, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(input);
+
+    // Ctrl+K on a non-Apple keyboard does the same.
+    input.blur();
+    fireEvent.keyDown(window, { key: 'K', ctrlKey: true });
+    expect(document.activeElement).toBe(input);
+
+    // A keydown typed into another field is never hijacked: focusing the
+    // search would steal the caret out of what the user is writing.
+    const other = document.createElement('input');
+    document.body.appendChild(other);
+    other.focus();
+    fireEvent.keyDown(other, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(other);
+    other.remove();
+  });
+});

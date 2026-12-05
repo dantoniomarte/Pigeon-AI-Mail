@@ -5,6 +5,7 @@ import {
   X,
   ArrowLeft,
   ArrowRight,
+  ChevronDown,
   ChevronLeft,
   Forward,
   Lock,
@@ -56,6 +57,14 @@ export const ATTACHMENT_WARNING_BYTES = 25 * 1024 * 1024;
  * that only prints whole percent; the final update is never throttled away.
  */
 export const ATTACHMENT_PROGRESS_THROTTLE_MS = 100;
+
+/**
+ * How far one ↑/↓ keypress moves the email body (approved 04 direction).
+ *
+ * A step, not a page: the reader is skimming a long message, and 180px keeps
+ * the line the eye was on in view.
+ */
+export const READER_SCROLL_STEP = 180;
 
 /** Whether one streamed-download chunk may re-render the progress (Gitea #48).
  *
@@ -202,6 +211,22 @@ export default function MailView({
 }: MailViewProps): JSX.Element {
   const { t, i18n } = useTranslation();
   const isSent = mode === 'sent';
+  /**
+   * Landmark name of the reader (audit S5).
+   *
+   * The panel is a `region`, so its `aria-label` is what a screen reader
+   * announces when navigating by landmark: hard-coding "Inbox" made the Sent,
+   * Spam and Trash readers lie about the folder they were showing. The name is
+   * derived from the props the reader already receives, reusing the existing
+   * folder keys instead of adding a parallel set.
+   */
+  const readerLabel = isSent
+    ? t('mail.sent')
+    : folder === 'spam'
+      ? t('nav.spam')
+      : folder === 'trash'
+        ? t('nav.trash')
+        : t('mail.inbox');
   // The sent reader's delete is permanent and irreversible, so the first click
   // only arms the confirmation; a different message disarms it again.
   const [confirmDelete, setConfirmDelete] = useState(false);
@@ -342,8 +367,11 @@ export default function MailView({
     };
   }, [mode, message]);
 
-  // J/K and the arrow keys walk the list the reader was opened from, as long as
-  // the user is not typing somewhere and no other handler took the key first.
+  // ←/→ walk the list the reader was opened from (older / newer); ↑/↓ belong
+  // to the email body and move it only when it actually overflows. K/J stay as
+  // the letter aliases production had, as long as the user is not typing
+  // somewhere and no other handler took the key first.
+  const scrollRef = useRef<HTMLDivElement | null>(null);
   const readerOpen = message !== null || state === 'loading';
   useEffect(() => {
     if (onNavigate === undefined || !readerOpen || !shortcutsEnabled) {
@@ -364,8 +392,8 @@ export default function MailView({
       if (document.querySelector('[aria-modal="true"]') !== null) {
         return;
       }
-      const older = event.key === 'k' || event.key === 'K' || event.key === 'ArrowUp';
-      const newer = event.key === 'j' || event.key === 'J' || event.key === 'ArrowDown';
+      const older = event.key === 'ArrowLeft' || event.key === 'k' || event.key === 'K';
+      const newer = event.key === 'ArrowRight' || event.key === 'j' || event.key === 'J';
       if (older && prevId !== null) {
         event.preventDefault();
         onNavigate(prevId);
@@ -374,6 +402,17 @@ export default function MailView({
       if (newer && nextId !== null) {
         event.preventDefault();
         onNavigate(nextId);
+        return;
+      }
+      if (event.key === 'ArrowUp' || event.key === 'ArrowDown') {
+        // The body scrolls only when there is something to scroll: a short
+        // message ignores the keys instead of swallowing them.
+        const scroller = scrollRef.current;
+        if (scroller === null || scroller.scrollHeight <= scroller.clientHeight + 1) {
+          return;
+        }
+        event.preventDefault();
+        scroller.scrollTop += event.key === 'ArrowDown' ? READER_SCROLL_STEP : -READER_SCROLL_STEP;
       }
     };
     window.addEventListener('keydown', onKeyDown);
@@ -688,6 +727,36 @@ export default function MailView({
             </time>
           </div>
 
+          {/* Technical details (approved 04 direction): a disclosure, never a
+              data dump. Only rows the payload can actually fill are rendered:
+              the seal (a `sealed_body` is XChaCha20-Poly1305 ciphertext, see
+              SECURITY.md) and the TLS version the message arrived over
+              (`auth.tls`). `MessageDetail` carries no sender-key and no
+              Message-ID, so those prototype rows are deliberately absent
+              instead of being invented. */}
+          {message.sealed_body !== undefined || message.auth?.tls !== undefined ? (
+            <details className="reader__details">
+              <summary>
+                <span>{t('reader.details')}</span>
+                <ChevronDown size={12} aria-hidden="true" />
+              </summary>
+              <dl className="reader__details-grid">
+                {message.sealed_body !== undefined ? (
+                  <>
+                    <dt>{t('reader.sealedWith')}</dt>
+                    <dd>XChaCha20-Poly1305</dd>
+                  </>
+                ) : null}
+                {message.auth?.tls !== undefined ? (
+                  <>
+                    <dt>{t('reader.receivedVia')}</dt>
+                    <dd>{message.auth.tls}</dd>
+                  </>
+                ) : null}
+              </dl>
+            </details>
+          ) : null}
+
           {!isSent && message.auth !== undefined ? (
             <div className="verdicts" aria-label={t('mail.authTitle')}>
               <VerdictChip name={t('mail.spf')} value={auth.spf} />
@@ -886,7 +955,7 @@ export default function MailView({
   };
 
   return (
-    <section className="reader" aria-label={t('mail.inbox')}>
+    <section className="reader" aria-label={readerLabel}>
       <header className="reader__bar">
         <button type="button" className="icon-btn reader__back" onClick={onBack} aria-label={t('common.back')}>
           <ChevronLeft size={19} />
@@ -903,8 +972,8 @@ export default function MailView({
                   onNavigate(prevId);
                 }
               }}
-              aria-label={`${t('mail.older')} (K / ↑)`}
-              title={`${t('mail.older')} (K / ↑)`}
+              aria-label={`${t('mail.older')} (K / ←)`}
+              title={`${t('mail.older')} (K / ←)`}
             >
               <ArrowLeft size={17} />
             </button>
@@ -917,8 +986,8 @@ export default function MailView({
                   onNavigate(nextId);
                 }
               }}
-              aria-label={`${t('mail.newer')} (J / ↓)`}
-              title={`${t('mail.newer')} (J / ↓)`}
+              aria-label={`${t('mail.newer')} (J / →)`}
+              title={`${t('mail.newer')} (J / →)`}
             >
               <ArrowRight size={17} />
             </button>
@@ -1028,7 +1097,7 @@ export default function MailView({
           ) : null}
         </div>
       </header>
-      <div className="reader__scroll">{renderContent()}</div>
+      <div className="reader__scroll" ref={scrollRef}>{renderContent()}</div>
     </section>
   );
 }

@@ -64,6 +64,42 @@ describe('unread row affordance', () => {
     expect(readRow?.classList.contains('is-unread')).toBe(false);
     expect(within(readRow as HTMLElement).queryByRole('img', { name: 'Unread' })).not.toBeInTheDocument();
   });
+
+  /**
+   * T3 (approved 04 direction): compact rows.
+   *
+   * The row keeps production's three lines — name+time / subject / snippet
+   * with its flags — and gains the approved density: a 32px avatar and 10px of
+   * vertical padding. The structure pin below is what keeps a later density
+   * pass from dropping a line to look smaller.
+   */
+  it('keeps the three-line row structure while it compacts', () => {
+    render(
+      <MailList
+        {...mailListProps([
+          {
+            id: 'row-compact',
+            from: 'Mara Alvarez <mara@estudio-norte.example>',
+            subject: 'Compact subject',
+            createdAt: '2026-02-03T10:00:00Z',
+            preview: 'Snippet inside the row',
+            unread: true,
+            encrypted: true,
+          },
+        ])}
+      />,
+    );
+
+    const row = screen.getByText('Compact subject').closest('button') as HTMLElement;
+    // Line 1: sender + time. Line 2: subject. Line 3: snippet + flags.
+    expect(row.querySelector('.mail-row__top .mail-row__from')?.textContent).toContain('Mara');
+    expect(row.querySelector('.mail-row__top .mail-row__time')).not.toBeNull();
+    expect(row.querySelector('.mail-row__subject')?.textContent).toBe('Compact subject');
+    expect(row.querySelector('.mail-row__preview')?.textContent).toBe('Snippet inside the row');
+    expect(row.querySelector('.mail-row__badges .badge--enc')).not.toBeNull();
+    // The avatar is still the row's first block (a compact row, not a list item).
+    expect(row.querySelector('.avatar')).not.toBeNull();
+  });
 });
 
 function messageFixture(partial: Partial<MessageDetail>): MessageDetail {
@@ -374,6 +410,150 @@ describe('reading round fixes', () => {
     expect(container.querySelector('.reader__body--html')).not.toBeNull();
   });
 
+  /**
+   * T3 (approved 04 direction): the reader's technical-details disclosure.
+   *
+   * The prototype lists Sealed with / Sender key / Received via / Message-ID.
+   * Only two of those bind to fields the payload actually carries: a sealed
+   * body (`sealed_body`, base64 XChaCha20-Poly1305 ciphertext per SECURITY.md)
+   * and the TLS version the message arrived over (`auth.tls`). There is no
+   * sender-key field and no Message-ID in `MessageDetail`, so those rows are
+   * never invented — a row exists only when its value exists.
+   */
+  it('renders the details disclosure with only the rows the payload can fill', () => {
+    const props = mailViewProps();
+    props.message = messageFixture({
+      body_html: '<p>body</p>',
+      auth: { spf: 'pass', dkim: 'pass', dmarc: 'pass', tls: 'TLSv1.3' },
+    });
+    const { container } = render(<MailView {...props} />);
+
+    const details = container.querySelector('details.reader__details');
+    expect(details).not.toBeNull();
+    const scope = within(details as HTMLElement);
+    expect(scope.getByText('Details')).toBeInTheDocument();
+
+    const terms = [...(details as HTMLElement).querySelectorAll('dt')].map((dt) => dt.textContent);
+    expect(terms).toEqual(['Received via']);
+    const values = [...(details as HTMLElement).querySelectorAll('dd')].map((dd) => dd.textContent);
+    expect(values).toEqual(['TLSv1.3']);
+
+    // Nothing is invented for the fields the payload does not carry.
+    expect((details as HTMLElement).textContent).not.toContain('Message-ID');
+    expect((details as HTMLElement).textContent).not.toContain('Sender key');
+  });
+
+  it('names the seal when the body is still sealed and omits an unknown arrival', () => {
+    const props = mailViewProps();
+    props.message = messageFixture({ sealed_body: 'AAAAc2VhbGVk' });
+    const { container } = render(<MailView {...props} />);
+
+    const details = container.querySelector('details.reader__details') as HTMLElement;
+    expect(details).not.toBeNull();
+    const terms = [...details.querySelectorAll('dt')].map((dt) => dt.textContent);
+    expect(terms).toEqual(['Sealed with']);
+    expect(details.querySelector('dd')?.textContent).toBe('XChaCha20-Poly1305');
+    // No arrival verdict, so no arrival row.
+    expect(terms).not.toContain('Received via');
+  });
+
+  it('omits the whole disclosure when the payload has nothing to disclose', () => {
+    const props = mailViewProps();
+    props.message = messageFixture({ body_text: 'plain body' });
+    const { container } = render(<MailView {...props} />);
+    expect(container.querySelector('details.reader__details')).toBeNull();
+  });
+
+  /**
+   * T3 / S4 (declared new): keyboard reading.
+   *
+   * ← and → walk the list the reader was opened from (older / newer, in the
+   * order the list renders). ↑ and ↓ belong to the email body: they move it
+   * ONLY when it actually overflows, so a short message ignores them instead of
+   * eating the key. J/K stay as the letter aliases production had.
+   */
+  it('walks messages with ←/→ and scrolls the body with ↑/↓ only when it overflows', () => {
+    const onNavigate = vi.fn();
+    const props = mailViewProps();
+    props.message = messageFixture({ body_text: 'A body long enough to matter.' });
+    props.prevId = 'msg-older';
+    props.nextId = 'msg-newer';
+    props.onNavigate = onNavigate;
+    const { container } = render(<MailView {...props} />);
+
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(onNavigate).toHaveBeenLastCalledWith('msg-older');
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(onNavigate).toHaveBeenLastCalledWith('msg-newer');
+    // The letter aliases keep working.
+    fireEvent.keyDown(window, { key: 'k' });
+    expect(onNavigate).toHaveBeenLastCalledWith('msg-older');
+    fireEvent.keyDown(window, { key: 'j' });
+    expect(onNavigate).toHaveBeenLastCalledWith('msg-newer');
+
+    // ↑/↓ never navigate: they belong to the body.
+    onNavigate.mockClear();
+    const scroll = container.querySelector('.reader__scroll') as HTMLElement;
+    const metrics = (scrollHeight: number, clientHeight: number): void => {
+      Object.defineProperty(scroll, 'scrollHeight', { value: scrollHeight, configurable: true });
+      Object.defineProperty(scroll, 'clientHeight', { value: clientHeight, configurable: true });
+    };
+
+    // A short body does not overflow: the keys do nothing at all. The position
+    // is deliberately non-zero, so a key that moved the body would show up as
+    // a change instead of cancelling the other one out.
+    metrics(300, 600);
+    scroll.scrollTop = 120;
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(scroll.scrollTop).toBe(120);
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(scroll.scrollTop).toBe(120);
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // An overflowing body scrolls a step each way.
+    metrics(1800, 600);
+    fireEvent.keyDown(window, { key: 'ArrowDown' });
+    expect(scroll.scrollTop).toBeGreaterThan(0);
+    const afterDown = scroll.scrollTop;
+    fireEvent.keyDown(window, { key: 'ArrowUp' });
+    expect(scroll.scrollTop).toBeLessThan(afterDown);
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
+  it('ignores the arrows at the ends of the list, while typing, and under an overlay', () => {
+    // Ends of the list: no neighbour, nothing happens.
+    const onNavigate = vi.fn();
+    const props = mailViewProps();
+    props.message = messageFixture({ body_text: 'body' });
+    props.prevId = null;
+    props.nextId = null;
+    props.onNavigate = onNavigate;
+    const { rerender } = render(<MailView {...props} />);
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    fireEvent.keyDown(window, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // Typing in a field: the arrows belong to the field.
+    const bounded = { ...props, prevId: 'msg-older', nextId: 'msg-newer' };
+    rerender(<MailView {...bounded} />);
+    const field = document.createElement('input');
+    document.body.appendChild(field);
+    fireEvent.keyDown(field, { key: 'ArrowLeft' });
+    fireEvent.keyDown(field, { key: 'ArrowRight' });
+    expect(onNavigate).not.toHaveBeenCalled();
+    field.remove();
+
+    // The drawer or the compose dialog owns the keyboard while it is up.
+    rerender(<MailView {...bounded} shortcutsEnabled={false} />);
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(onNavigate).not.toHaveBeenCalled();
+
+    // No message open: the arrows do nothing at all.
+    rerender(<MailView {...bounded} shortcutsEnabled message={null} />);
+    fireEvent.keyDown(window, { key: 'ArrowLeft' });
+    expect(onNavigate).not.toHaveBeenCalled();
+  });
+
   it('restores the frame reading position after a theme flip', () => {
     // The bootstrap handshake is pinned: the frame script listens for the
     // restore message and the app remembers the scroll fraction.
@@ -443,8 +623,9 @@ describe('dark-mode unread contrast (user round 7)', () => {
     // The CSS contract is pinned by reading the source file directly.
     const css = readFileSync(join(__dirname, '..', 'styles', 'components.css'), 'utf8');
     expect(css).toContain('box-shadow: inset 3px 0 0 0 var(--accent)');
-    expect(css).toContain('color: #ffc9b8');
-    expect(css).toContain('color: #ffe4da');
+    // The warm dark tint is derived from the accent token, not a literal.
+    expect(css).toContain('color: color-mix(in srgb, var(--accent-strong) 51%, white)');
+    expect(css).toContain('color: color-mix(in srgb, var(--accent-strong) 26%, white)');
     const tokens = readFileSync(join(__dirname, '..', 'styles', 'variables.css'), 'utf8');
         expect(tokens).toContain('rgba(255, 122, 85, 0.22)');
 
@@ -585,5 +766,203 @@ describe('mark-read toggle reflects server read state', () => {
     // The parent refresh is async; after the rerender with the same message
     // the optimistic override keeps the flipped label (no stale "read").
     rerender(<MailView {...props} />);
+  });
+});
+
+/**
+ * Audit S5: the reader is a landmark, and a landmark label that always says
+ * "Inbox" is a lie in Sent/Spam/Trash — a screen reader user navigating by
+ * region hears the wrong folder. `MailView` already knows `mode` and `folder`,
+ * so the label is derived from them using keys that already exist.
+ */
+describe('reader landmark label', () => {
+  it('names the folder the reader is showing', () => {
+    const cases: Array<{ mode: 'mail' | 'sent'; folder?: 'inbox' | 'spam' | 'trash'; label: string }> = [
+      { mode: 'mail', folder: 'inbox', label: 'Inbox' },
+      { mode: 'mail', folder: 'spam', label: 'Spam' },
+      { mode: 'mail', folder: 'trash', label: 'Trash' },
+      { mode: 'sent', label: 'Sent' },
+    ];
+
+    for (const entry of cases) {
+      const props = mailViewProps();
+      props.mode = entry.mode;
+      if (entry.folder !== undefined) {
+        props.folder = entry.folder;
+      }
+      props.message = messageFixture({ body_html: '<p>body</p>' });
+      const { unmount } = render(<MailView {...props} />);
+
+      expect(screen.getByRole('region', { name: entry.label })).toBeInTheDocument();
+      // The reader never claims another folder's name.
+      for (const other of cases.filter((candidate) => candidate.label !== entry.label)) {
+        expect(screen.queryByRole('region', { name: other.label })).not.toBeInTheDocument();
+      }
+      unmount();
+    }
+  });
+});
+
+/**
+ * Audit S5: token and cascade hygiene in the stylesheets.
+ *
+ * These pins read the CSS source (the same way the dark-contrast pins above
+ * do): a stylesheet regression — a literal colour, a dead token, motion outside
+ * the token scale, a duplicated block — is invisible in jsdom, which does not
+ * compute styles.
+ */
+describe('stylesheet audit fixes (S5)', () => {
+  const readCss = (file: string): string => readFileSync(join(__dirname, '..', 'styles', file), 'utf8');
+
+  it('has no dead custom property in the landing badge', () => {
+    const css = readCss('components.css');
+    const tokens = readCss('variables.css');
+    expect(css).not.toContain('var(--ok-strong');
+    expect(tokens).not.toContain('--ok-strong');
+    // The badge takes the signal token itself, in both schemes.
+    expect(css).toMatch(/\.landing__badge \{[^}]*color: var\(--ok\);/);
+  });
+
+  it('has no dead token or dead error-class references left', () => {
+    const css = readCss('components.css');
+    // --text-muted is defined nowhere; the instance name must inherit --muted.
+    expect(css).not.toContain('var(--text-muted)');
+    expect(css).toMatch(/\.brand__instance \{[^}]*color: var\(--muted\);/);
+    // Both panels that show inline errors use the styled error hook.
+    for (const file of ['SecurityPanel.tsx', 'ManagementPanels.tsx']) {
+      const src = readFileSync(join(__dirname, file), 'utf8');
+      expect(src).not.toContain('settings__error');
+    }
+  });
+
+  it('renders the audited literals through tokens', () => {
+    const css = readCss('components.css');
+    const responsive = readCss('responsive.css');
+
+    // Dark read rows: the subject value IS --muted, the sender a shade darker.
+    expect(css).not.toContain('#9aa1b5');
+    expect(css).not.toContain('#8a91a5');
+    expect(css).toContain('color: color-mix(in srgb, var(--muted) 90%, black)');
+    expect(css).toMatch(
+      /:root\[data-theme='dark'\] \.mail-row:not\(\.is-unread\) \.mail-row__subject \{\s*\n\s*color: var\(--muted\);/,
+    );
+
+    // The html-mail frame is a surface, not a white literal.
+    expect(css).not.toMatch(/background:\s*#fff\b/);
+    expect(css).toMatch(/\.reader__frame \{[^}]*background: var\(--surface\);/);
+
+    // Both scrims derive their ink from a token instead of a hex.
+    expect(css).not.toContain('#0b0d12');
+    expect(responsive).not.toContain('#0b0d12');
+    expect(css).toContain(
+      'background: color-mix(in srgb, color-mix(in srgb, var(--text) 44%, black) 48%, transparent)',
+    );
+    expect(responsive).toContain(
+      'background: color-mix(in srgb, color-mix(in srgb, var(--text) 44%, black) 42%, transparent)',
+    );
+    // Dark theme re-anchors the ink on the page background.
+    expect(css).toContain(
+      'background: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, black) 48%, transparent)',
+    );
+    expect(responsive).toContain(
+      'background: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, black) 42%, transparent)',
+    );
+  });
+
+  it('keeps every animation on the motion tokens', () => {
+    const css = readCss('components.css');
+    // No animation declaration may carry a raw duration or easing.
+    expect(css).not.toMatch(/animation:[^;]*\d+(\.\d+)?m?s\b/);
+    // The two audited rules stay gated under body[data-motion="on"] and use
+    // the house duration cap (250ms) and the house easing curve.
+    expect(css).toMatch(
+      /body\[data-motion="on"\] \.overview__stat \{\s*\n\s*animation: fade-in-up var\(--dur-3\) var\(--ease\) backwards;/,
+    );
+    expect(css).toMatch(
+      /body\[data-motion="on"\] \.landing__hero > \* \{\s*\n\s*animation: fade-in-up var\(--dur-3\) var\(--ease\) backwards;/,
+    );
+  });
+
+  it('declares each duplicated block once', () => {
+    const css = readCss('components.css');
+    const responsive = readCss('responsive.css');
+
+    // .panel__empty: one merged rule (the complete one).
+    expect(css.match(/(^|\n)\.panel__empty \{/g)?.length).toBe(1);
+    const panelEmpty = css.slice(css.indexOf('.panel__empty {'));
+    expect(panelEmpty.slice(0, panelEmpty.indexOf('}'))).toContain('text-align: center');
+    expect(panelEmpty.slice(0, panelEmpty.indexOf('}'))).toContain('margin: 0');
+
+    // One small-phone block, still carrying the topbar motion-switch rule.
+    expect(responsive.match(/@media \(max-width: 420px\)/g)?.length).toBe(1);
+    const smallPhones = responsive.slice(responsive.indexOf('@media (max-width: 420px)'));
+    expect(smallPhones).toContain('.topbar .motion-switch');
+    expect(smallPhones).toContain('.motion-switch__state');
+    expect(smallPhones).toContain('.mobile-tabs__item');
+  });
+
+  /**
+   * T3 (approved 04 direction): reading type.
+   *
+   * The email body is read at 15px/1.65 over a 64ch measure — the prototype's
+   * `.email` scale. It is a contract of the email DOCUMENT only: the chrome
+   * around it (header, bar, meta) keeps its own scale, because a 15px reading
+   * size applied to the whole panel would blur the boundary between the mail
+   * and the app around it.
+   */
+  it('compacts the list rows to the approved density', () => {
+    const css = readCss('components.css');
+    const avatarAt = css.indexOf('\n.avatar {');
+    expect(avatarAt).toBeGreaterThan(0);
+    const avatar = css.slice(avatarAt, css.indexOf('}', avatarAt));
+    expect(avatar).toContain('width: 32px;');
+    expect(avatar).toContain('height: 32px;');
+
+    const rowAt = css.indexOf('\n.mail-row {');
+    expect(rowAt).toBeGreaterThan(0);
+    const row = css.slice(rowAt, css.indexOf('}', rowAt));
+    expect(row).toContain('padding: 10px;');
+    // Compact, not cramped: the row keeps a floor tall enough for the avatar
+    // and three text lines.
+    expect(row).toContain('min-height: 46px;');
+    // The reading avatar is untouched: only the list row compacts.
+    const lgAt = css.indexOf('\n.avatar--lg {');
+    expect(css.slice(lgAt, css.indexOf('}', lgAt))).toContain('width: 44px;');
+  });
+
+  it('reads the email body at 15px/1.65 over a 64ch measure, never the chrome', () => {
+    const css = readCss('components.css');
+    const start = css.indexOf('\n.reader__body {');
+    expect(start).toBeGreaterThan(0);
+    const bodyRule = css.slice(start, css.indexOf('}', start));
+    expect(bodyRule).toContain('font-size: 15px;');
+    expect(bodyRule).toContain('line-height: 1.65;');
+    expect(bodyRule).toContain('max-width: 64ch;');
+
+    // Chrome keeps its own scale: the reader header/document never adopts the
+    // reading size, so the typography cannot leak out of the email document.
+    for (const chrome of ['.reader__document {', '.reader__header {']) {
+      const at = css.indexOf(chrome);
+      expect(at).toBeGreaterThan(0);
+      expect(css.slice(at, css.indexOf('}', at))).not.toContain('font-size: 15px');
+    }
+    expect(css).not.toMatch(/\.reader__document \{[^}]*font-size/);
+  });
+
+  it('keeps the semantic reader-bar labels on phones', () => {
+    const responsive = readCss('responsive.css');
+    const phones = responsive.slice(
+      responsive.indexOf('@media (max-width: 768px)'),
+      responsive.indexOf('@media (max-width: 420px)'),
+    );
+
+    // Neutral actions stay icon-only...
+    expect(phones).toContain('.reader__bar-actions .btn span {');
+    expect(phones).toMatch(/\.reader__bar-actions \.btn span \{\s*\n\s*display: none;/);
+    // ...while the state-changing ones keep their text, so the two
+    // Trash2-family glyphs are never told apart by colour alone.
+    expect(phones).toMatch(
+      /\.reader__bar-actions \.reader__bar-delete span,\s*\n\s*\.reader__bar-actions \.reader__bar-label \{\s*\n\s*display: inline;/,
+    );
   });
 });

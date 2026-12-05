@@ -1,4 +1,5 @@
 import { cleanup, render, screen, waitFor } from '@testing-library/react';
+import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import App from './App';
@@ -100,5 +101,51 @@ describe('webmail branding', () => {
     // name is shown rather than a wrong one.
     await waitFor(() => expect(document.querySelector('.topbar')).not.toBeNull());
     expect(document.querySelector('.topbar')?.textContent ?? '').not.toContain('·');
+  });
+});
+
+/**
+ * Small-screen tab bar (audit S5).
+ *
+ * The drawer's `nav__item` buttons already announce the active view with
+ * `aria-current="page"`; the phone tab bar is the same navigation rendered for
+ * narrow viewports, so it has to expose the same state instead of relying on
+ * the `is-active` class alone (colour/weight is not an accessible state).
+ */
+describe('mobile tab state', () => {
+  beforeEach(() => {
+    localStorage.setItem(API_KEY_STORAGE, 'pk_test_key');
+  });
+
+  afterEach(() => {
+    cleanup();
+    localStorage.clear();
+    vi.unstubAllGlobals();
+  });
+
+  it('moves aria-current to the active mobile tab', async () => {
+    installApi({ org_id: null, org_name: null });
+    const user = userEvent.setup();
+    render(<App />);
+
+    await waitFor(() => expect(document.querySelectorAll('.mobile-tabs__item').length).toBe(4));
+    const tabs = (): HTMLButtonElement[] => [
+      ...document.querySelectorAll<HTMLButtonElement>('.mobile-tabs__item'),
+    ];
+    const current = (): string[] =>
+      tabs()
+        .filter((tab) => tab.getAttribute('aria-current') === 'page')
+        .map((tab) => tab.textContent ?? '');
+
+    expect(current()).toEqual(['Inbox']);
+
+    await user.click(tabs()[1]);
+    expect(current()).toEqual(['Sent']);
+
+    await user.click(tabs()[2]);
+    expect(current()).toEqual(['Settings']);
+
+    // The last tab opens the composer: an action, never the current page.
+    expect(tabs()[3].getAttribute('aria-current')).toBeNull();
   });
 });

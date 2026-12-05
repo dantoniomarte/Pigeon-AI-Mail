@@ -498,5 +498,10 @@
     "pointAgents": "MCP-Server mit 25 Tools: jeder KI-Agent steuert die gesamte Plattform",
     "pointSelfHosted": "Ein Rust-Binary, SQLite, Docker oder systemd",
     "footerTagline": "Pigeon Mail — AGPL-3.0 · selbst gehostete E-Mail-Infrastruktur"
+  },
+  "reader": {
+    "details": "Details",
+    "sealedWith": "Verschlüsselt mit",
+    "receivedVia": "Empfangen über"
   }
 }
