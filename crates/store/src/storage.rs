@@ -1938,6 +1938,20 @@ fn listed_rows(
     Ok(rows.into_iter().map(decode_listed_message).collect())
 }
 
+/// Release unverified organization-domain claims older than the pending TTL
+/// (7 days): a claim that is never proven holds its domain hostage against
+/// every other organization (the UNIQUE name answers 409 to any new claimant,
+/// and only the claimant could release it). Swept lazily on the claim read and
+/// write paths; verified claims never expire — the sweep only deletes
+/// `verified = 0` rows (issue #1, review advisory R1-001).
+fn purge_expired_org_claims(conn: &rusqlite::Connection) {
+    let _ = conn.execute(
+        "DELETE FROM org_domains WHERE verified = 0
+           AND created_at < datetime('now', '-7 days')",
+        [],
+    );
+}
+
 impl Storage for SqliteStorage {
     fn create_account(&self, account: &EmailAddress) -> Result<i64> {
         let mut conn = self.lock();
@@ -3323,6 +3337,7 @@ impl Storage for SqliteStorage {
     fn create_org_domain(&self, org_id: i64, name: &str) -> Result<OrgDomainRow> {
         let name = normalize_domain(name.trim().trim_end_matches('.'))?;
         let mut conn = self.lock();
+        purge_expired_org_claims(&conn);
         // IMMEDIATE: "the organization exists" and the insert are one decision, so
         // a claim cannot outlive a concurrent delete of its organization (the FK
         // would refuse it anyway; this turns that into a documented NotFound).
@@ -3355,6 +3370,7 @@ impl Storage for SqliteStorage {
     fn get_org_domain(&self, name: &str) -> Result<Option<OrgDomainRow>> {
         let name = normalize_domain(name.trim().trim_end_matches('.'))?;
         let conn = self.lock();
+        purge_expired_org_claims(&conn);
         let row = conn
             .query_row(
                 &format!("{ORG_DOMAIN_SELECT} WHERE name = ?1"),
@@ -3367,6 +3383,7 @@ impl Storage for SqliteStorage {
 
     fn list_org_domains(&self, org_id: i64) -> Result<Vec<OrgDomainRow>> {
         let conn = self.lock();
+        purge_expired_org_claims(&conn);
         let mut statement = conn.prepare(&format!(
             "{ORG_DOMAIN_SELECT} WHERE org_id = ?1 ORDER BY id"
         ))?;

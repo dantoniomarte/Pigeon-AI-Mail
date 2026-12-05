@@ -5034,3 +5034,99 @@ fn the_account_org_name_lookup_answers_in_one_query() {
         Err(StoreError::NotFound)
     ));
 }
+
+#[test]
+fn an_unverified_claim_expires_after_seven_days_and_frees_the_domain() {
+    // Issue #1 (review advisory R1-001): a pending claim that is never verified
+    // would hold its domain hostage forever — the UNIQUE name answers 409 to
+    // every other organization, and only the claimant could release it.
+    // Unverified claims therefore expire after 7 days and free the domain;
+    // verified claims never expire.
+    let fixture = fixture();
+    let acme = fixture.storage.create_org("Acme").expect("org");
+    let created = fixture
+        .storage
+        .create_org_domain(acme, "acme.com")
+        .expect("claim");
+
+    // Age the claim past the TTL, exactly as a week of waiting would.
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE org_domains SET created_at = datetime('now', '-8 days') WHERE id = ?1",
+            [created.id],
+        )
+        .expect("age the claim");
+
+    // Any read sweeps it: the ghost is gone from listings and lookups.
+    let listed = fixture.storage.list_org_domains(acme).expect("list");
+    assert!(
+        listed.is_empty(),
+        "an expired pending claim must be swept: {listed:?}"
+    );
+    assert!(fixture
+        .storage
+        .get_org_domain("acme.com")
+        .expect("lookup")
+        .is_none());
+
+    // The domain is free again: another organization can claim it.
+    let other = fixture.storage.create_org("Other").expect("org");
+    let reclaimed = fixture
+        .storage
+        .create_org_domain(other, "acme.com")
+        .expect("the expired claim must not block a new claimant");
+    assert_eq!(reclaimed.org_id, other);
+
+    // A VERIFIED claim never expires, however old it gets.
+    let fresh = fixture
+        .storage
+        .create_org_domain(acme, "fresh.com")
+        .expect("claim");
+    fixture
+        .storage
+        .mark_org_domain_verified(acme, "fresh.com", &fresh.verification_token)
+        .expect("verify");
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE org_domains SET created_at = datetime('now', '-30 days') WHERE id = ?1",
+            [fresh.id],
+        )
+        .expect("age far past the TTL");
+    let survived = fixture.storage.list_org_domains(acme).expect("list");
+    assert_eq!(
+        survived.len(),
+        1,
+        "a verified claim never expires: {survived:?}"
+    );
+    assert_eq!(survived[0].name, "fresh.com");
+}
+
+#[test]
+fn a_young_unverified_claim_survives_the_sweep() {
+    // The TTL sweeps only claims older than 7 days: a claim in its first week
+    // is a legitimate pending intent, not a hostage. This is the half the
+    // previous test could not distinguish (a purge-without-TTL mutation stayed
+    // green there).
+    let fixture = fixture();
+    let acme = fixture.storage.create_org("Acme").expect("org");
+    let young = fixture
+        .storage
+        .create_org_domain(acme, "acme.com")
+        .expect("claim");
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE org_domains SET created_at = datetime('now', '-1 day') WHERE id = ?1",
+            [young.id],
+        )
+        .expect("age one day");
+
+    let listed = fixture.storage.list_org_domains(acme).expect("list");
+    assert_eq!(listed.len(), 1, "a young claim must survive the sweep");
+    assert!(!listed[0].verified);
+}
