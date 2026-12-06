@@ -535,8 +535,10 @@ pub trait Storage {
     fn insert_message(&self, message: NewMessage, reserved_id: i64) -> Result<i64>;
 
     /// Same insert as [`Storage::insert_message`], tagging the row with the
-    /// message's RFC 3282 `Content-Language` (already sanitized by the caller).
-    /// `lang` is stored verbatim as an opaque tag; `None` stores `NULL`.
+    /// message's RFC 3282 `Content-Language`. The seam sanitizes the value
+    /// itself (same rule as the SMTP ingest and the reader frame: first tag of
+    /// a comma list, `[A-Za-z0-9-]` only, 35-char cap, empty → `NULL`), so the
+    /// documented tag invariant holds for every caller; `None` stores `NULL`.
     ///
     /// Kept as a separate seam instead of a field on [`NewMessage`] so every
     /// existing insert path (the send pipeline, the MCP server, the fixtures)
@@ -1743,6 +1745,22 @@ fn decode_catchall_action(domain: &str, raw: &str) -> Result<CatchallAction> {
     })
 }
 
+/// Normalize a `Content-Language` value into the BCP-47-ish tag the reader's
+/// frame accepts, mirroring the SMTP ingest and the webmail: the first tag of
+/// a comma-separated list is the primary language, only `[A-Za-z0-9-]`
+/// survives, the result is capped at 35 characters, and an empty result is
+/// "no language". The header is sender-controlled and the value lands in the
+/// reader's `<html lang>` attribute, so it is a tag, never markup.
+fn sanitize_lang_tag(value: &str) -> Option<String> {
+    let first_tag = value.split(',').next().unwrap_or(value);
+    let tag: String = first_tag
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+        .take(35)
+        .collect();
+    (!tag.is_empty()).then_some(tag)
+}
+
 /// Reject anything that is not a versioned sealed envelope.
 ///
 /// This is the storage-side half of the sealed-body contract: the service seals
@@ -2105,6 +2123,12 @@ impl Storage for SqliteStorage {
         lang: Option<&str>,
     ) -> Result<i64> {
         validate_sealed_body(&message.sealed_body)?;
+        // The lang column is documented as a sanitized BCP-47-ish tag (see the
+        // view docs and openapi), and this seam is public: it must hold that
+        // invariant itself, not trust every caller to have sanitized like the
+        // SMTP ingest does. Same rule, mirroring buildEmailFrame: first tag of
+        // a comma list, [A-Za-z0-9-] only, 35-char cap, empty result -> None.
+        let lang = lang.and_then(sanitize_lang_tag);
         let to_addrs = encode_addrs(&message.to_addrs)?;
         // The delivery marker is an address or nothing: a hand-built string here
         // would end up in the inbox grouping and in the webmail's filter list.

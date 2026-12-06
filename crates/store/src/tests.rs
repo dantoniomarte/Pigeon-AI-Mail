@@ -913,13 +913,12 @@ fn received_messages_start_in_the_inbox_unread() {
     assert_eq!(listed[0].read_at, None);
 }
 
-/// The folder is derived from the direction at insert time, so an outbound copy
-/// is in `sent` from the moment it is stored — not in the inbox waiting for
-/// somebody to move it.
 /// The RFC 3282 `Content-Language` captured at ingest lives on the row and is
 /// read back through **both** SELECT paths: the single-message read and the
 /// listing mapper (they keep separate column lists, so a column added to one and
-/// not the other would silently disagree).
+/// not the other would silently disagree). The seam itself must also enforce
+/// the documented tag shape: a hostile or malformed value passed straight to
+/// `insert_message_with_lang` is stored sanitized, not verbatim.
 #[test]
 fn message_language_round_trips_through_single_read_and_listing() {
     let fixture = fixture();
@@ -967,6 +966,56 @@ fn message_language_round_trips_through_single_read_and_listing() {
     );
 }
 
+/// R1-001/R3-003 (native review of #67): the seam is public, so it must hold
+/// the documented invariant itself — the lang column only ever carries a
+/// sanitized BCP-47-ish tag (first tag of a comma list, [A-Za-z0-9-], 35-char
+/// cap), never the raw sender-controlled header — even for a caller that
+/// skipped the ingest sanitizer.
+#[test]
+fn insert_message_with_lang_sanitizes_the_tag_at_the_seam() {
+    let fixture = fixture();
+    let account_id = new_account(&fixture.storage);
+
+    let under_cap = "a-".repeat(15); // 30 chars, under the 35 cap
+    let over_cap = "x".repeat(40); // the cap truncates to 35
+    let cases = [
+        (
+            "hostile markup",
+            Some("<script>alert(1)</script>"),
+            Some("scriptalert1script"),
+        ),
+        ("comma list", Some("es-AR, en"), Some("es-AR")),
+        ("control chars", Some("es\tAR"), Some("esAR")),
+        (
+            "under cap passes through",
+            Some(under_cap.as_str()),
+            Some(under_cap.as_str()),
+        ),
+        (
+            "over cap truncates",
+            Some(over_cap.as_str()),
+            Some(&over_cap[..35]),
+        ),
+        ("blank", Some("   "), None),
+        ("clean value passes through", Some("es-AR"), Some("es-AR")),
+    ];
+    for (name, raw, expected) in cases {
+        let reserved = fixture.storage.reserve_message_id().unwrap();
+        let id = fixture
+            .storage
+            .insert_message_with_lang(new_message(account_id, reserved, None), reserved, raw)
+            .unwrap_or_else(|e| panic!("{name}: insert failed: {e}"));
+        assert_eq!(
+            fixture.storage.get_message(id).unwrap().lang.as_deref(),
+            expected,
+            "{name}: the seam must store the sanitized tag, not the raw header"
+        );
+    }
+}
+
+/// The folder is derived from the direction at insert time, so an outbound copy
+/// is in `sent` from the moment it is stored — not in the inbox waiting for
+/// somebody to move it.
 #[test]
 fn outbound_messages_are_stored_in_the_sent_folder() {
     let fixture = fixture();
