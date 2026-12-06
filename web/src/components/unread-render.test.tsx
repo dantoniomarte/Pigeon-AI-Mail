@@ -127,6 +127,36 @@ function mailViewProps(): Parameters<typeof MailView>[0] {
 }
 
 describe('html message rendering', () => {
+  it('passes the message language into the frame and rebuilds when it changes', () => {
+    const props = mailViewProps();
+    props.message = messageFixture({ body_html: '<p>hola</p>', lang: 'es-AR' });
+    const { rerender } = render(<MailView {...props} />);
+    expect(screen.getByTitle('Message body').getAttribute('srcdoc')).toContain(
+      '<html dir="auto" lang="es-AR">',
+    );
+
+    // The frame is memoized on (html, remote, scheme); a language change with
+    // the same body must still rebuild it.
+    rerender(
+      <MailView
+        {...props}
+        message={messageFixture({ body_html: '<p>hola</p>', lang: 'fr' })}
+      />,
+    );
+    expect(screen.getByTitle('Message body').getAttribute('srcdoc')).toContain(
+      '<html dir="auto" lang="fr">',
+    );
+  });
+
+  it('keeps the default language when the message carries none', () => {
+    const props = mailViewProps();
+    props.message = messageFixture({ body_html: '<p>hola</p>' });
+    render(<MailView {...props} />);
+    expect(screen.getByTitle('Message body').getAttribute('srcdoc')).toContain(
+      '<html dir="auto" lang="en">',
+    );
+  });
+
   it('renders an html body inside a sandboxed frame, never flattened text', () => {
     const props = mailViewProps();
     props.message = messageFixture({

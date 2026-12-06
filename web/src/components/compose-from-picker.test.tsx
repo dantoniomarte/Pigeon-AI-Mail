@@ -110,4 +110,10 @@ describe('compose dialog focus', () => {
     expect(document.activeElement).toBe(trigger);
     trigger.remove();
   });
+
+  // No pin for the detached-opener branch: HTMLElement.focus() is a no-op on
+  // disconnected nodes per the WHATWG spec, so there is no observable
+  // difference the guard's isConnected branch could ever produce — a test
+  // here could not fail and would be worthless. The guard stays as
+  // defense-in-depth against engines that deviate.
 });

@@ -188,6 +188,23 @@ pub(crate) struct LocalRetry<'a> {
     pub remote_domains: &'a BTreeSet<String>,
 }
 
+/// Normalize an RFC 3282 `Content-Language` value into the BCP-47-ish tag the
+/// reader's frame accepts: the first tag of a comma-separated list is the
+/// primary language (so `es-AR, en` keeps `es-AR` instead of concatenating the
+/// list); keep only `[A-Za-z0-9-]`, cap at 35 characters, and treat an empty
+/// result as "no language". This mirrors `buildEmailFrame` in the webmail so a
+/// hostile header cannot escape the `<html lang>` attribute on either side;
+/// the header is sender-controlled, so the result is a tag, not markup.
+pub(crate) fn sanitize_content_language(value: &str) -> Option<String> {
+    let first_tag = value.split(',').next().unwrap_or(value);
+    let tag: String = first_tag
+        .chars()
+        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
+        .take(35)
+        .collect();
+    (!tag.is_empty()).then_some(tag)
+}
+
 /// Seal and store one inbound copy per `(account, delivered_for)` group —
 /// the exact storage path the inbound server uses: the `messages` row, the
 /// `api_messages` row the API read path opens bodies from, and the
@@ -230,6 +247,14 @@ pub(crate) fn store_local_copies(
     } = document;
     let parsed = parse_message(bytes);
     let subject = decode_rfc2047(parsed.header("Subject").unwrap_or_default());
+    // RFC 3282 `Content-Language`. The value is sender-controlled and ends up in
+    // an HTML attribute (the reader frame's `<html lang>`), so it is normalized
+    // here to the same BCP-47-ish tag the webmail accepts; absent or empty is
+    // `None`, never a guessed language. Computed once: every copy of one
+    // document shares the language of that document.
+    let lang = parsed
+        .header("Content-Language")
+        .and_then(sanitize_content_language);
 
     let mut per_account: BTreeMap<(i64, Option<String>), Vec<&LocalCopy>> = BTreeMap::new();
     for copy in copies {
@@ -274,6 +299,7 @@ pub(crate) fn store_local_copies(
             bytes,
             idempotency_key.clone(),
             delivered_for.clone(),
+            lang.as_deref(),
         )?;
         if copy.wrapped_key.is_none() {
             // The key replayed: an earlier attempt of this job already wrote this
@@ -309,6 +335,7 @@ pub(crate) fn store_local_copies(
                 bytes,
                 idempotency_key,
                 delivered_for,
+                lang.as_deref(),
             )?;
             if copy.wrapped_key.is_none() {
                 return Err(SmtpError::Protocol(format!(
@@ -388,6 +415,7 @@ fn insert_sealed_copy(
     document: &[u8],
     idempotency_key: Option<String>,
     delivered_for: Option<String>,
+    lang: Option<&str>,
 ) -> Result<SealedCopy> {
     // The id is reserved first so the body can be sealed with it as AAD; the row
     // then either carries that id or does not exist. A replay burns the reserved id
@@ -402,7 +430,7 @@ fn insert_sealed_copy(
     let sealed_body = pigeon_crypto::seal_content(&content_key, document, message_aad.as_bytes())
         .map_err(store::StoreError::from)?;
     let stored_id = store
-        .insert_message(
+        .insert_message_with_lang(
             NewMessage {
                 account_id,
                 direction: Direction::In,
@@ -414,6 +442,7 @@ fn insert_sealed_copy(
                 delivered_for,
             },
             message_id,
+            lang,
         )
         .map_err(SmtpError::from)?;
     Ok(SealedCopy {

@@ -201,6 +201,13 @@ use crate::error::Result;
 /// case-insensitive and two rows for one domain would be two claims to one
 /// tenant boundary. `org_id` cascades, so a deleted organization leaves no claim
 /// behind.
+///
+/// `0021` adds `messages.lang`: the RFC 3282 `Content-Language` of a received
+/// message, captured at ingest and **nullable on purpose**. A message that
+/// declares no language stores `NULL` — and so does every row written before
+/// this migration — because a guess would be invented data. The value is a
+/// sanitized BCP-47-ish tag (see `MessageRow::lang`), never markup, so the
+/// webmail can hand it to the reader's `<html lang>` unchanged.
 pub const MIGRATIONS: &[&str] = &[
     // ---------------------------------------------------------------- 0001
     r#"
@@ -736,6 +743,15 @@ CREATE TABLE IF NOT EXISTS org_domains (
 -- "Which domains does this organization claim" is the listing, and the only
 -- query keyed by organization.
 CREATE INDEX IF NOT EXISTS idx_org_domains_org ON org_domains (org_id);
+"#,
+    // ---------------------------------------------------------------- 0021
+    r#"
+-- RFC 3282 Content-Language captured from the inbound MIME headers, so a
+-- reader can declare the message's language instead of guessing it. Nullable
+-- on purpose: a sender that declares none stores NULL, and an upgrade leaves
+-- every existing row NULL rather than inventing a language. The value is
+-- sanitized to a BCP-47-ish tag ([A-Za-z0-9-], bounded length) at ingest.
+ALTER TABLE messages ADD COLUMN lang TEXT NULL;
 "#,
 ];
 

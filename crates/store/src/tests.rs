@@ -916,6 +916,57 @@ fn received_messages_start_in_the_inbox_unread() {
 /// The folder is derived from the direction at insert time, so an outbound copy
 /// is in `sent` from the moment it is stored — not in the inbox waiting for
 /// somebody to move it.
+/// The RFC 3282 `Content-Language` captured at ingest lives on the row and is
+/// read back through **both** SELECT paths: the single-message read and the
+/// listing mapper (they keep separate column lists, so a column added to one and
+/// not the other would silently disagree).
+#[test]
+fn message_language_round_trips_through_single_read_and_listing() {
+    let fixture = fixture();
+    let account_id = new_account(&fixture.storage);
+
+    let tagged = fixture.storage.reserve_message_id().unwrap();
+    let tagged_id = fixture
+        .storage
+        .insert_message_with_lang(new_message(account_id, tagged, None), tagged, Some("es-AR"))
+        .unwrap();
+
+    let untagged = fixture.storage.reserve_message_id().unwrap();
+    let untagged_id = fixture
+        .storage
+        .insert_message(new_message(account_id, untagged, None), untagged)
+        .unwrap();
+
+    assert_eq!(
+        fixture
+            .storage
+            .get_message(tagged_id)
+            .unwrap()
+            .lang
+            .as_deref(),
+        Some("es-AR"),
+        "the single read must carry the language"
+    );
+    assert_eq!(
+        fixture.storage.get_message(untagged_id).unwrap().lang,
+        None,
+        "a message without Content-Language stays NULL"
+    );
+
+    let listed = fixture.storage.list_messages(account_id, 10, 0).unwrap();
+    let by_id = |id: i64| listed.iter().find(|row| row.id == id).expect("listed row");
+    assert_eq!(
+        by_id(tagged_id).lang.as_deref(),
+        Some("es-AR"),
+        "the listing must carry the language"
+    );
+    assert_eq!(
+        by_id(untagged_id).lang,
+        None,
+        "the listing must keep a missing language NULL"
+    );
+}
+
 #[test]
 fn outbound_messages_are_stored_in_the_sent_folder() {
     let fixture = fixture();

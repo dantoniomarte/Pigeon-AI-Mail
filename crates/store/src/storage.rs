@@ -110,6 +110,11 @@ pub struct MessageRow {
     /// sender wrote. `None` is ordinary mail addressed to the account. The folder
     /// stays `inbox`; this column is what the webmail groups by.
     pub delivered_for: Option<String>,
+    /// The message's RFC 3282 `Content-Language`, sanitized at ingest to a
+    /// BCP-47-ish tag (`[A-Za-z0-9-]`, bounded length). `None` means the sender
+    /// declared no language (or the row predates the column): the reader keeps
+    /// its own default instead of inventing one.
+    pub lang: Option<String>,
 }
 
 /// Position of the last row a listing page returned, for
@@ -528,6 +533,20 @@ pub trait Storage {
     /// When `message.idempotency_key` matches a row already stored for the same
     /// account, that existing id is returned and nothing is inserted.
     fn insert_message(&self, message: NewMessage, reserved_id: i64) -> Result<i64>;
+
+    /// Same insert as [`Storage::insert_message`], tagging the row with the
+    /// message's RFC 3282 `Content-Language` (already sanitized by the caller).
+    /// `lang` is stored verbatim as an opaque tag; `None` stores `NULL`.
+    ///
+    /// Kept as a separate seam instead of a field on [`NewMessage`] so every
+    /// existing insert path (the send pipeline, the MCP server, the fixtures)
+    /// stays source-compatible: only ingest has a language to record.
+    fn insert_message_with_lang(
+        &self,
+        message: NewMessage,
+        reserved_id: i64,
+        lang: Option<&str>,
+    ) -> Result<i64>;
 
     /// Load one message including its sealed body.
     ///
@@ -1763,6 +1782,7 @@ struct RawMessage {
     folder: String,
     read_at: Option<String>,
     delivered_for: Option<String>,
+    lang: Option<String>,
 }
 
 /// Decode the `messages.folder` column. An unknown value is a corrupted column,
@@ -1797,6 +1817,7 @@ fn decode_message(raw: RawMessage) -> Result<MessageRow> {
         folder,
         read_at: raw.read_at,
         delivered_for: raw.delivered_for,
+        lang: raw.lang,
     })
 }
 
@@ -1815,6 +1836,7 @@ fn decode_listed_message(raw: RawMessage) -> MessageRow {
         status,
         created_at,
         delivered_for,
+        lang,
         ..
     } = raw;
 
@@ -1833,6 +1855,7 @@ fn decode_listed_message(raw: RawMessage) -> MessageRow {
             folder,
             read_at,
             delivered_for,
+            lang,
         },
         _ => {
             tracing::warn!(
@@ -1852,6 +1875,7 @@ fn decode_listed_message(raw: RawMessage) -> MessageRow {
                 folder,
                 read_at,
                 delivered_for,
+                lang,
             }
         }
     }
@@ -1864,7 +1888,7 @@ fn decode_listed_message(raw: RawMessage) -> MessageRow {
 /// read in [`listed_rows`] fails every listing test at once.
 const LISTED_COLUMNS: &str = "\
 SELECT id, account_id, direction, from_addr, to_addrs, subject, \
-       status, created_at, folder, read_at, delivered_for \
+       status, created_at, folder, read_at, delivered_for, lang \
   FROM messages";
 
 /// The folder listing, in one place so the test can `EXPLAIN QUERY PLAN` the
@@ -1931,6 +1955,7 @@ fn listed_rows(
                 folder: row.get(8)?,
                 read_at: row.get(9)?,
                 delivered_for: row.get(10)?,
+                lang: row.get(11)?,
             })
         })?;
         mapped.collect::<rusqlite::Result<Vec<_>>>()?
@@ -2070,6 +2095,15 @@ impl Storage for SqliteStorage {
     }
 
     fn insert_message(&self, message: NewMessage, reserved_id: i64) -> Result<i64> {
+        self.insert_message_with_lang(message, reserved_id, None)
+    }
+
+    fn insert_message_with_lang(
+        &self,
+        message: NewMessage,
+        reserved_id: i64,
+        lang: Option<&str>,
+    ) -> Result<i64> {
         validate_sealed_body(&message.sealed_body)?;
         let to_addrs = encode_addrs(&message.to_addrs)?;
         // The delivery marker is an address or nothing: a hand-built string here
@@ -2103,8 +2137,8 @@ impl Storage for SqliteStorage {
         let inserted = conn.execute(
             "INSERT INTO messages
                 (id, account_id, direction, from_addr, to_addrs, subject,
-                 sealed_body, idempotency_key, delivered_for, folder)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 sealed_body, idempotency_key, delivered_for, folder, lang)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)
              ON CONFLICT (account_id, idempotency_key)
                  WHERE idempotency_key IS NOT NULL
              DO NOTHING",
@@ -2118,7 +2152,8 @@ impl Storage for SqliteStorage {
                 message.sealed_body,
                 message.idempotency_key,
                 delivered_for,
-                folder.as_str()
+                folder.as_str(),
+                lang
             ],
         )?;
 
@@ -2148,7 +2183,7 @@ impl Storage for SqliteStorage {
         let raw = conn
             .query_row(
                 "SELECT id, account_id, direction, from_addr, to_addrs, subject,
-                        sealed_body, status, created_at, folder, read_at, delivered_for
+                        sealed_body, status, created_at, folder, read_at, delivered_for, lang
                  FROM messages WHERE id = ?1",
                 [id],
                 |row| {
@@ -2165,6 +2200,7 @@ impl Storage for SqliteStorage {
                         folder: row.get(9)?,
                         read_at: row.get(10)?,
                         delivered_for: row.get(11)?,
+                        lang: row.get(12)?,
                     })
                 },
             )

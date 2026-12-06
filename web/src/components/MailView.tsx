@@ -434,9 +434,14 @@ export default function MailView({
     message !== null && message.body_html !== undefined && message.body_html.trim().length > 0
       ? message.body_html
       : null;
+  // The message's own language, when the sender declared one. `undefined` is
+  // what keeps `buildEmailFrame`'s default for mail with no Content-Language:
+  // the reader never guesses a language. It is part of the memo key because a
+  // language change must rebuild the frame even when the body is unchanged.
+  const mailLang = message?.lang ?? undefined;
   const mailFrame = useMemo(
-    () => (mailHtml === null ? '' : buildEmailFrame(mailHtml, remoteImages, scheme)),
-    [mailHtml, remoteImages, scheme],
+    () => (mailHtml === null ? '' : buildEmailFrame(mailHtml, remoteImages, scheme, mailLang)),
+    [mailHtml, remoteImages, scheme, mailLang],
   );
   const sentHtml =
     isSent &&
@@ -445,9 +450,10 @@ export default function MailView({
     sentBody.body_html.trim().length > 0
       ? sentBody.body_html
       : null;
+  const sentLang = sentBody?.lang ?? undefined;
   const sentFrame = useMemo(
-    () => (sentHtml === null ? '' : buildEmailFrame(sentHtml, remoteImages, scheme)),
-    [sentHtml, remoteImages, scheme],
+    () => (sentHtml === null ? '' : buildEmailFrame(sentHtml, remoteImages, scheme, sentLang)),
+    [sentHtml, remoteImages, scheme, sentLang],
   );
 
   /* Attachment download (Gitea #27): the reader used to render the attachment

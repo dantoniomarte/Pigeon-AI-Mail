@@ -304,6 +304,14 @@ describe('buildEmailFrame reading direction and language', () => {
     expect(buildEmailFrame('<p>مرحبا</p>', false, 'dark', 'ar')).toContain('<html dir="auto" lang="ar">');
   });
 
+  it('keeps a region subtag intact', () => {
+    // The ingest sanitizer and this frame share one rule; a stored `es-AR`
+    // reaches the document element unchanged.
+    expect(buildEmailFrame('<p>hola</p>', false, 'light', 'es-AR')).toContain(
+      '<html dir="auto" lang="es-AR">',
+    );
+  });
+
   it('falls back to english when the language is empty', () => {
     expect(buildEmailFrame('<p>hi</p>', false, 'light', '')).toContain('lang="en"');
   });

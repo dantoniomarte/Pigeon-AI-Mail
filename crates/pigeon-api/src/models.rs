@@ -1009,6 +1009,11 @@ pub struct SealedMessageView {
     /// Address this copy was delivered for, when it is not the account's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered_for: Option<String>,
+    /// The message's RFC 3282 `Content-Language`, normalized to a BCP-47-ish
+    /// tag. Absent when the sender declared none: the reader keeps its own
+    /// default instead of receiving an invented language.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// base64 sealed body.
     pub sealed_body: String,
     /// Authentication verdicts.
@@ -1036,6 +1041,10 @@ pub struct DecryptedMessageView {
     /// Address this copy was delivered for, when it is not the account's own.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered_for: Option<String>,
+    /// The message's RFC 3282 `Content-Language`, normalized to a BCP-47-ish
+    /// tag. Absent when the sender declared none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
     /// Plain-text part.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub body_text: Option<String>,
@@ -1077,6 +1086,10 @@ pub struct MessageSummary {
     /// webmail groups the inbox by it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub delivered_for: Option<String>,
+    /// The message's RFC 3282 `Content-Language`, normalized to a BCP-47-ish
+    /// tag. Absent when the sender declared none.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
 }
 
 /// `MessagePage.counts` — per-folder totals for the caller's account.

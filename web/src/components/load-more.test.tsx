@@ -401,5 +401,22 @@ describe('global top-bar search (T3)', () => {
     fireEvent.keyDown(other, { key: 'k', metaKey: true });
     expect(document.activeElement).toBe(other);
     other.remove();
+
+    // An open modal owns the keyboard: ⌘K must not steal focus out of it
+    // (Compose declares aria-modal="true"). The keydown fires on a button —
+    // not a typing field — so the modal guard itself is what stops the steal.
+    input.blur();
+    const modal = document.createElement('div');
+    modal.setAttribute('role', 'dialog');
+    modal.setAttribute('aria-modal', 'true');
+    const modalButton = document.createElement('button');
+    modalButton.textContent = 'Modal action';
+    modal.append(modalButton);
+    document.body.append(modal);
+    modalButton.focus();
+    fireEvent.keyDown(modalButton, { key: 'k', metaKey: true });
+    expect(document.activeElement).toBe(modalButton);
+    expect(document.activeElement).not.toBe(input);
+    modal.remove();
   });
 });

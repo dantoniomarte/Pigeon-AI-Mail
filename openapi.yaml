@@ -3233,6 +3233,13 @@ components:
         created_at:
           type: string
           format: date-time
+        lang:
+          type: string
+          description: 'RFC 3282 `Content-Language` captured from the inbound message, normalized
+            to a BCP-47-ish tag (`[A-Za-z0-9-]`, at most 35 characters). Absent when the sender
+            declared none; the reader keeps its own default rather than inventing a language.
+
+            '
         sealed_body:
           type: string
           contentEncoding: base64
@@ -3278,6 +3285,13 @@ components:
         created_at:
           type: string
           format: date-time
+        lang:
+          type: string
+          description: 'RFC 3282 `Content-Language` captured from the inbound message, normalized
+            to a BCP-47-ish tag (`[A-Za-z0-9-]`, at most 35 characters). Absent when the sender
+            declared none; the reader keeps its own default rather than inventing a language.
+
+            '
         body_text:
           type: string
           description: plain-text part; absent for html-only messages
@@ -3358,6 +3372,13 @@ components:
           - trash
         read:
           type: boolean
+        lang:
+          type: string
+          description: 'RFC 3282 `Content-Language` captured from the inbound message, normalized
+            to a BCP-47-ish tag (`[A-Za-z0-9-]`, at most 35 characters). Absent when the sender
+            declared none; the reader keeps its own default rather than inventing a language.
+
+            '
         delivered_for:
           type: string
           format: email

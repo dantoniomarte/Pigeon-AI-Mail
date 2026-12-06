@@ -82,6 +82,12 @@ export interface InboxMessage {
   /** Set when this copy arrived for a shared address (alias or catch-all), not the account itself. */
   delivered_for?: string;
   /**
+   * RFC 3282 `Content-Language` of the message, normalized by the server to a
+   * BCP-47-ish tag. Absent when the sender declared none; the reader must not
+   * invent a language for it.
+   */
+  lang?: string | null;
+  /**
    * Server-authoritative read state (`read_at` is set on the row). The webmail
    * derives its unread display from this field, not from per-browser
    * localStorage, so read state syncs across devices like IMAP `\Seen`.
@@ -150,6 +156,12 @@ export interface MessageDetail {
   to?: string[];
   subject?: string;
   created_at?: string;
+  /**
+   * RFC 3282 `Content-Language` of the message, normalized by the server to a
+   * BCP-47-ish tag. Absent when the sender declared none; the reader must not
+   * invent a language for it.
+   */
+  lang?: string | null;
   body_text?: string;
   body_html?: string;
   attachments?: AttachmentMeta[];

@@ -122,6 +122,84 @@ async fn inbound_message_is_stored_sealed_and_decryptable_with_the_master_key() 
 }
 
 #[tokio::test]
+async fn inbound_content_language_is_captured_and_sanitized() {
+    let env = TestEnv::new();
+    let account_id = env.account("carol@example.com");
+    let server = Arc::new(InboundSmtpServer::new(
+        Arc::clone(&env.store),
+        Arc::clone(&env.db),
+        Arc::clone(&env.master_key),
+        ServerConfig::default(),
+    ));
+    let (address, stop) = start_inbound(server).await;
+
+    let mut client = RawClient::connect(address).await;
+    assert_eq!(client.read_reply().await.0, 220);
+    assert_eq!(client.ehlo("sender.example").await.0, 250);
+
+    // `Content-Language` is sender-controlled and lands in an HTML attribute in
+    // the reader, so ingest applies the same rule the frame does: keep only tag
+    // characters, cap the length, and treat "nothing left" as no language.
+    let junk = "x".repeat(40);
+    let cases = [
+        ("lang es", "Content-Language: es-AR\r\n", Some("es-AR")),
+        ("lang absent", "", None),
+        ("lang control", "Content-Language: es\tAR\r\n", Some("esAR")),
+        (
+            "lang junk",
+            "Content-Language: <script>alert(1)</script>\r\n",
+            Some("scriptalert1script"),
+        ),
+        // RFC 3282 allows a comma-separated list; the first tag is the primary
+        // language, not a concatenation of the whole list.
+        (
+            "lang list",
+            "Content-Language: es-AR, en\r\n",
+            Some("es-AR"),
+        ),
+    ];
+
+    for (subject, header, _expected) in &cases {
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+        assert_eq!(client.send("DATA").await.0, 354);
+        let message =
+            format!("From: dana@example.org\r\nSubject: {subject}\r\n{header}\r\nbody\r\n");
+        let (code, text) = client.data(&message).await;
+        assert_eq!(code, 250, "{subject}: {text}");
+    }
+
+    // The over-long header is a separate case because its expected value is
+    // derived from the cap, not spelled out twice.
+    assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+    assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+    assert_eq!(client.send("DATA").await.0, 354);
+    let message = format!(
+        "From: dana@example.org\r\nSubject: lang long\r\nContent-Language: {junk}\r\n\r\nbody\r\n"
+    );
+    assert_eq!(client.data(&message).await.0, 250);
+
+    let rows = env.store.list_messages(account_id, 10, 0).expect("listing");
+    let lang_of = |subject: &str| {
+        rows.iter()
+            .find(|row| row.subject == subject)
+            .unwrap_or_else(|| panic!("no row for {subject:?}: {rows:?}"))
+            .lang
+            .clone()
+    };
+    for (subject, _header, expected) in &cases {
+        assert_eq!(lang_of(subject).as_deref(), *expected, "{subject}");
+    }
+    assert_eq!(
+        lang_of("lang long").as_deref(),
+        Some(&junk[..35]),
+        "a hostile over-long value is capped to 35 tag characters"
+    );
+
+    let _ = stop.send(());
+}
+
+#[tokio::test]
 async fn a_message_for_an_unknown_mailbox_is_rejected_with_550() {
     let env = TestEnv::new();
     env.account("carol@example.com");

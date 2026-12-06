@@ -1560,6 +1560,131 @@ async fn the_from_filter_narrows_the_inbox_listing() {
 }
 
 #[tokio::test]
+async fn message_language_is_exposed_on_the_list_and_both_detail_views() {
+    let app = TestApp::new();
+    let account_id = app.account_id;
+
+    // Seed one message with a language and one without, each with its lifecycle
+    // row so both detail id shapes (`msg_` and `eml_`) resolve the same row.
+    let seed = |subject: &str, lang: Option<&str>, public_id: String| {
+        let reserved = app.state.store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{account_id}:message:{reserved}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let wrapped_key = app
+            .state
+            .master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
+        let sealed =
+            pigeon_crypto::seal_content(&content_key, b"body", aad.as_bytes()).expect("seal");
+        let message_id = app
+            .state
+            .store
+            .insert_message_with_lang(
+                NewMessage {
+                    account_id,
+                    direction: Direction::In,
+                    from_addr: EmailAddress::parse("sender@example.org").expect("sender"),
+                    to_addrs: vec![EmailAddress::parse("owner@example.com").expect("to")],
+                    subject: subject.to_string(),
+                    sealed_body: sealed,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                reserved,
+                lang,
+            )
+            .expect("insert message");
+        app.state
+            .db
+            .insert_email(&pigeon_api::db::NewEmail {
+                account_id,
+                message_id,
+                public_id: public_id.clone(),
+                status: "received".to_string(),
+                to_addrs: vec!["owner@example.com".to_string()],
+                cc_addrs: Vec::new(),
+                tags: Vec::new(),
+                sandbox: false,
+                e2e: "tls_only".to_string(),
+                wrapped_key,
+            })
+            .expect("lifecycle row");
+        (message_id, public_id)
+    };
+
+    let (tagged_id, tagged_eml) = seed(
+        "hola",
+        Some("es-AR"),
+        format!(
+            "eml_{:08x}",
+            app.state.store.reserve_message_id().expect("id")
+        ),
+    );
+    let (untagged_id, _) = seed(
+        "hello",
+        None,
+        format!(
+            "msg_{:08x}",
+            app.state.store.reserve_message_id().expect("id")
+        ),
+    );
+
+    // Listing: the language is present when stored and absent when it is not
+    // (the same optional-field convention as `delivered_for`).
+    let page = app
+        .get("/v1/messages?folder=inbox&limit=10", Some(&app.full_key))
+        .await;
+    assert_eq!(page.status, StatusCode::OK, "{:?}", page.body);
+    let items = page.body["items"].as_array().expect("items");
+    let tagged_item = items
+        .iter()
+        .find(|item| item["subject"] == "hola")
+        .expect("tagged item");
+    assert_eq!(tagged_item["lang"], "es-AR", "{tagged_item:?}");
+    let untagged_item = items
+        .iter()
+        .find(|item| item["subject"] == "hello")
+        .expect("untagged item");
+    assert!(
+        untagged_item.get("lang").is_none(),
+        "a message without Content-Language must not invent one: {untagged_item:?}"
+    );
+
+    // Detail, `msg_` id shape (message_by_public_id): sealed view.
+    let tagged_msg = ids::derived(ids::MSG, tagged_id);
+    let sealed = app
+        .get(&format!("/v1/messages/{tagged_msg}"), Some(&app.full_key))
+        .await;
+    assert_eq!(sealed.status, StatusCode::OK, "{:?}", sealed.body);
+    assert_eq!(sealed.body["lang"], "es-AR", "{:?}", sealed.body);
+
+    // Detail, `eml_` id shape (message_by_row_id): decrypted view.
+    let decrypted = app
+        .get(
+            &format!("/v1/messages/{tagged_eml}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    assert_eq!(decrypted.body["lang"], "es-AR", "{:?}", decrypted.body);
+
+    // Detail without a language: the key is omitted, not set to a guess.
+    let plain = app
+        .get(
+            &format!("/v1/messages/{}", ids::derived(ids::MSG, untagged_id)),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{:?}", plain.body);
+    assert!(
+        plain.body.get("lang").is_none(),
+        "a message without Content-Language must not invent one: {:?}",
+        plain.body
+    );
+}
+
+#[tokio::test]
 async fn received_mime_messages_read_as_text_not_wire() {
     let app = TestApp::new();
     let reserved = app.state.store.reserve_message_id().expect("reserve id");

@@ -3,12 +3,13 @@
   "private": true,
   "version": "0.1.2",
   "type": "module",
-  "description": "Pigeon Mail webmail — React SPA",
+  "description": "Pigeon Mail webmail \u2014 React SPA",
   "scripts": {
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "test": "vitest run"
+    "test": "vitest run",
+    "render-matrix": "node scripts/render-matrix.mjs"
   },
   "dependencies": {
     "i18next": "^26.3.4",

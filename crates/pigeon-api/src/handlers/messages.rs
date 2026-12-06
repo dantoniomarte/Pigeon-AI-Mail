@@ -424,6 +424,7 @@ fn summary(row: &MessageRow) -> MessageSummary {
         folder: row.folder.as_str().to_string(),
         read: row.read_at.is_some(),
         delivered_for: row.delivered_for.clone(),
+        lang: row.lang.clone(),
     }
 }
 
@@ -536,6 +537,7 @@ pub async fn get_message(
                 subject: Some(stored.subject),
                 created_at: stored.created_at,
                 delivered_for: stored.delivered_for,
+                lang: stored.lang,
                 sealed_body: base64::engine::general_purpose::STANDARD
                     .encode(&stored.sealed_body),
                 auth: AuthVerdict::default(),
@@ -551,6 +553,7 @@ pub async fn get_message(
             subject: Some(stored.subject),
             created_at: stored.created_at,
             delivered_for: stored.delivered_for,
+            lang: stored.lang,
             body_text,
             body_html,
             attachments: Some(attachments),
@@ -1006,6 +1009,7 @@ mod tests {
             created_at: crate::time::iso_now(),
             wrapped_key: None,
             delivered_for: None,
+            lang: None,
             read: false,
         };
         assert!(stored.wrapped_key.is_none());
