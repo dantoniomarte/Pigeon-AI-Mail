@@ -1746,12 +1746,17 @@ fn decode_catchall_action(domain: &str, raw: &str) -> Result<CatchallAction> {
 }
 
 /// Normalize a `Content-Language` value into the BCP-47-ish tag the reader's
-/// frame accepts, mirroring the SMTP ingest and the webmail: the first tag of
-/// a comma-separated list is the primary language, only `[A-Za-z0-9-]`
-/// survives, the result is capped at 35 characters, and an empty result is
-/// "no language". The header is sender-controlled and the value lands in the
-/// reader's `<html lang>` attribute, so it is a tag, never markup.
-fn sanitize_lang_tag(value: &str) -> Option<String> {
+/// frame accepts: the first tag of a comma-separated list is the primary
+/// language, only `[A-Za-z0-9-]` survives, the result is capped at 35
+/// characters, and an empty result is "no language". The header is
+/// sender-controlled and the value lands in the reader's `<html lang>`
+/// attribute, so it is a tag, never markup.
+///
+/// Single source of truth for every crate that handles the header (the SMTP
+/// ingest calls this before persisting; the seam enforces it again so the
+/// invariant holds even for callers that skipped it). Mirrors the webmail
+/// frame's sanitizer rule-for-rule.
+pub fn sanitize_lang_tag(value: &str) -> Option<String> {
     let first_tag = value.split(',').next().unwrap_or(value);
     let tag: String = first_tag
         .chars()

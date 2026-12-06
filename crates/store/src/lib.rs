@@ -15,11 +15,12 @@ pub mod storage;
 pub use error::{Result, StoreError};
 pub use migrations::MIGRATIONS;
 pub use storage::{
-    AliasAssignmentRow, CatchallAssignmentRow, CatchallRuleRow, ClaimedJob, DeadJob, DraftRow,
-    FolderCursor, InvitationRow, MessageRow, NewDraft, NewMessage, OrgAccountRow, OrgDomainRow,
-    OrgRow, PgpKeyRow, PgpPeerKeyRow, SenderAliasRow, SessionRow, SqliteStorage, Storage,
-    TemplateRow, TotpEnrollmentRow, INVITATION_TTL_SECS, MAX_INVITATION_SCAN, MAX_LEASE_SECS,
-    MAX_PAGE_LIMIT, MAX_SESSION_TTL_SECS, MAX_TRASH_RETENTION_DAYS,
+    sanitize_lang_tag, AliasAssignmentRow, CatchallAssignmentRow, CatchallRuleRow, ClaimedJob,
+    DeadJob, DraftRow, FolderCursor, InvitationRow, MessageRow, NewDraft, NewMessage,
+    OrgAccountRow, OrgDomainRow, OrgRow, PgpKeyRow, PgpPeerKeyRow, SenderAliasRow, SessionRow,
+    SqliteStorage, Storage, TemplateRow, TotpEnrollmentRow, INVITATION_TTL_SECS,
+    MAX_INVITATION_SCAN, MAX_LEASE_SECS, MAX_PAGE_LIMIT, MAX_SESSION_TTL_SECS,
+    MAX_TRASH_RETENTION_DAYS,
 };
 
 #[cfg(test)]

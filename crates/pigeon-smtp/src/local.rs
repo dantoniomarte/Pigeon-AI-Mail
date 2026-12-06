@@ -18,7 +18,9 @@ use pigeon_api::webhooks::{WebhookEmitter, WebhookEvent};
 use pigeon_core::types::CatchallAction;
 use pigeon_core::{Direction, EmailAddress};
 use pigeon_crypto::MasterKey;
-use store::{CatchallAssignmentRow, CatchallRuleRow, NewMessage, SqliteStorage, Storage};
+use store::{
+    sanitize_lang_tag, CatchallAssignmentRow, CatchallRuleRow, NewMessage, SqliteStorage, Storage,
+};
 
 use crate::error::{Result, SmtpError};
 use crate::server::{decode_rfc2047, parse_message, CatchallSource};
@@ -188,23 +190,6 @@ pub(crate) struct LocalRetry<'a> {
     pub remote_domains: &'a BTreeSet<String>,
 }
 
-/// Normalize an RFC 3282 `Content-Language` value into the BCP-47-ish tag the
-/// reader's frame accepts: the first tag of a comma-separated list is the
-/// primary language (so `es-AR, en` keeps `es-AR` instead of concatenating the
-/// list); keep only `[A-Za-z0-9-]`, cap at 35 characters, and treat an empty
-/// result as "no language". This mirrors `buildEmailFrame` in the webmail so a
-/// hostile header cannot escape the `<html lang>` attribute on either side;
-/// the header is sender-controlled, so the result is a tag, not markup.
-pub(crate) fn sanitize_content_language(value: &str) -> Option<String> {
-    let first_tag = value.split(',').next().unwrap_or(value);
-    let tag: String = first_tag
-        .chars()
-        .filter(|ch| ch.is_ascii_alphanumeric() || *ch == '-')
-        .take(35)
-        .collect();
-    (!tag.is_empty()).then_some(tag)
-}
-
 /// Seal and store one inbound copy per `(account, delivered_for)` group —
 /// the exact storage path the inbound server uses: the `messages` row, the
 /// `api_messages` row the API read path opens bodies from, and the
@@ -254,7 +239,7 @@ pub(crate) fn store_local_copies(
     // document shares the language of that document.
     let lang = parsed
         .header("Content-Language")
-        .and_then(sanitize_content_language);
+        .and_then(sanitize_lang_tag);
 
     let mut per_account: BTreeMap<(i64, Option<String>), Vec<&LocalCopy>> = BTreeMap::new();
     for copy in copies {
