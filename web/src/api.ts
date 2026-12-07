@@ -1222,6 +1222,22 @@ export function buildEmailFrame(
     .map((node) => node.textContent ?? '')
     .join('\n');
   emailDocument.querySelectorAll('style').forEach((node) => node.remove());
+  // Dark mode: the canvas scheme is the reader's choice, not the sender's.
+  // A re-injected `:root{color-scheme:light only}` (real newsletter: the
+  // open-design.ai corpus fixture) beats our dark base on selector order, the
+  // UA repaints the transparent canvas white, and the override's forced light
+  // text becomes unreadable — so the declarations come out of the sender's
+  // sheets here. The boundary group keeps lookalikes intact — a declaration
+  // preceded by '-' (prefers-color-scheme media queries, --color-scheme
+  // custom properties) or by a quote (attribute selectors) is not ours to
+  // strip. Light mode keeps them: they are a no-op there.
+  const canvasCss =
+    scheme === 'dark'
+      ? emailCss.replace(
+          /(^|[;{}\s"'])(supported-color-schemes|color-scheme)\s*:[^;{}]*/gi,
+          '$1',
+        )
+      : emailCss;
   let keepCss = '';
   let cleanedBody: string;
   if (scheme === 'dark') {
@@ -1258,7 +1274,7 @@ export function buildEmailFrame(
   //   transparent but make EVERY text light, so dark-on-dark cannot happen.
   // - preserve underline decorations and drop only heavy shadows.
   const darkOverride =
-    '@layer pigeon-dark-email{body{color:#e6edf3!important}*,:before,:after{color:#e6edf3!important;-webkit-text-fill-color:currentColor!important;filter:none!important;opacity:1!important;background-color:transparent!important;background-image:none!important;border-color:rgba(255,255,255,.18)!important;box-shadow:none!important}a{color:#6cb2ff!important}a *{color:#6cb2ff!important}:where(a[style*="padding"],a[style*="inline-block"]){background-color:rgba(108,178,255,.12)!important;border:1px solid rgba(108,178,255,.5)!important;border-radius:4px!important}input,textarea,select{background:rgba(255,255,255,.08)!important;color:#e6edf3!important}img,svg,video,canvas{background-color:transparent!important}td,th{border-color:rgba(255,255,255,.18)!important}blockquote{border-left:3px solid rgba(255,255,255,.3)!important;color:#c9d1d9!important}hr{border-color:rgba(255,255,255,.18)!important}}';
+    '@layer pigeon-dark-email{html{color-scheme:dark!important}body{color:#e6edf3!important}*,:before,:after{color:#e6edf3!important;-webkit-text-fill-color:currentColor!important;filter:none!important;opacity:1!important;background-color:transparent!important;background-image:none!important;border-color:rgba(255,255,255,.18)!important;box-shadow:none!important}a{color:#6cb2ff!important}a *{color:#6cb2ff!important}:where(a[style*="padding"],a[style*="inline-block"]){background-color:rgba(108,178,255,.12)!important;border:1px solid rgba(108,178,255,.5)!important;border-radius:4px!important}input,textarea,select{background:rgba(255,255,255,.08)!important;color:#e6edf3!important}img,svg,video,canvas{background-color:transparent!important}td,th{border-color:rgba(255,255,255,.18)!important}blockquote{border-left:3px solid rgba(255,255,255,.3)!important;color:#c9d1d9!important}hr{border-color:rgba(255,255,255,.18)!important}}';
 
   const styles = scheme === 'dark' ? darkBase + darkOverride : lightBase;
   // The sandbox keeps the frame origin opaque, so the parent cannot measure
@@ -1281,7 +1297,7 @@ export function buildEmailFrame(
     `<meta http-equiv="Content-Security-Policy" content="${csp}">`,
     '<base target="_blank">',
     `<style>${styles}</style>`,
-    emailCss.length > 0 ? `<style>${emailCss}</style>` : '',
+    emailCss.length > 0 ? `<style>${canvasCss}</style>` : '',
     keepCss.length > 0 ? `<style>@layer pigeon-dark-email{${keepCss}}</style>` : '',
     heightScript,
     '</head><body>',

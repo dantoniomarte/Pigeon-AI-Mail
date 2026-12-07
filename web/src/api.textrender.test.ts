@@ -402,6 +402,60 @@ describe('buildEmailFrame reading typography', () => {
   });
 });
 
+describe('dark canvas color-scheme pins (open-design.ai newsletter)', () => {
+  /** The corpus fixture carries the failure shape whole: a `<style>` block
+   *  declaring `:root{color-scheme:light only}`. Re-injected unlayered after
+   *  our base, it beat the dark base's `html{color-scheme:dark}` on selector
+   *  order, the UA repainted the transparent dark canvas white, and the dark
+   *  override's forced light text became invisible on white. */
+  const corpus = (name: string): string =>
+    readFileSync(join(__dirname, 'test-fixtures', 'email-corpus', name), 'utf8');
+
+  it('never re-injects a sender color-scheme declaration in dark mode', () => {
+    const doc = buildEmailFrame(corpus('13-opendesign-dark.html'), false, 'dark');
+    // Styles other than our own base+override sheet (the one carrying the
+    // pigeon-dark-email layer) must not re-declare the canvas scheme.
+    const senderSheets = [...new DOMParser().parseFromString(doc, 'text/html').querySelectorAll('style')]
+      .map((node) => node.textContent ?? '')
+      .filter((css) => !css.includes('pigeon-dark-email'));
+    expect(senderSheets.length).toBeGreaterThan(0);
+    for (const css of senderSheets) {
+      expect(css.toLowerCase(), 'sender sheet re-declared color-scheme').not.toContain('color-scheme');
+    }
+    // The dark base's own declaration is still present.
+    expect(doc).toContain('color-scheme:dark');
+  });
+
+  it('re-asserts the dark canvas with an important declaration as a belt', () => {
+    const doc = buildEmailFrame('<p>plain</p>', false, 'dark');
+    // Author-important beats the sender's normal declaration regardless of
+    // layer ordering, so even a scheme leak cannot repaint the canvas.
+    expect(doc).toContain('color-scheme:dark!important');
+  });
+
+  it('strips only color-scheme declarations, not lookalike media queries', () => {
+    // The strip must not eat 'prefers-color-scheme' media queries (the
+    // sender's dark-adaptation block) or custom properties: only a real
+    // color-scheme declaration at a declaration boundary goes.
+    const doc = buildEmailFrame(
+      '<style>@media (prefers-color-scheme: dark){.logo{display:none}}' +
+        ':root{--color-scheme:dark;color-scheme:light only}</style><p>x</p>',
+      false,
+      'dark',
+    );
+    expect(doc).toContain('@media (prefers-color-scheme: dark)');
+    expect(doc).toContain('--color-scheme:dark');
+    expect(doc).not.toContain('color-scheme:light only');
+  });
+
+  it('leaves light mode untouched: the sender may declare its scheme there', () => {
+    const doc = buildEmailFrame('<style>:root{color-scheme:light only}</style><p>x</p>', false, 'light');
+    expect(doc).toContain('color-scheme:light only');
+    expect(doc).toContain('background:#fff');
+    expect(doc).not.toContain('color-scheme:dark');
+  });
+});
+
 describe('email corpus render pins (S3)', () => {
   /** The 12 real-world shapes the render matrix screenshots, kept as repo
    *  fixtures so the DOM-level contract is pinned even when no browser is
@@ -409,7 +463,7 @@ describe('email corpus render pins (S3)', () => {
   const corpus = (name: string): string =>
     readFileSync(join(__dirname, 'test-fixtures', 'email-corpus', name), 'utf8');
 
-  it('ships all twelve corpus fixtures', () => {
+  it('ships all thirteen corpus fixtures', () => {
     const names = [
       '01-newsletter-tables.html',
       '02-inline-images.html',
@@ -423,6 +477,7 @@ describe('email corpus render pins (S3)', () => {
       '10-otp-chip.html',
       '11-long-unicode.html',
       '12-mime-subjects.txt',
+      '13-opendesign-dark.html',
     ];
     for (const name of names) {
       expect(corpus(name).length, name).toBeGreaterThan(0);
