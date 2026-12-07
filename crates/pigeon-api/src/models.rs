@@ -1001,6 +1001,19 @@ pub struct SealedMessageView {
     /// Recipients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<Vec<String>>,
+    /// RFC 5322 `To:` header recipients captured at inbound ingest, in header
+    /// order and normalized (case-folded). The envelope-derived `to` is who
+    /// *received* this copy; `header_to` is everyone the sender addressed, which
+    /// is what reply-all needs. Absent on rows that predate capture and on
+    /// outbound mail (whose `to` already carries the header values). Parsed from
+    /// the `To:` header only — never from the envelope — so Bcc cannot leak.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_to: Option<Vec<String>>,
+    /// RFC 5322 `Cc:` header recipients captured at inbound ingest, in header
+    /// order and normalized. Absent on rows that predate capture and on
+    /// outbound mail (whose `cc` already carries them).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_cc: Option<Vec<String>>,
     /// Subject.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,
@@ -1033,6 +1046,14 @@ pub struct DecryptedMessageView {
     /// Recipients.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub to: Option<Vec<String>>,
+    /// RFC 5322 `To:` header recipients captured at inbound ingest, in header
+    /// order and normalized. See [`SealedMessageView::header_to`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_to: Option<Vec<String>>,
+    /// RFC 5322 `Cc:` header recipients captured at inbound ingest, in header
+    /// order and normalized. See [`SealedMessageView::header_cc`].
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub header_cc: Option<Vec<String>>,
     /// Subject.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub subject: Option<String>,

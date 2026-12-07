@@ -112,6 +112,9 @@ impl TestEnv {
                 status: "queued".to_string(),
                 to_addrs: to_addrs.iter().map(ToString::to_string).collect(),
                 cc_addrs: Vec::new(),
+                header_to_addrs: None,
+                header_cc_addrs: None,
+
                 tags: Vec::new(),
                 sandbox: false,
                 e2e: "tls_only".to_string(),

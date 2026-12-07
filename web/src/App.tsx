@@ -76,6 +76,41 @@ export interface ComposeSeed {
 const THEME_STORAGE = 'pigeon_theme';
 const MOTION_STORAGE = 'pigeon_motion';
 
+/**
+ * Reply-all recipients for a received message, as compose lines.
+ *
+ * Targets everyone the sender addressed: the header recipients when the
+ * server captured them (`header_to`/`header_cc`), falling back to the
+ * envelope `to` list for rows that predate capture. The user's own address
+ * (case-insensitive) is excluded, duplicates collapse, header order is kept:
+ * the sender and the `To:` recipients land on the `to` line, the captured
+ * `Cc:` recipients on the `cc` line. Entries are returned as the trimmed
+ * original strings the server stored (case-folded specs).
+ */
+export function replyAllTargets(
+  message: Pick<MessageDetail, 'from_addr' | 'to' | 'header_to' | 'header_cc'>,
+  ownAddress: string,
+): { to: string[]; cc: string[] } {
+  const own = ownAddress.trim().toLowerCase();
+  const headerTo = message.header_to ?? message.to ?? [];
+  const headerCc = message.header_cc ?? [];
+  const seen = new Set([own]);
+  const to: string[] = [];
+  const cc: string[] = [];
+  const add = (raw: string, target: string[]) => {
+    const address = raw.trim().toLowerCase();
+    if (address === '' || seen.has(address)) {
+      return;
+    }
+    seen.add(address);
+    target.push(raw.trim());
+  };
+  add(emailAddress(message.from_addr), to);
+  headerTo.forEach((address) => add(address, to));
+  headerCc.forEach((address) => add(address, cc));
+  return { to, cc };
+}
+
 function readTheme(): Theme {
   try {
     const stored = localStorage.getItem(THEME_STORAGE);
@@ -1021,17 +1056,23 @@ export default function App(): JSX.Element {
   );
 
   const handleReply = useCallback(
-    (message: MessageDetail, mode: 'reply' | 'forward') => {
+    (message: MessageDetail, mode: 'reply' | 'reply-all' | 'forward') => {
       const sender = emailAddress(message.from_addr);
       const subject = message.subject ?? '';
       const quoted =
         mode === 'forward'
           ? `\n\n---------- ${t('mail.forward')} ----------\n${t('mail.from')}: ${message.from_addr}\n${t('compose.subject')}: ${subject}\n\n${message.body_text ?? ''}`
           : '';
+      // Reply-all targets everyone the sender addressed: header recipients
+      // when the server captured them, falling back to the (envelope) `to`
+      // list. Own address excluded, duplicates collapsed — see
+      // `replyAllTargets`.
+      const targets = mode === 'reply-all' ? replyAllTargets(message, accountEmail) : null;
       setComposeSeed({
         from: getStoredFrom() || accountEmail,
-        to: mode === 'reply' ? sender : '',
-        subject: mode === 'reply' ? (subject.startsWith('Re:') ? subject : `Re: ${subject}`) : subject,
+        to: mode === 'reply' ? sender : targets ? targets.to.join(', ') : '',
+        ...(targets ? { cc: targets.cc.join(', ') } : {}),
+        subject: mode === 'forward' ? subject : subject.startsWith('Re:') ? subject : `Re: ${subject}`,
         body: quoted,
       });
       setComposeOpen(true);
@@ -1259,6 +1300,7 @@ export default function App(): JSX.Element {
               demo={view === 'sent' ? demo : detailDemo}
               onBack={() => setSelectedId(null)}
               onReply={(message) => handleReply(message, 'reply')}
+              onReplyAll={(message) => handleReply(message, 'reply-all')}
               onForward={(message) => handleReply(message, 'forward')}
               onRetry={() => setDetailToken((token) => token + 1)}
               onMarkRead={handleMarkRead}

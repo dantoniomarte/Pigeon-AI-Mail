@@ -240,6 +240,13 @@ pub(crate) fn store_local_copies(
     let lang = parsed
         .header("Content-Language")
         .and_then(sanitize_lang_tag);
+    // RFC 5322 recipients as the sender wrote them, for reply-all. Parsed once
+    // per document: every copy shares the same original headers. Only the
+    // `To:`/`Cc:` headers are read — never the envelope — so a blind-copy
+    // recipient cannot leak into any view. Stored case-folded so a client can
+    // dedup addresses case-insensitively.
+    let header_to = header_recipients(parsed.addresses("To"));
+    let header_cc = header_recipients(parsed.addresses("Cc"));
 
     let mut per_account: BTreeMap<(i64, Option<String>), Vec<&LocalCopy>> = BTreeMap::new();
     for copy in copies {
@@ -346,6 +353,10 @@ pub(crate) fn store_local_copies(
             status: "received".to_string(),
             to_addrs: recipients.iter().map(ToString::to_string).collect(),
             cc_addrs: Vec::new(),
+            // Captured from the document's own `To:`/`Cc:` headers (never the
+            // envelope), so reply-all can address everyone the sender included.
+            header_to_addrs: header_to.clone(),
+            header_cc_addrs: header_cc.clone(),
             tags: Vec::new(),
             sandbox: false,
             // The copy is sealed at rest by the receiving server — identical
@@ -436,6 +447,17 @@ fn insert_sealed_copy(
     })
 }
 
+/// Normalize parsed header addresses to the stored form (case-folded specs).
+/// `None` when the header was absent or held no parseable address: no capture,
+/// never an invented empty list.
+fn header_recipients(addresses: Vec<EmailAddress>) -> Option<Vec<String>> {
+    let normalized: Vec<String> = addresses
+        .into_iter()
+        .map(|address| address.normalized())
+        .collect();
+    (!normalized.is_empty()).then_some(normalized)
+}
+
 /// Record `group`'s domains as terminal once no group of theirs is left.
 ///
 /// Per **domain**, not per group: the retry filter is domain-scoped, so marking a
@@ -503,6 +525,29 @@ mod tests {
     use pigeon_core::types::CatchallAction;
     use pigeon_core::EmailAddress;
     use store::{SqliteStorage, Storage};
+
+    use super::header_recipients;
+
+    #[test]
+    fn header_recipients_are_normalized_and_none_when_absent() {
+        let parsed = crate::server::parse_message(
+            b"To: Alice <ALICE@Example.net>, bob@example.net\r\n\r\nbody",
+        );
+        assert_eq!(
+            header_recipients(parsed.addresses("To")),
+            Some(vec![
+                "alice@example.net".to_string(),
+                "bob@example.net".to_string(),
+            ]),
+            "addresses are case-folded, in header order"
+        );
+        assert_eq!(
+            header_recipients(parsed.addresses("Cc")),
+            None,
+            "an absent header is no capture, never an invented empty list"
+        );
+        assert_eq!(header_recipients(Vec::new()), None);
+    }
 
     /// Minimal in-memory store for the resolver tests.
     struct TestSetup {

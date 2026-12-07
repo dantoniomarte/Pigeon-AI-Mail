@@ -121,6 +121,7 @@ function mailViewProps(): Parameters<typeof MailView>[0] {
     demo: false,
     onBack: vi.fn(),
     onReply: vi.fn(),
+    onReplyAll: vi.fn(),
     onForward: vi.fn(),
     onRetry: vi.fn(),
   };

@@ -98,6 +98,7 @@ describe('sent folder deletion', () => {
         demo={false}
         onBack={vi.fn()}
         onReply={vi.fn()}
+        onReplyAll={vi.fn()}
         onForward={vi.fn()}
         onRetry={vi.fn()}
         onDelete={onDelete}

@@ -167,6 +167,10 @@ export interface MessageDetail {
   attachments?: AttachmentMeta[];
   auth?: AuthVerdict;
   sealed_body?: string;
+  /** RFC 5322 `To:` header recipients captured at ingest (see openapi.yaml). */
+  header_to?: string[];
+  /** RFC 5322 `Cc:` header recipients captured at ingest (see openapi.yaml). */
+  header_cc?: string[];
 }
 
 export type SentStatus =

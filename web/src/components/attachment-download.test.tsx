@@ -57,6 +57,7 @@ function reader(message: MessageDetail, apiKey: string | null): JSX.Element {
       demo={false}
       onBack={vi.fn()}
       onReply={vi.fn()}
+      onReplyAll={vi.fn()}
       onForward={vi.fn()}
       onRetry={vi.fn()}
     />

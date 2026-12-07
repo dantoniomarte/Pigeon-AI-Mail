@@ -1511,6 +1511,9 @@ async fn the_from_filter_narrows_the_inbox_listing() {
                 status: "received".to_string(),
                 to_addrs: vec!["owner@example.com".to_string()],
                 cc_addrs: Vec::new(),
+                header_to_addrs: None,
+                header_cc_addrs: None,
+
                 tags: Vec::new(),
                 sandbox: false,
                 e2e: "tls_only".to_string(),
@@ -1604,6 +1607,9 @@ async fn message_language_is_exposed_on_the_list_and_both_detail_views() {
                 status: "received".to_string(),
                 to_addrs: vec!["owner@example.com".to_string()],
                 cc_addrs: Vec::new(),
+                header_to_addrs: None,
+                header_cc_addrs: None,
+
                 tags: Vec::new(),
                 sandbox: false,
                 e2e: "tls_only".to_string(),
@@ -1684,6 +1690,114 @@ async fn message_language_is_exposed_on_the_list_and_both_detail_views() {
     );
 }
 
+/// Reply-all needs the RFC 5322 `To:`/`Cc:` header recipients: both detail
+/// views expose them when captured at ingest, and omit the keys entirely on
+/// rows that predate capture (the same optional-field convention as `lang`).
+#[tokio::test]
+async fn header_recipients_are_exposed_on_both_detail_views_and_omitted_when_absent() {
+    let app = TestApp::new();
+    let account_id = app.account_id;
+
+    let seed = |subject: &str, headers: (Option<Vec<String>>, Option<Vec<String>>)| {
+        let reserved = app.state.store.reserve_message_id().expect("reserve id");
+        let aad = format!("account:{account_id}:message:{reserved}");
+        let content_key = pigeon_crypto::generate_content_key();
+        let wrapped_key = app
+            .state
+            .master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
+        let sealed =
+            pigeon_crypto::seal_content(&content_key, b"body", aad.as_bytes()).expect("seal");
+        let message_id = app
+            .state
+            .store
+            .insert_message_with_lang(
+                NewMessage {
+                    account_id,
+                    direction: Direction::In,
+                    from_addr: EmailAddress::parse("sender@example.org").expect("sender"),
+                    to_addrs: vec![EmailAddress::parse("owner@example.com").expect("to")],
+                    subject: subject.to_string(),
+                    sealed_body: sealed,
+                    idempotency_key: None,
+                    delivered_for: None,
+                },
+                reserved,
+                None,
+            )
+            .expect("insert message");
+        app.state
+            .db
+            .insert_email(&pigeon_api::db::NewEmail {
+                account_id,
+                message_id,
+                public_id: format!("eml_{:08x}", reserved),
+                status: "received".to_string(),
+                to_addrs: vec!["owner@example.com".to_string()],
+                cc_addrs: Vec::new(),
+                header_to_addrs: headers.0,
+                header_cc_addrs: headers.1,
+                tags: Vec::new(),
+                sandbox: false,
+                e2e: "tls_only".to_string(),
+                wrapped_key,
+            })
+            .expect("lifecycle row");
+        message_id
+    };
+
+    let captured = seed(
+        "group mail",
+        (
+            Some(vec!["alice@example.net".to_string()]),
+            Some(vec!["dana@example.org".to_string()]),
+        ),
+    );
+    let legacy = seed("legacy row", (None, None));
+
+    // Captured headers surface on both id shapes and both views.
+    let sealed = app
+        .get(
+            &format!("/v1/messages/{}", ids::derived(ids::MSG, captured)),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(sealed.status, StatusCode::OK, "{:?}", sealed.body);
+    assert_eq!(
+        sealed.body["header_to"][0], "alice@example.net",
+        "{:?}",
+        sealed.body
+    );
+    assert_eq!(
+        sealed.body["header_cc"][0], "dana@example.org",
+        "{:?}",
+        sealed.body
+    );
+
+    let decrypted = app
+        .get(
+            &format!("/v1/messages/eml_{:08x}?sealed=false", captured),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    assert_eq!(decrypted.body["header_to"][0], "alice@example.net");
+    assert_eq!(decrypted.body["header_cc"][0], "dana@example.org");
+
+    // A row that predates the columns must not invent empty lists: the keys
+    // are omitted, so clients can tell "no capture" from "no recipients".
+    let plain = app
+        .get(
+            &format!("/v1/messages/{}", ids::derived(ids::MSG, legacy)),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(plain.status, StatusCode::OK, "{:?}", plain.body);
+    assert!(plain.body.get("header_to").is_none(), "{:?}", plain.body);
+    assert!(plain.body.get("header_cc").is_none(), "{:?}", plain.body);
+}
+
 #[tokio::test]
 async fn received_mime_messages_read_as_text_not_wire() {
     let app = TestApp::new();
@@ -1744,6 +1858,8 @@ async fn received_mime_messages_read_as_text_not_wire() {
             status: "received".to_string(),
             to_addrs: vec!["owner@example.com".to_string()],
             cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
             tags: Vec::new(),
             sandbox: false,
             e2e: "tls_only".to_string(),
@@ -1819,6 +1935,8 @@ fn seed_inbound_document(
             status: "received".to_string(),
             to_addrs: vec!["owner@example.com".to_string()],
             cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
             tags: Vec::new(),
             sandbox: false,
             e2e: "tls_only".to_string(),
@@ -2071,6 +2189,8 @@ async fn export_folder_archive_is_byte_faithful_for_non_utf8_mail() {
             status: "received".to_string(),
             to_addrs: vec!["owner@example.com".to_string()],
             cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
             tags: Vec::new(),
             sandbox: false,
             e2e: "tls_only".to_string(),
@@ -2649,6 +2769,9 @@ fn seed_stored_outbound(state: &AppState, account_id: i64, subject: &str, body: 
             status: "sent".to_string(),
             to_addrs: vec!["friend@example.net".to_string()],
             cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
+
             tags: Vec::new(),
             sandbox: false,
             e2e: "sealed".to_string(),

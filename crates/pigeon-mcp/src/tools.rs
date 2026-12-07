@@ -1147,6 +1147,8 @@ mod tests {
                 status: "received".to_string(),
                 to_addrs: vec![other.to_string()],
                 cc_addrs: Vec::new(),
+                header_to_addrs: None,
+                header_cc_addrs: None,
                 tags: Vec::new(),
                 sandbox: false,
                 e2e: "tls_only".to_string(),

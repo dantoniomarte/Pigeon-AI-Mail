@@ -3228,6 +3228,23 @@ components:
           type: array
           items:
             type: string
+        header_to:
+          type: array
+          items:
+            type: string
+          description: RFC 5322 `To:` header recipients captured at inbound ingest,
+            in header order and case-folded. `to` is who received this copy (the
+            envelope); `header_to` is everyone the sender addressed, which is what
+            reply-all needs. Absent on rows that predate capture and on outbound
+            mail. Parsed from the `To:` header only, never from the envelope, so
+            Bcc recipients cannot leak.
+        header_cc:
+          type: array
+          items:
+            type: string
+          description: RFC 5322 `Cc:` header recipients captured at inbound ingest,
+            in header order and case-folded. Absent on rows that predate capture
+            and on outbound mail (whose `cc` already carries them).
         subject:
           type: string
         created_at:
@@ -3280,6 +3297,18 @@ components:
           type: array
           items:
             type: string
+        header_to:
+          type: array
+          items:
+            type: string
+          description: RFC 5322 `To:` header recipients captured at inbound ingest,
+            in header order and case-folded. See SealedMessageView.header_to.
+        header_cc:
+          type: array
+          items:
+            type: string
+          description: RFC 5322 `Cc:` header recipients captured at inbound ingest,
+            in header order and case-folded. See SealedMessageView.header_cc.
         subject:
           type: string
         created_at:

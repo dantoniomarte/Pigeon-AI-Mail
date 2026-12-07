@@ -486,6 +486,9 @@ pub(crate) fn accept(
             status: status.as_str().to_string(),
             to_addrs: send.to.iter().map(ToString::to_string).collect(),
             cc_addrs: send.cc.iter().map(ToString::to_string).collect(),
+            // Outbound rows already carry the header To/Cc in `to_addrs`/`cc_addrs`.
+            header_to_addrs: None,
+            header_cc_addrs: None,
             tags: send.tags.clone(),
             sandbox: context.sandbox,
             e2e: e2e.as_str().to_string(),

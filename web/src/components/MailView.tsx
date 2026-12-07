@@ -12,6 +12,7 @@ import {
   Paperclip,
   RefreshCw,
   Reply,
+  ReplyAll,
   ShieldAlert,
   ShieldCheck,
   Mail,
@@ -115,6 +116,7 @@ export interface MailViewProps {
   demo: boolean;
   onBack: () => void;
   onReply: (message: MessageDetail) => void;
+  onReplyAll: (message: MessageDetail) => void;
   onForward: (message: MessageDetail) => void;
   onRetry: () => void;
   onMarkRead?: (id: string, read: boolean) => void;
@@ -199,6 +201,7 @@ export default function MailView({
   demo,
   onBack,
   onReply,
+  onReplyAll,
   onForward,
   onRetry,
   onMarkRead,
@@ -1001,20 +1004,36 @@ export default function MailView({
         )}
         <div className="reader__bar-actions">
           {!isSent ? (
-            <button
-              type="button"
-              className="btn btn--quiet"
-              onClick={() => {
-                if (message !== null) {
-                  onReply(message);
-                }
-              }}
-              disabled={message === null}
-              aria-label={t('mail.reply')}
-            >
-              <Reply size={15} aria-hidden="true" />
-              <span>{t('mail.reply')}</span>
-            </button>
+            <>
+              <button
+                type="button"
+                className="btn btn--quiet"
+                onClick={() => {
+                  if (message !== null) {
+                    onReply(message);
+                  }
+                }}
+                disabled={message === null}
+                aria-label={t('mail.reply')}
+              >
+                <Reply size={15} aria-hidden="true" />
+                <span>{t('mail.reply')}</span>
+              </button>
+              <button
+                type="button"
+                className="btn btn--quiet"
+                onClick={() => {
+                  if (message !== null) {
+                    onReplyAll(message);
+                  }
+                }}
+                disabled={message === null}
+                aria-label={t('mail.replyAll')}
+              >
+                <ReplyAll size={15} aria-hidden="true" />
+                <span>{t('mail.replyAll')}</span>
+              </button>
+            </>
           ) : null}
           <button
             type="button"

@@ -39,6 +39,7 @@ function view(message: MessageDetail): JSX.Element {
       demo={false}
       onBack={vi.fn()}
       onReply={vi.fn()}
+      onReplyAll={vi.fn()}
       onForward={vi.fn()}
       onRetry={vi.fn()}
     />

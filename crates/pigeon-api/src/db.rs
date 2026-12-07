@@ -53,6 +53,13 @@ CREATE TABLE IF NOT EXISTS api_messages (
     status      TEXT NOT NULL,
     to_addrs    TEXT NOT NULL DEFAULT '[]',
     cc_addrs    TEXT NOT NULL DEFAULT '[]',
+    -- RFC 5322 `To:`/`Cc:` header recipients captured at inbound ingest
+    -- (normalized, `EmailAddress::parse`-validated). NULL on rows that predate
+    -- capture and on outbound rows (whose `to_addrs`/`cc_addrs` already carry
+    -- the header values the sender submitted). Never populated from the
+    -- envelope: Bcc recipients cannot leak through these columns.
+    header_to_addrs TEXT NULL,
+    header_cc_addrs TEXT NULL,
     tags        TEXT NOT NULL DEFAULT '[]',
     sandbox     INTEGER NOT NULL DEFAULT 0,
     e2e         TEXT NOT NULL DEFAULT 'tls_only',
@@ -167,6 +174,12 @@ pub struct StoredMessage {
     pub lang: Option<String>,
     /// Read marker (the reader's mark-read toggle needs the current state).
     pub read: bool,
+    /// RFC 5322 `To:` header recipients captured at ingest, normalized.
+    /// `None` on rows that predate capture and on outbound rows.
+    pub header_to_addrs: Option<Vec<String>>,
+    /// RFC 5322 `Cc:` header recipients captured at ingest, normalized.
+    /// `None` on rows that predate capture and on outbound rows.
+    pub header_cc_addrs: Option<Vec<String>>,
 }
 
 /// One attachment row.
@@ -274,6 +287,12 @@ pub struct NewEmail {
     /// cc and bcc, which must never be echoed back to a client.
     pub to_addrs: Vec<String>,
     pub cc_addrs: Vec<String>,
+    /// RFC 5322 `To:` header recipients captured at inbound ingest
+    /// (normalized). `None` on outbound rows and rows that predate capture.
+    pub header_to_addrs: Option<Vec<String>>,
+    /// RFC 5322 `Cc:` header recipients captured at inbound ingest
+    /// (normalized). `None` on outbound rows and rows that predate capture.
+    pub header_cc_addrs: Option<Vec<String>>,
     pub tags: Vec<String>,
     pub sandbox: bool,
     pub e2e: String,
@@ -347,6 +366,14 @@ impl ApiDb {
         // right trade: the alternative is a delivery engine with no secret column.
         if !column_exists(&conn, "api_webhooks", "secret_sealed")? {
             conn.execute_batch("ALTER TABLE api_webhooks ADD COLUMN secret_sealed BLOB NULL")?;
+        }
+        // Same guarded-ALTER pattern for the header-recipient capture (reply-all):
+        // `API_SCHEMA`'s CREATE only helps fresh files.
+        if !column_exists(&conn, "api_messages", "header_to_addrs")? {
+            conn.execute_batch("ALTER TABLE api_messages ADD COLUMN header_to_addrs TEXT NULL")?;
+        }
+        if !column_exists(&conn, "api_messages", "header_cc_addrs")? {
+            conn.execute_batch("ALTER TABLE api_messages ADD COLUMN header_cc_addrs TEXT NULL")?;
         }
         Ok(Self {
             conn: Mutex::new(conn),
@@ -424,8 +451,8 @@ impl ApiDb {
         let inserted = conn.execute(
             "INSERT INTO api_messages
                 (message_id, account_id, public_id, status, to_addrs, cc_addrs,
-                 tags, sandbox, e2e, wrapped_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 header_to_addrs, header_cc_addrs, tags, sandbox, e2e, wrapped_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT (message_id) DO NOTHING",
             params![
                 email.message_id,
@@ -434,6 +461,8 @@ impl ApiDb {
                 email.status,
                 encode_list(&email.to_addrs),
                 encode_list(&email.cc_addrs),
+                email.header_to_addrs.as_ref().map(|v| encode_list(v)),
+                email.header_cc_addrs.as_ref().map(|v| encode_list(v)),
                 encode_list(&email.tags),
                 i64::from(email.sandbox),
                 email.e2e,
@@ -579,8 +608,8 @@ impl ApiDb {
         tx.execute(
             "INSERT INTO api_messages
                 (message_id, account_id, public_id, status, to_addrs, cc_addrs,
-                 tags, sandbox, e2e, wrapped_key)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                 header_to_addrs, header_cc_addrs, tags, sandbox, e2e, wrapped_key)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
             params![
                 email.message_id,
                 email.account_id,
@@ -588,6 +617,8 @@ impl ApiDb {
                 email.status,
                 encode_list(&email.to_addrs),
                 encode_list(&email.cc_addrs),
+                email.header_to_addrs.as_ref().map(|v| encode_list(v)),
+                email.header_cc_addrs.as_ref().map(|v| encode_list(v)),
                 encode_list(&email.tags),
                 i64::from(email.sandbox),
                 email.e2e,
@@ -749,7 +780,8 @@ impl ApiDb {
         let message = conn
             .query_row(
                 "SELECT m.id, m.direction, m.from_addr, m.to_addrs, m.subject,
-                        m.sealed_body, m.created_at, a.wrapped_key, m.delivered_for, m.read_at, m.lang
+                        m.sealed_body, m.created_at, a.wrapped_key, m.delivered_for, m.read_at, m.lang,
+                        a.header_to_addrs, a.header_cc_addrs
                    FROM messages m
                    LEFT JOIN api_messages a ON a.message_id = m.id
                   WHERE m.id = ?1 AND m.account_id = ?2",
@@ -775,7 +807,8 @@ impl ApiDb {
         let message = conn
             .query_row(
                 "SELECT m.id, m.direction, m.from_addr, m.to_addrs, m.subject, \
-                        m.sealed_body, m.created_at, a.wrapped_key, m.delivered_for, m.read_at, m.lang \
+                        m.sealed_body, m.created_at, a.wrapped_key, m.delivered_for, m.read_at, m.lang, \
+                        a.header_to_addrs, a.header_cc_addrs \
                    FROM messages m \
                    LEFT JOIN api_messages a ON a.message_id = m.id \
                   WHERE m.id = ?1 AND m.account_id = ?2",
@@ -1682,6 +1715,12 @@ fn map_stored_message(row: &Row<'_>) -> rusqlite::Result<StoredMessage> {
         delivered_for: row.get(8)?,
         read: row.get::<_, Option<String>>(9)?.is_some(),
         lang: row.get(10)?,
+        header_to_addrs: row
+            .get::<_, Option<String>>(11)?
+            .map(|raw| decode_list(&raw)),
+        header_cc_addrs: row
+            .get::<_, Option<String>>(12)?
+            .map(|raw| decode_list(&raw)),
     })
 }
 
@@ -1903,6 +1942,9 @@ mod tests {
             status: "queued".to_string(),
             to_addrs: vec!["peer@example.net".to_string()],
             cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
+
             tags: Vec::new(),
             sandbox: false,
             e2e: "tls_only".to_string(),
@@ -2229,6 +2271,9 @@ mod tests {
             status: "queued".to_string(),
             to_addrs: vec!["peer@example.net".to_string()],
             cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
+
             tags: Vec::new(),
             sandbox: false,
             e2e: "tls_only".to_string(),

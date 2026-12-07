@@ -33,6 +33,7 @@ function renderMailView(
       demo={false}
       onBack={vi.fn()}
       onReply={vi.fn()}
+      onReplyAll={vi.fn()}
       onForward={vi.fn()}
       onRetry={vi.fn()}
       onMove={onMove}
