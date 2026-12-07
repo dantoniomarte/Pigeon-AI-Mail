@@ -1224,7 +1224,7 @@ export function buildEmailFrame(
   emailDocument.querySelectorAll('style').forEach((node) => node.remove());
   // Dark mode: the canvas scheme is the reader's choice, not the sender's.
   // A re-injected `:root{color-scheme:light only}` (real newsletter: the
-  // open-design.ai corpus fixture) beats our dark base on selector order, the
+  // open-design newsletter corpus fixture) beats our dark base on selector order, the
   // UA repaints the transparent canvas white, and the override's forced light
   // text becomes unreadable — so the declarations come out of the sender's
   // sheets here. The boundary group keeps lookalikes intact — a declaration

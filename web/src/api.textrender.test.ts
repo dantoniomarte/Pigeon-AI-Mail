@@ -402,7 +402,7 @@ describe('buildEmailFrame reading typography', () => {
   });
 });
 
-describe('dark canvas color-scheme pins (open-design.ai newsletter)', () => {
+describe('dark canvas color-scheme pins (open-design newsletter)', () => {
   /** The corpus fixture carries the failure shape whole: a `<style>` block
    *  declaring `:root{color-scheme:light only}`. Re-injected unlayered after
    *  our base, it beat the dark base's `html{color-scheme:dark}` on selector
