@@ -357,6 +357,7 @@
   "toast": {
     "copied": "In die Zwischenablage kopiert",
     "revoked": "Schlüssel widerrufen",
+    "keyDeleted": "Schlüssel gelöscht",
     "keyCreated": "API-Schlüssel erstellt",
     "webhookCreated": "Webhook erstellt",
     "webhookDeleted": "Webhook entfernt",

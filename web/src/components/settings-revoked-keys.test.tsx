@@ -1,8 +1,9 @@
-import { render, screen, waitFor } from '@testing-library/react';
+import { render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
-import Settings from './Settings';
+import Settings, { } from './Settings';
+import { deleteApiKey } from '../api';
 import type { ApiKeyView } from '../api';
 
 // The settings panel reads several endpoints on mount; only the key list drives
@@ -16,6 +17,7 @@ vi.mock('../api', async (importOriginal) => {
     fetchTemplates: vi.fn(() => Promise.resolve([])),
     fetchAccountSettings: vi.fn(() => Promise.resolve({ trash_retention_days: 30 })),
     fetchSent: vi.fn(() => Promise.resolve([])),
+    deleteApiKey: vi.fn(() => Promise.resolve()),
   };
 });
 
@@ -72,11 +74,24 @@ describe('settings key list revoked visibility', () => {
     await waitFor(() => expect(screen.queryByText('old revoked key')).toBeNull());
   });
 
-  it('keeps the revoke action off revoked rows', async () => {
+  it('keeps the revoke action off revoked rows and offers delete instead', async () => {
     renderSettings();
     await screen.findByText('live key');
     await userEvent.click(screen.getByRole('button', { name: /revoked/i }));
-    const deadRow = screen.getByText('old revoked key').closest('li');
-    expect(deadRow?.querySelector('button.btn--danger, button.btn--ghost:not(.keys-toggle)')).toBeNull();
+    const deadRow = screen.getByText('old revoked key').closest('li') as HTMLElement;
+    expect(within(deadRow).queryByRole('button', { name: /^revoke(\?)?$/i })).toBeNull();
+    expect(within(deadRow).getByRole('button', { name: /^delete$/i })).toBeTruthy();
+  });
+
+  it('offers delete on a revoked row and removes the row after confirmation', async () => {
+    renderSettings();
+    await userEvent.click(await screen.findByRole('button', { name: /revoked/i }));
+    const deadRow = screen.getByText('old revoked key').closest('li') as HTMLElement;
+    const del = within(deadRow).getByRole('button', { name: /^delete$/i });
+    await userEvent.click(del);
+    const confirm = await screen.findByRole('button', { name: /^delete\?$/i });
+    await userEvent.click(confirm);
+    await waitFor(() => expect(screen.queryByText('old revoked key')).toBeNull());
+    expect(deleteApiKey).toHaveBeenCalledWith('pk_test', 'key_dead');
   });
 });

@@ -28,6 +28,7 @@ import {
   fetchApiKeys,
   fetchSent,
   fetchWebhooks,
+  deleteApiKey,
   revokeApiKey,
   saveTrashRetention,
   type ApiKeyView,
@@ -139,6 +140,7 @@ export default function Settings({
   const [createdKey, setCreatedKey] = useState<string | null>(null);
   const [keysError, setKeysError] = useState<string | null>(null);
   const [pendingRevoke, setPendingRevoke] = useState<string | null>(null);
+  const [pendingKeyDelete, setPendingKeyDelete] = useState<string | null>(null);
   const [busyKey, setBusyKey] = useState<string | null>(null);
 
   const [webhookUrl, setWebhookUrl] = useState('');
@@ -328,6 +330,27 @@ export default function Settings({
     [apiKey, notify, pendingRevoke, t],
   );
 
+  const deleteKey = useCallback(
+    (id: string) => {
+      if (pendingKeyDelete !== id) {
+        setPendingKeyDelete(id);
+        return;
+      }
+      setBusyKey(id);
+      void deleteApiKey(apiKey, id)
+        .then(() => {
+          setKeys((current) => current.filter((key) => key.id !== id));
+          notify('success', t('toast.keyDeleted'));
+        })
+        .catch(() => notify('error', t('toast.error')))
+        .finally(() => {
+          setBusyKey(null);
+          setPendingKeyDelete(null);
+        });
+    },
+    [apiKey, notify, pendingKeyDelete, t],
+  );
+
   const submitWebhook = useCallback(
     (event: React.FormEvent<HTMLFormElement>) => {
       event.preventDefault();
@@ -465,7 +488,17 @@ export default function Settings({
                 </span>
               </div>
             </div>
-            {key.revoked === true ? null : (
+            {key.revoked === true ? (
+              <button
+                type="button"
+                className={`btn btn--small ${pendingKeyDelete === key.id ? 'btn--danger' : 'btn--ghost'}`}
+                onClick={() => deleteKey(key.id)}
+                disabled={busyKey === key.id}
+              >
+                {busyKey === key.id ? <Loader2 size={14} className="spin" aria-hidden="true" /> : null}
+                {pendingKeyDelete === key.id ? `${t('common.delete')}?` : t('common.delete')}
+              </button>
+            ) : (
               <button
                 type="button"
                 className={`btn btn--small ${pendingRevoke === key.id ? 'btn--danger' : 'btn--ghost'}`}
@@ -481,7 +514,7 @@ export default function Settings({
         </ul>
       </div>
     );
-  }, [keys, keysState, busyKey, pendingRevoke, revoke, formatDate, t, showRevokedKeys]);
+  }, [keys, keysState, busyKey, pendingRevoke, pendingKeyDelete, revoke, deleteKey, formatDate, t, showRevokedKeys]);
 
   const webhooksBody = useMemo(() => {
     if (webhooksState === 'loading' || webhooksState === 'idle') {

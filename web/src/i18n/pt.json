@@ -357,6 +357,7 @@
   "toast": {
     "copied": "Copiado para a área de transferência",
     "revoked": "Chave revogada",
+    "keyDeleted": "Chave excluída",
     "keyCreated": "Chave de API criada",
     "webhookCreated": "Webhook criado",
     "webhookDeleted": "Webhook removido",

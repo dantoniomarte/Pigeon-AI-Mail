@@ -357,6 +357,7 @@
   "toast": {
     "copied": "Copié dans le presse-papiers",
     "revoked": "Clé révoquée",
+    "keyDeleted": "Clé supprimée",
     "keyCreated": "Clé d’API créée",
     "webhookCreated": "Webhook créé",
     "webhookDeleted": "Webhook supprimé",

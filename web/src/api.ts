@@ -845,6 +845,11 @@ export async function revokeApiKey(key: string | null, id: string): Promise<ApiK
   });
 }
 
+/** Hard-delete an already-revoked key row (the audit trail goes with it). */
+export async function deleteApiKey(key: string | null, id: string): Promise<void> {
+  await request<void>(key, `/v1/account/keys/${encodeURIComponent(id)}`, { method: 'DELETE' });
+}
+
 export async function fetchWebhooks(key: string | null): Promise<WebhookView[]> {
   return request<WebhookView[]>(key, '/v1/webhooks');
 }
