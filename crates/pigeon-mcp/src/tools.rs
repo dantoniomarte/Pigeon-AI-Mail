@@ -405,7 +405,7 @@ fn tools() -> Vec<Tool> {
                 "required": ["name", "scopes"],
                 "properties": {
                     "name": { "type": "string", "description": "Label for the key, e.g. `agent-ci`" },
-                    "scopes": { "type": "array", "items": { "type": "string", "enum": ["send", "read", "full"] }, "description": "What the key may do" },
+                    "scopes": { "type": "array", "items": { "type": "string", "enum": ["send", "read", "decrypt", "full"] }, "description": "What the key may do; with `read`, `decrypt` (issue #74) lets a key fetch plaintext bodies without the admin surface" },
                     "sandbox": { "type": "boolean", "default": false, "description": "Accept sends that are never delivered" }
                 }
             }),
@@ -959,6 +959,47 @@ mod tests {
         assert!(
             error.contains("bootstrap account"),
             "the refusal must explain which account is missing: {error}"
+        );
+    }
+
+    /// Issue #79 (review advisory R3-001): the schema IS the change — pin the
+    /// serialized `tools()` output: `api_key_create`'s scope enum must offer
+    /// `decrypt`. Unlike the dispatch pin above, reverting the enum makes this
+    /// fail.
+    #[test]
+    fn api_key_create_schema_offers_the_decrypt_scope() {
+        let tool = tools()
+            .into_iter()
+            .find(|tool| tool.name == "api_key_create")
+            .expect("api_key_create tool");
+        let schema = serde_json::to_string(&tool.input_schema).expect("serialize");
+        assert!(
+            schema.contains("\"decrypt\""),
+            "the scope enum offers decrypt: {schema}"
+        );
+    }
+
+    /// Issue #79: the `api_key_create` input schema offers `decrypt` (issue
+    /// #74's scope), so an agent can mint a least-privilege body-reading key
+    /// through MCP. Honest limit: the enum guides MCP clients; the handler
+    /// itself always accepted `decrypt` through `parse_scopes`, so this pin
+    /// cannot go RED by reverting the schema — it documents the contract.
+    #[tokio::test]
+    async fn api_key_create_offers_the_decrypt_scope() {
+        let (_dir, state) = state();
+        let result = dispatch(
+            "api_key_create",
+            &serde_json::json!({
+                "name": "probe-decrypt",
+                "scopes": ["read", "decrypt"]
+            }),
+            &state,
+        )
+        .await
+        .expect("api_key_create must accept the decrypt scope");
+        assert!(
+            result.contains("\"scopes\":[\"read\",\"decrypt\"]"),
+            "the minted key carries read+decrypt: {result}"
         );
     }
 

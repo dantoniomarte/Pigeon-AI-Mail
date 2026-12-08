@@ -155,7 +155,7 @@ can read it can decrypt every mailbox on the instance.
 
 ---
 
-## The 27-tool catalog
+## The 35-tool catalog
 
 Grouped as `tools/list` returns them. Every tool takes a JSON object; every
 result is a text content block containing JSON.
@@ -203,7 +203,7 @@ result is a text content block containing JSON.
 | `domain_add` | Returns the exact `A`/`MX`/`SPF`/`DKIM`/`DMARC` records to publish. |
 | `domain_dns` | Same records for an already-managed domain. |
 | `suppression_list` / `suppression_add` / `suppression_remove` | Never-mail-again list; `add` accepts ≤100 addresses, duplicates ignored. |
-| `api_key_create` | `name` + `scopes: send\|read\|full`, optional `sandbox`. The `pk_…` value is shown **once**. |
+| `api_key_create` | `name` + `scopes: send\|read\|decrypt\|full`, optional `sandbox`. The `pk_…` value is shown **once**. `decrypt` + `read` reads plaintext bodies without the admin surface (issue #74). |
 | `api_key_list` | Metadata only (never key material, `last_used_at` included). |
 | `api_key_revoke` | `key_id` (`key_…`); the next request with it is refused. |
 

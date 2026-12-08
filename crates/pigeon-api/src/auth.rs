@@ -25,8 +25,9 @@
 //! 4. **Scope** — the key must hold the route's required scope; `full` is a
 //!    superset of `send`, `read` and `decrypt`. Failure is `403`, never a silent
 //!    widening. The scopes are independent tiers, not levels: `read` alone reads
-//!    metadata and ciphertext, `decrypt` alone opens content on the read routes,
-//!    and neither one borrows the other's authority (Gitea #74).
+//!    metadata and ciphertext; plaintext needs `read` **plus** `decrypt` (a
+//!    decrypt-only key is refused at the read gate — issue #79), and neither one
+//!    borrows the other's authority (Gitea #74).
 //! 5. **Rate limit** — one token per request from the per-account bucket.
 //!
 //! # Argon2id is a denial-of-service surface

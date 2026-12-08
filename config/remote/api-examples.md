@@ -20,7 +20,7 @@ Errors are RFC 7807 `application/problem+json`
 |---|---|
 | `send_email` | `POST /v1/emails` |
 | `list_messages` | `GET /v1/messages?folder=inbox` |
-| `get_message` | `GET /v1/messages/{id}` (`?sealed=false` needs `full`) |
+| `get_message` | `GET /v1/messages/{id}` (`?sealed=false` needs `decrypt` on top of `read`) |
 | `create_template` | `POST /v1/templates` |
 | `manage_webhooks` | `GET`/`POST /v1/webhooks`, `DELETE /v1/webhooks/{id}` |
 | `org_create` | `POST /v1/orgs` |
@@ -61,7 +61,7 @@ curl -sS -X POST "$PIGEON_URL/v1/emails" -H "$H_AUTH" -H "$H_JSON" \
 # list the inbox (metadata only, never bodies)
 curl -sS -H "$H_AUTH" "$PIGEON_URL/v1/messages?folder=inbox&limit=20"
 
-# read one message (sealed view; add ?sealed=false with a full key for plaintext)
+# read one message (sealed view; add ?sealed=false with a read+decrypt key for plaintext)
 curl -sS -H "$H_AUTH" "$PIGEON_URL/v1/messages/msg_00000001"
 
 # lifecycle of a send

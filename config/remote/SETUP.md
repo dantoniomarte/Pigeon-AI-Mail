@@ -77,9 +77,10 @@ that operation (`x-scopes` in [`../../openapi.yaml`](../../openapi.yaml)).
 - **No 2FA on keys.** TOTP protects dashboard/webmail *sessions*, not API keys —
   treat a `pk_…` value as a bearer credential: rotate it with
   `PATCH /v1/account/keys/{id}` (`{"revoked": true}`) and audit `last_used_at`.
-- **`full` keys can read plaintext.** Anything with `full` can decrypt stored
-  bodies (`?sealed=false`). Give agents `send` + `read` and keep `full` for
-  interactive administration.
+- **Plaintext needs `read` + `decrypt`.** A key with both can decrypt stored
+  bodies (`?sealed=false`); `full` still satisfies everything. Give agents
+  `send` + `read` (+ `decrypt` only if they must read bodies) and keep `full`
+  for interactive administration.
 - **Rate limits are per key** (10 req/s sustained, burst 50; daily quota). A
   shared key couples every agent to one budget — issue one key per agent so
   revocation and limits stay meaningful.

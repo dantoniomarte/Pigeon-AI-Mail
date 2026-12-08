@@ -573,7 +573,7 @@ async fn a_sandbox_send_never_reaches_a_receiver() {
     // is emitted after the sandbox one and must be the ONLY request the receiver
     // sees (issue #55 — the old fixed sleep could not tell "the guard works"
     // from "the dispatcher never got to the event under load").
-    let (control_id, _control_public_id) = env.queue_outbound(
+    let (control_id, control_public_id) = env.queue_outbound(
         account_id,
         "dana@pigeonmail.dev",
         &["carol@example.org"],
@@ -591,12 +591,21 @@ async fn a_sandbox_send_never_reaches_a_receiver() {
         detail: "control",
     });
     receiver.wait_for(1).await;
-    receiver.wait_quiet(Duration::from_millis(500)).await;
+    receiver.wait_quiet(Duration::from_secs(1)).await;
+    let bodies = receiver.bodies();
     assert_eq!(
         receiver.requests(),
         1,
-        "a sandbox send must never reach a receiver; the control event must; bodies: {:?}",
-        receiver.bodies()
+        "a sandbox send must never reach a receiver; the control event must; bodies: {bodies:?}"
+    );
+    // Identity, not just the count (issue #79): the one counted delivery must
+    // be the control event — the sandbox message's id must not be the one the
+    // receiver saw.
+    assert!(
+        bodies
+            .iter()
+            .any(|b| b.contains(control_public_id.as_str())),
+        "the counted delivery is not the control event: {bodies:?}"
     );
 }
 
