@@ -260,6 +260,8 @@
     "keysTitle": "API-Schlüssel",
     "keysBody": "Schlüssel authentifizieren die API, den MCP-Server und dieses Webmail. Secrets werden nur einmal gezeigt.",
     "keysEmpty": "Noch keine Schlüssel. Erstelle einen, um einen Client zu verbinden.",
+    "showRevoked": "Widerrufene Schlüssel anzeigen",
+    "hideRevoked": "Widerrufene Schlüssel ausblenden",
     "keyName": "Name",
     "keyNamePlaceholder": "Webmail, Laptop, Agent…",
     "scopes": "Scopes",

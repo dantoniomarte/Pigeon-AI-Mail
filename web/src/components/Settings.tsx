@@ -118,6 +118,7 @@ export default function Settings({
   );
 
   const [keys, setKeys] = useState<ApiKeyView[]>([]);
+  const [showRevokedKeys, setShowRevokedKeys] = useState(false);
   const [keysState, setKeysState] = useState<LoadState>('idle');
   const [keysToken, setKeysToken] = useState(0);
 
@@ -410,9 +411,36 @@ export default function Settings({
     if (keys.length === 0) {
       return <p className="panel__empty">{t('settings.keysEmpty')}</p>;
     }
+    // Revoked keys stay in the list as an audit trail, but they are noise for
+    // the everyday view: hidden by default, one toggle away (issue: revoked
+    // keys piled up on a long-lived deployment).
+    const revokedCount = keys.filter((key) => key.revoked === true).length;
+    const visible = showRevokedKeys ? keys : keys.filter((key) => key.revoked !== true);
+    const toggle = revokedCount > 0 ? (
+      <button
+        type="button"
+        className="btn btn--ghost btn--small keys-toggle"
+        aria-pressed={showRevokedKeys}
+        onClick={() => setShowRevokedKeys((current) => !current)}
+      >
+        {showRevokedKeys
+          ? t('settings.hideRevoked')
+          : `${t('settings.showRevoked')} (${revokedCount})`}
+      </button>
+    ) : null;
+    if (visible.length === 0) {
+      return (
+        <div className="stack">
+          {toggle}
+          <p className="panel__empty">{t('settings.keysEmpty')}</p>
+        </div>
+      );
+    }
     return (
-      <ul className="record-list">
-        {keys.map((key) => (
+      <div className="stack">
+        {toggle}
+        <ul className="record-list">
+          {visible.map((key) => (
           <li className="record" key={key.id}>
             <span className="record__icon" aria-hidden="true">
               <KeyRound size={16} />
@@ -450,9 +478,10 @@ export default function Settings({
             )}
           </li>
         ))}
-      </ul>
+        </ul>
+      </div>
     );
-  }, [keys, keysState, busyKey, pendingRevoke, revoke, formatDate, t]);
+  }, [keys, keysState, busyKey, pendingRevoke, revoke, formatDate, t, showRevokedKeys]);
 
   const webhooksBody = useMemo(() => {
     if (webhooksState === 'loading' || webhooksState === 'idle') {

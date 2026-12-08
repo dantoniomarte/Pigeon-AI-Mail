@@ -260,6 +260,8 @@
     "keysTitle": "API keys",
     "keysBody": "Keys authenticate the API, the MCP server and this webmail. Secrets are shown once.",
     "keysEmpty": "No keys yet. Create one to connect a client.",
+    "showRevoked": "Show revoked keys",
+    "hideRevoked": "Hide revoked keys",
     "keyName": "Name",
     "keyNamePlaceholder": "Webmail, laptop, agent…",
     "scopes": "Scopes",

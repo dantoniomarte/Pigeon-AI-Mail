@@ -260,6 +260,8 @@
     "keysTitle": "Clés d’API",
     "keysBody": "Les clés authentifient l’API, le serveur MCP et ce webmail. Les secrets ne s’affichent qu’une fois.",
     "keysEmpty": "Aucune clé pour l’instant. Créez-en une pour connecter un client.",
+    "showRevoked": "Afficher les clés révoquées",
+    "hideRevoked": "Masquer les clés révoquées",
     "keyName": "Nom",
     "keyNamePlaceholder": "Webmail, portable, agent…",
     "scopes": "Portées",

@@ -260,6 +260,8 @@
     "keysTitle": "Claves de API",
     "keysBody": "Las claves autentican la API, el servidor MCP y este webmail. Los secretos se muestran una sola vez.",
     "keysEmpty": "Todavía no hay claves. Creá una para conectar un cliente.",
+    "showRevoked": "Mostrar claves revocadas",
+    "hideRevoked": "Ocultar claves revocadas",
     "keyName": "Nombre",
     "keyNamePlaceholder": "Webmail, notebook, agente…",
     "scopes": "Alcances",
