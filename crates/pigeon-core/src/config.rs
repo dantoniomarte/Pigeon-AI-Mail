@@ -409,8 +409,9 @@ mod tests {
         assert_eq!(cfg.http_addr, ":8123");
         assert_eq!(cfg.log_filter, "info");
 
-        // docs/ARCHITECTURE.md API auth line: scopes send, read, full.
-        let documented_scopes = ["send", "read", "full"];
+        // The core scope enum is what docs/ARCHITECTURE.md and docs/API.md
+        // document: every scope the API accepts, in documented order.
+        let documented_scopes = ["send", "read", "decrypt", "full"];
         assert_eq!(
             ApiKeyScope::all()
                 .iter()

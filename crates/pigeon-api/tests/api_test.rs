@@ -1441,7 +1441,7 @@ async fn suppressions_page_add_and_remove() {
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn empty_inbox_pages_and_decryption_requires_the_full_scope() {
+async fn empty_inbox_pages_and_decryption_requires_the_decrypt_scope() {
     let app = TestApp::new();
     let page = app
         .get("/v1/messages?folder=inbox", Some(&app.full_key))
@@ -1461,6 +1461,360 @@ async fn empty_inbox_pages_and_decryption_requires_the_full_scope() {
         .get("/v1/messages/msg_00000001?sealed=false", Some(&read_only))
         .await;
     refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+}
+
+/// RFC822 document used by the plaintext-scope tests below: one text part, so
+/// the decrypted view has a `body_text` to assert on.
+const PLAINTEXT_DOCUMENT: &str =
+    "Content-Type: text/plain; charset=utf-8\r\n\r\nplaintext body\r\n";
+/// Attachment bytes sealed under the same message content key.
+const PLAINTEXT_ATTACHMENT: &[u8] = b"%PDF-1.4 receipt";
+
+/// One inbound message plus one attachment, both sealed the way the inbound
+/// pipeline seals them: the attachment shares the message's content key and its
+/// AAD carries the part ordinal and filename. Returns the two public ids.
+fn seed_message_with_attachment(app: &TestApp) -> (String, String) {
+    let account_id = app.account_id;
+    let filename = "receipt.pdf";
+    let reserved = app.state.store.reserve_message_id().expect("reserve id");
+    let aad = format!("account:{account_id}:message:{reserved}");
+    let content_key = pigeon_crypto::generate_content_key();
+    let wrapped_key = app
+        .state
+        .master_key
+        .wrap_content_key(&content_key, aad.as_bytes())
+        .expect("wrap key");
+    let sealed =
+        pigeon_crypto::seal_content(&content_key, PLAINTEXT_DOCUMENT.as_bytes(), aad.as_bytes())
+            .expect("seal body");
+    app.state
+        .store
+        .insert_message(
+            NewMessage {
+                account_id,
+                direction: Direction::In,
+                from_addr: EmailAddress::parse("friend@example.org").expect("sender"),
+                to_addrs: vec![EmailAddress::parse("owner@example.com").expect("recipient")],
+                subject: "decrypt scope seed".to_string(),
+                sealed_body: sealed,
+                idempotency_key: None,
+                delivered_for: None,
+            },
+            reserved,
+        )
+        .expect("insert message");
+    app.state
+        .db
+        .insert_email(&pigeon_api::db::NewEmail {
+            account_id,
+            message_id: reserved,
+            public_id: pigeon_api::ids::derived(pigeon_api::ids::MSG, reserved),
+            status: "received".to_string(),
+            to_addrs: vec!["owner@example.com".to_string()],
+            cc_addrs: Vec::new(),
+            header_to_addrs: None,
+            header_cc_addrs: None,
+            tags: Vec::new(),
+            sandbox: false,
+            e2e: "tls_only".to_string(),
+            wrapped_key,
+        })
+        .expect("lifecycle row");
+    let attachment_aad = pigeon_api::aad::attachment(account_id, reserved, 0, filename);
+    let sealed_attachment = pigeon_crypto::seal_content(
+        &content_key,
+        PLAINTEXT_ATTACHMENT,
+        attachment_aad.as_bytes(),
+    )
+    .expect("seal attachment");
+    let attachment_row = app
+        .state
+        .db
+        .insert_attachment(
+            reserved,
+            filename,
+            PLAINTEXT_ATTACHMENT.len() as i64,
+            &sealed_attachment,
+        )
+        .expect("insert attachment");
+    (
+        pigeon_api::ids::derived(pigeon_api::ids::MSG, reserved),
+        pigeon_api::ids::derived(pigeon_api::ids::ATC, attachment_row),
+    )
+}
+
+/// A 403 that refuses plaintext has to name the scope that grants it, and must
+/// not still point at the `full` scope the change removes (Gitea #74).
+fn assert_refusal_names_decrypt(response: &Response) {
+    let detail = response.body["detail"].as_str().expect("detail");
+    assert!(
+        detail.contains("decrypt"),
+        "the refusal must name the decrypt scope: {detail}"
+    );
+    assert!(
+        !detail.contains("full"),
+        "the refusal must not still point at `full`: {detail}"
+    );
+}
+
+/// Gitea #74: plaintext is its own scope, not an extra meaning of `full`. A key
+/// that holds `read,decrypt` opens the four paths that return plaintext — the
+/// detail view, the single-message export, the folder archive and the
+/// attachment download — and holds nothing else.
+#[tokio::test]
+async fn a_read_and_decrypt_key_opens_every_plaintext_path() {
+    let app = TestApp::new();
+    let (message_id, attachment_id) = seed_message_with_attachment(&app);
+    let key = app.key_with(&[ApiKeyScope::Read, ApiKeyScope::Decrypt], false);
+
+    // The detail view: the plaintext branch, asked for explicitly.
+    let decrypted = app
+        .get(
+            &format!("/v1/messages/{message_id}?sealed=false"),
+            Some(&key),
+        )
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    assert!(
+        decrypted.body["body_text"]
+            .as_str()
+            .is_some_and(|text| text.contains("plaintext body")),
+        "the decrypt scope must return the body: {:?}",
+        decrypted.body
+    );
+
+    // The single-message export: the original RFC822 document.
+    let eml = app
+        .get(&format!("/v1/messages/{message_id}/export"), Some(&key))
+        .await;
+    assert_eq!(eml.status, StatusCode::OK, "{:?}", eml.body);
+    assert!(
+        String::from_utf8_lossy(&eml.raw).contains("plaintext body"),
+        "the export must carry the document"
+    );
+
+    // The folder archive.
+    let mbox = app
+        .get("/v1/messages/export?folder=inbox", Some(&key))
+        .await;
+    assert_eq!(mbox.status, StatusCode::OK, "{:?}", mbox.body);
+    assert!(
+        String::from_utf8_lossy(&mbox.raw).contains("plaintext body"),
+        "the archive must carry the document"
+    );
+
+    // The attachment bytes.
+    let attachment = app
+        .get(
+            &format!("/v1/messages/{message_id}/attachments/{attachment_id}?sealed=false"),
+            Some(&key),
+        )
+        .await;
+    assert_eq!(attachment.status, StatusCode::OK, "{:?}", attachment.body);
+    assert_eq!(attachment.raw, PLAINTEXT_ATTACHMENT);
+}
+
+/// `decrypt` opens content; it does not widen the key into the administration
+/// tier, and it does not replace the `read` requirement that enters the
+/// handler.
+#[tokio::test]
+async fn a_read_and_decrypt_key_is_refused_on_full_only_surfaces() {
+    let app = TestApp::new();
+    let key = app.key_with(&[ApiKeyScope::Read, ApiKeyScope::Decrypt], false);
+
+    for path in ["/v1/webhooks", "/v1/suppressions", "/v1/domains"] {
+        let refused = app.get(path, Some(&key)).await;
+        refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    }
+    let created = app
+        .post(
+            "/v1/account/keys",
+            Some(&key),
+            json!({"name": "widened", "scopes": ["read"]}),
+        )
+        .await;
+    created.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+
+    // `decrypt` without `read` never reaches a body handler: the route's `read`
+    // requirement still decides who may ask.
+    let decrypt_only = app.key_with(&[ApiKeyScope::Decrypt], false);
+    let refused = app
+        .get("/v1/messages?folder=inbox", Some(&decrypt_only))
+        .await;
+    refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    let refused = app
+        .get(
+            "/v1/messages/msg_00000001?sealed=false",
+            Some(&decrypt_only),
+        )
+        .await;
+    refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+}
+
+/// A `read`-only key still cannot see plaintext, and every refusal on a
+/// plaintext path names `decrypt` so a client can ask for the right key.
+#[tokio::test]
+async fn a_read_only_key_is_refused_on_every_plaintext_path_naming_decrypt() {
+    let app = TestApp::new();
+    let (message_id, attachment_id) = seed_message_with_attachment(&app);
+    let read_only = app.key_with(&[ApiKeyScope::Read], false);
+
+    let refused = app
+        .get(
+            &format!("/v1/messages/{message_id}?sealed=false"),
+            Some(&read_only),
+        )
+        .await;
+    refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    assert_refusal_names_decrypt(&refused);
+
+    let refused = app
+        .get(
+            &format!("/v1/messages/{message_id}/attachments/{attachment_id}?sealed=false"),
+            Some(&read_only),
+        )
+        .await;
+    refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    assert_refusal_names_decrypt(&refused);
+
+    let refused = app
+        .get(
+            &format!("/v1/messages/{message_id}/export"),
+            Some(&read_only),
+        )
+        .await;
+    refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    assert_refusal_names_decrypt(&refused);
+
+    let refused = app
+        .get("/v1/messages/export?folder=inbox", Some(&read_only))
+        .await;
+    refused.assert_problem(StatusCode::FORBIDDEN, "forbidden");
+    assert_refusal_names_decrypt(&refused);
+}
+
+/// Superset: an existing `full` key behaves exactly as before — plaintext on
+/// every path that returns it, with no migration and no stored row rewritten.
+#[tokio::test]
+async fn an_existing_full_key_still_opens_every_plaintext_path() {
+    let app = TestApp::new();
+    let (message_id, attachment_id) = seed_message_with_attachment(&app);
+
+    let decrypted = app
+        .get(
+            &format!("/v1/messages/{message_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    assert!(
+        decrypted.body["body_text"]
+            .as_str()
+            .is_some_and(|text| text.contains("plaintext body")),
+        "{:?}",
+        decrypted.body
+    );
+
+    let eml = app
+        .get(
+            &format!("/v1/messages/{message_id}/export"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(eml.status, StatusCode::OK, "{:?}", eml.body);
+
+    let mbox = app
+        .get("/v1/messages/export?folder=inbox", Some(&app.full_key))
+        .await;
+    assert_eq!(mbox.status, StatusCode::OK, "{:?}", mbox.body);
+
+    let attachment = app
+        .get(
+            &format!("/v1/messages/{message_id}/attachments/{attachment_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(attachment.status, StatusCode::OK, "{:?}", attachment.body);
+    assert_eq!(attachment.raw, PLAINTEXT_ATTACHMENT);
+}
+
+/// The default read stays the sealed view for every scope that can read at all:
+/// ciphertext plus metadata, never plaintext by omission.
+#[tokio::test]
+async fn the_default_sealed_read_serves_ciphertext_and_metadata_for_every_read_scope() {
+    let app = TestApp::new();
+    let (message_id, _) = seed_message_with_attachment(&app);
+
+    for scopes in [
+        vec![ApiKeyScope::Read],
+        vec![ApiKeyScope::Read, ApiKeyScope::Decrypt],
+        vec![ApiKeyScope::Full],
+    ] {
+        let key = app.key_with(&scopes, false);
+        let sealed = app
+            .get(&format!("/v1/messages/{message_id}"), Some(&key))
+            .await;
+        assert_eq!(
+            sealed.status,
+            StatusCode::OK,
+            "{scopes:?}: {:?}",
+            sealed.body
+        );
+
+        assert_eq!(sealed.body["from_addr"], "friend@example.org");
+        assert_eq!(sealed.body["attachments"][0]["filename"], "receipt.pdf");
+        assert!(
+            sealed.body.get("body_text").is_none() && sealed.body.get("body_html").is_none(),
+            "{scopes:?} must not get a plaintext field: {:?}",
+            sealed.body
+        );
+        let ciphertext = STANDARD
+            .decode(sealed.body["sealed_body"].as_str().expect("sealed_body"))
+            .expect("base64");
+        assert!(
+            !ciphertext
+                .windows(b"plaintext body".len())
+                .any(|window| window == b"plaintext body"),
+            "{scopes:?} must get ciphertext, not plaintext"
+        );
+    }
+}
+
+/// The webmail is a session, not a key: it carries no key row and no scopes
+/// column, so the change must not strand it. A synthesized `full` context still
+/// satisfies `decrypt` (Gitea #74 session note).
+#[tokio::test]
+async fn a_webmail_session_still_reads_plaintext_on_the_sealed_false_view() {
+    let app = TestApp::new();
+    let (message_id, attachment_id) = seed_message_with_attachment(&app);
+
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+
+    let decrypted = app
+        .get_with_session(&format!("/v1/messages/{message_id}?sealed=false"), &cookie)
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    assert!(
+        decrypted.body["body_text"]
+            .as_str()
+            .is_some_and(|text| text.contains("plaintext body")),
+        "the webmail must keep its plaintext reader: {:?}",
+        decrypted.body
+    );
+
+    let attachment = app
+        .get_with_session(
+            &format!("/v1/messages/{message_id}/attachments/{attachment_id}?sealed=false"),
+            &cookie,
+        )
+        .await;
+    assert_eq!(attachment.status, StatusCode::OK, "{:?}", attachment.body);
+    assert_eq!(attachment.raw, PLAINTEXT_ATTACHMENT);
 }
 
 /// A received email must read as a message, not as wire format: the inbound

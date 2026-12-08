@@ -265,6 +265,7 @@
     "scopes": "Scopes",
     "scopeSend": "send",
     "scopeRead": "read",
+    "scopeDecrypt": "decrypt",
     "scopeFull": "full",
     "sandbox": "Sandbox",
     "createKey": "Create key",

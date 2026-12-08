@@ -16,9 +16,10 @@ Two auth realms:
 |---|---|
 | `send` | `POST /v1/emails`, `POST /v1/emails/batch`, cancel via `DELETE /v1/emails/{id}`, mailbox writes (folder/read `PATCH`, `DELETE`, empty-trash and purge-trash on `/v1/messages`), the account settings `PATCH` (trash retention), template create/update/delete, `POST /v1/templates/{id}/test-send`, draft save/update/delete/send. |
 | `read` | Inbox and discovery GETs: emails (`/v1/emails*`, including sandbox raw MIME), messages, attachments, templates, drafts, account settings. Metadata and sealed blobs only. |
-| `full` | The admin GETs — domains, webhooks, suppressions, keys — plus every write to those, plus **decrypted bodies** (`?sealed=false`). Account administration, including organizations, members, invitations, sender aliases and catch-all routing. |
+| `decrypt` | The plaintext view of a message: `GET /v1/messages/{id}?sealed=false` and `GET /v1/messages/{id}/attachments/{aid}?sealed=false`, plus the two exports (`GET /v1/messages/{id}/export`, `GET /v1/messages/export`), which always return plaintext. It opens content and nothing else: the `read` requirement to reach those routes stays, so an agent that reads bodies holds `read` + `decrypt`. |
+| `full` | The admin GETs — domains, webhooks, suppressions, keys — plus every write to those. Account administration, including organizations, members, invitations, sender aliases and catch-all routing. A superset: it also satisfies `send`, `read` and `decrypt`. |
 
-The spec carries this per-operation in `x-scopes` on each path, so `read` on `/v1/domains` is a `403`, not a silent widening.
+The spec carries this per-operation in `x-scopes` on each path, so `read` on `/v1/domains` is a `403`, not a silent widening. `x-scopes` lists every scope an operation requires: the export paths carry `read` **and** `decrypt`, because the route's `read` gate and the handler's plaintext gate are both real checks.
 
 **Rate limits** (per account): 10 req/s sustained, burst 50; daily send quota per account (default 50,000). 429 responses carry `Retry-After` and the `X-RateLimit-*` headers; other responses expose them on the send endpoints. Exceeded → `429` problem type `rate-limited`; quota → `402` problem type `quota-exceeded`. The limiter keys on the **account**, not on the API key: every key of one account shares the same bucket, and a session request counts against the same bucket.
 
@@ -148,14 +149,14 @@ Mailbox mutations (`PATCH`/`DELETE`/`empty-trash`/`purge-trash`) require scope `
 
 Two views (oneOf):
 
-- **Default (`?sealed=true`)** — `SealedMessageView`: metadata + auth verdicts + `sealed_body` ciphertext, **plus the attachment list** (`id`, `filename`, `size`). A `read` key can therefore see that a message carries `receipt.pdf` and how large it is, while the attachment content stays sealed until the caller holds scope `full`. No plaintext leaves the server. `lang` is the message's RFC 3282 `Content-Language`, normalized to a BCP-47-ish tag (`[A-Za-z0-9-]`, at most 35 characters); it is omitted when the sender declared none, so the reader falls back to its own default instead of a guessed language.
-- **`?sealed=false`** — `DecryptedMessageView` (text/html + attachments): **requires scope `full`** (`read` keys get `403 forbidden`). This is the credential/scope rule for plaintext. It carries the same optional `lang`.
+- **Default (`?sealed=true`)** — `SealedMessageView`: metadata + auth verdicts + `sealed_body` ciphertext, **plus the attachment list** (`id`, `filename`, `size`). A `read` key can therefore see that a message carries `receipt.pdf` and how large it is, while the attachment content stays sealed until the caller holds scope `decrypt`. No plaintext leaves the server. `lang` is the message's RFC 3282 `Content-Language`, normalized to a BCP-47-ish tag (`[A-Za-z0-9-]`, at most 35 characters); it is omitted when the sender declared none, so the reader falls back to its own default instead of a guessed language.
+- **`?sealed=false`** — `DecryptedMessageView` (text/html + attachments): **requires scope `decrypt`** (`read`-only keys get `403 forbidden`, and the detail names `decrypt`). This is the credential/scope rule for plaintext: it is a tier of its own, not an extra meaning of `full`. It carries the same optional `lang`.
 
-### `GET /v1/messages/{id}/export` — the original RFC822 document of one message as a `message/rfc822` attachment (`200`, `Content-Disposition: attachment; filename="pigeon-<id>.eml"`). `{id}` accepts the `msg_` mailbox id or the `eml_` sent id; requires scope `full` (decrypted content); unknown/foreign id → `404`.
+### `GET /v1/messages/{id}/export` — the original RFC822 document of one message as a `message/rfc822` attachment (`200`, `Content-Disposition: attachment; filename="pigeon-<id>.eml"`). `{id}` accepts the `msg_` mailbox id or the `eml_` sent id; requires scope `decrypt` (decrypted content) on top of the route's `read`; unknown/foreign id → `404`.
 
-### `GET /v1/messages/export?folder=<inbox|sent|spam|trash>` — the whole folder as one mbox archive (mboxrd, `application/mbox`, `Content-Disposition: attachment; filename="pigeon-<folder>-<date>.mbox"`). Requires scope `full`; rows without a lifecycle content key are skipped (observable by archive absence). Unknown folder → `422 validation`.
+### `GET /v1/messages/export?folder=<inbox|sent|spam|trash>` — the whole folder as one mbox archive (mboxrd, `application/mbox`, `Content-Disposition: attachment; filename="pigeon-<folder>-<date>.mbox"`). Requires scope `decrypt`; rows without a lifecycle content key are skipped (observable by archive absence). Unknown folder → `422 validation`.
 
-### `GET /v1/messages/{id}/attachments/{aid}` — attachment bytes; sealed by default, decrypted with scope `full` (`?sealed=false`). `{id}` may be the `msg_` id of any owned message or the `eml_` id of an owned sent email, matching what the handler resolves.
+### `GET /v1/messages/{id}/attachments/{aid}` — attachment bytes; sealed by default, decrypted with scope `decrypt` (`?sealed=false`). `{id}` may be the `msg_` id of any owned message or the `eml_` id of an owned sent email, matching what the handler resolves.
 
 ## Templates
 

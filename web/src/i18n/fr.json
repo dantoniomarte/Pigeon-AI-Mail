@@ -265,6 +265,7 @@
     "scopes": "Portées",
     "scopeSend": "send",
     "scopeRead": "read",
+    "scopeDecrypt": "decrypt",
     "scopeFull": "full",
     "sandbox": "Sandbox",
     "createKey": "Créer une clé",

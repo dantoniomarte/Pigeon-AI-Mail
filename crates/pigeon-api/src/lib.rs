@@ -9,7 +9,9 @@
 //! handler:
 //!
 //! * `send` / `read` / `full` accept an API key (or a session, which carries
-//!   `full` authority);
+//!   `full` authority); the plaintext surfaces additionally require `decrypt`
+//!   inside their handlers, because they are reached through the same `read`
+//!   routes that serve the sealed view;
 //! * the session group (logout and every `/v1/account/2fa/*` route) accepts only
 //!   the `pigeon_session` cookie;
 //! * the probes and `POST /v1/auth/login` are unauthenticated.
@@ -22,8 +24,11 @@
 //!   an RFC 7807 document with a `type` from the contract's closed enum.
 //! * **Bcc never leaves the server.** It is written to the envelope and never to
 //!   the generated MIME nor to any response.
-//! * **Plaintext needs `full`.** `?sealed=false` is refused for `read` keys, and
-//!   the default read returns ciphertext plus metadata.
+//! * **Plaintext needs `decrypt`.** `?sealed=false` and the export/attachment
+//!   paths are refused for `read` keys, and the default read returns ciphertext
+//!   plus metadata. `decrypt` is its own scope, not a synonym for `full`, so a
+//!   credential that opens bodies cannot also manage keys or domains (Gitea
+//!   #74);
 //! * **Sealed before stored.** A body is sealed with the reserved message id as
 //!   AAD before `store` sees it, and `store` refuses anything that is not a
 //!   versioned envelope.

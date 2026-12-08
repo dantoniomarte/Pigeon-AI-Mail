@@ -74,11 +74,12 @@ const TAB_ORDER: readonly Tab[] = [
   'security',
 ];
 
-const SCOPES: readonly Scope[] = ['send', 'read', 'full'];
+const SCOPES: readonly Scope[] = ['send', 'read', 'decrypt', 'full'];
 
 const SCOPE_LABELS: Record<Scope, string> = {
   send: 'settings.scopeSend',
   read: 'settings.scopeRead',
+  decrypt: 'settings.scopeDecrypt',
   full: 'settings.scopeFull',
 };
 

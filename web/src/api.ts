@@ -42,7 +42,7 @@ export async function fetchAccountOrg(key: string | null): Promise<AccountOrg> {
 
 export type Theme = 'light' | 'dark';
 
-export type Scope = 'send' | 'read' | 'full';
+export type Scope = 'send' | 'read' | 'decrypt' | 'full';
 
 export type WebhookEvent =
   | 'email.sent'

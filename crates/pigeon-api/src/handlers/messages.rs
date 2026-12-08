@@ -9,9 +9,10 @@
 //! The default read is the **sealed** view: metadata, auth verdicts, the
 //! ciphertext itself and the attachment *list*. A `read` key can therefore tell
 //! that a message carries `receipt.pdf` and how large it is while the content
-//! stays sealed. Plaintext is a separate scope (`full`) on the same endpoint,
-//! asked for explicitly with `?sealed=false`, so a client can never get
-//! plaintext by forgetting a parameter.
+//! stays sealed. Plaintext is a separate scope (`decrypt`) on the same
+//! endpoint, asked for explicitly with `?sealed=false`, so a client can never
+//! get plaintext by forgetting a parameter, and a key that opens bodies holds no
+//! administration authority (Gitea #74).
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -478,7 +479,8 @@ fn folder_counts(state: &AppState, account_id: i64) -> Result<FolderCounts, Prob
     Ok(counts)
 }
 
-/// `GET /v1/messages/{id}` — sealed view by default, decrypted with scope `full`.
+/// `GET /v1/messages/{id}` — sealed view by default, decrypted with scope
+/// `decrypt`.
 pub async fn get_message(
     State(state): State<AppState>,
     Extension(context): Extension<ApiKeyContext>,
@@ -489,9 +491,9 @@ pub async fn get_message(
         let sealed = bool_param(&params, "sealed", true)?;
         // Checked before touching the database: plaintext is refused on the
         // credential, not on whether a body happens to exist.
-        if !sealed && !context.has_scope(ApiKeyScope::Full) {
+        if !sealed && !context.has_scope(ApiKeyScope::Decrypt) {
             return Err(forbidden(
-                "decrypted bodies require an API key with the `full` scope; use the default sealed view",
+                "decrypted bodies require an API key with the `decrypt` scope; use the default sealed view",
             ));
         }
         // The webmail sent reader walks the `/v1/emails` list, so it holds the
@@ -584,9 +586,9 @@ pub async fn get_attachment(
             return Err(not_found(format!("{id:?} is not a message id")));
         }
         let sealed = bool_param(&params, "sealed", true)?;
-        if !sealed && !context.has_scope(ApiKeyScope::Full) {
+        if !sealed && !context.has_scope(ApiKeyScope::Decrypt) {
             return Err(forbidden(
-                "decrypted attachments require an API key with the `full` scope",
+                "decrypted attachments require an API key with the `decrypt` scope",
             ));
         }
         if !ids::is_well_formed(&aid, ids::ATC) {
@@ -646,7 +648,7 @@ pub async fn get_attachment(
 pub enum MessageResponse {
     /// Metadata plus ciphertext (default).
     Sealed(SealedMessageView),
-    /// Plaintext (scope `full`).
+    /// Plaintext (scope `decrypt`).
     Decrypted(DecryptedMessageView),
 }
 
@@ -721,16 +723,16 @@ fn resolve_exportable(
 
 /// `GET /v1/messages/{id}/export` — the original RFC822 document as an
 /// attachment. One-message backup: the exact wire bytes the account received
-/// or sent, decrypted with the `full` scope like every other body read.
+/// or sent, decrypted with the `decrypt` scope like every other plaintext read.
 pub async fn export_message(
     State(state): State<AppState>,
     Extension(context): Extension<ApiKeyContext>,
     Path(id): Path<String>,
 ) -> Response {
     let result = blocking(move || {
-        if !context.has_scope(ApiKeyScope::Full) {
+        if !context.has_scope(ApiKeyScope::Decrypt) {
             return Err(forbidden(
-                "backups expose decrypted content and require an API key with the `full` scope",
+                "backups expose decrypted content and require an API key with the `decrypt` scope",
             ));
         }
         let stored = resolve_exportable(&state, context.account_id, &id)?;
@@ -763,7 +765,7 @@ pub async fn export_message(
 
 /// `GET /v1/messages/export?folder=<f>` — the whole folder as one mbox
 /// archive (mboxrd). Pages through the folder listing and decrypts every
-/// stored document with the `full` scope; rows that cannot be opened — a
+/// stored document with the `decrypt` scope; rows that cannot be opened — a
 /// missing lifecycle row or content key, which a crashed ingest can leave
 /// behind — are skipped (observable by archive absence) instead of failing
 /// the whole backup.
@@ -775,9 +777,9 @@ pub async fn export_folder(
     // Auth and validation resolve synchronously so they keep their HTTP
     // semantics (403/422 problem responses); everything after this point is
     // a stream.
-    if !context.has_scope(ApiKeyScope::Full) {
+    if !context.has_scope(ApiKeyScope::Decrypt) {
         return forbidden(
-            "backups expose decrypted content and require an API key with the `full` scope",
+            "backups expose decrypted content and require an API key with the `decrypt` scope",
         )
         .into_response();
     }

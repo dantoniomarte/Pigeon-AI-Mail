@@ -289,18 +289,30 @@ impl fmt::Display for MessageFolder {
     }
 }
 
-/// Permission scope carried by an API key (`send`, `read`, `full`).
+/// Permission scope carried by an API key (`send`, `read`, `decrypt`, `full`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ApiKeyScope {
     /// May submit mail only.
     Send,
     /// May read messages, events and templates only.
     Read,
-    /// Everything: send, read, manage keys and webhooks.
+    /// May open sealed content: the explicit plaintext view (`?sealed=false`)
+    /// and the export/attachment paths that return plaintext.
+    ///
+    /// Deliberately narrower than `full`: a key that reads bodies has no
+    /// business managing keys, webhooks or domains, and `read` alone still only
+    /// ever sees ciphertext (Gitea #74).
+    Decrypt,
+    /// Everything: send, read, decrypt, manage keys and webhooks.
     Full,
 }
 
-const ALL_SCOPES: [ApiKeyScope; 3] = [ApiKeyScope::Send, ApiKeyScope::Read, ApiKeyScope::Full];
+const ALL_SCOPES: [ApiKeyScope; 4] = [
+    ApiKeyScope::Send,
+    ApiKeyScope::Read,
+    ApiKeyScope::Decrypt,
+    ApiKeyScope::Full,
+];
 
 impl ApiKeyScope {
     /// Every scope, in the order the API documents them.
@@ -313,6 +325,7 @@ impl ApiKeyScope {
         match self {
             ApiKeyScope::Send => "send",
             ApiKeyScope::Read => "read",
+            ApiKeyScope::Decrypt => "decrypt",
             ApiKeyScope::Full => "full",
         }
     }
@@ -323,6 +336,7 @@ impl ApiKeyScope {
         match input.trim().to_ascii_lowercase().as_str() {
             "send" => Ok(ApiKeyScope::Send),
             "read" => Ok(ApiKeyScope::Read),
+            "decrypt" => Ok(ApiKeyScope::Decrypt),
             "full" => Ok(ApiKeyScope::Full),
             _ => Err(CoreError::InvalidScope(input.to_string())),
         }
@@ -616,7 +630,9 @@ mod tests {
     fn scope_parse_accepts_the_documented_values() {
         assert_eq!(ApiKeyScope::parse("send").unwrap(), ApiKeyScope::Send);
         assert_eq!(ApiKeyScope::parse("read").unwrap(), ApiKeyScope::Read);
+        assert_eq!(ApiKeyScope::parse("decrypt").unwrap(), ApiKeyScope::Decrypt);
         assert_eq!(ApiKeyScope::parse("full").unwrap(), ApiKeyScope::Full);
+        assert_eq!(ApiKeyScope::parse("Decrypt").unwrap(), ApiKeyScope::Decrypt);
         assert_eq!(ApiKeyScope::parse(" FULL ").unwrap(), ApiKeyScope::Full);
     }
 
@@ -639,7 +655,12 @@ mod tests {
     fn scope_all_lists_every_scope_in_documented_order() {
         assert_eq!(
             ApiKeyScope::all(),
-            &[ApiKeyScope::Send, ApiKeyScope::Read, ApiKeyScope::Full]
+            &[
+                ApiKeyScope::Send,
+                ApiKeyScope::Read,
+                ApiKeyScope::Decrypt,
+                ApiKeyScope::Full
+            ]
         );
         for scope in ApiKeyScope::all() {
             assert_eq!(ApiKeyScope::parse(scope.as_str()).unwrap(), *scope);

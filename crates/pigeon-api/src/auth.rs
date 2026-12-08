@@ -5,8 +5,8 @@
 //!
 //! * a **bearer API key** (`pk_…`), for machines; and
 //! * a **session cookie** (`pigeon_session`), for the dashboard/webmail, carrying
-//!   the same authority as a `full` key (so it satisfies `send` and `read` too —
-//!   `full` is the superset the scope model already defines).
+//!   the same authority as a `full` key (so it satisfies `send`, `read` and
+//!   `decrypt` too — `full` is the superset the scope model already defines).
 //!
 //! A session is verified by [`crate::session`]: the cookie names its own session
 //! row, one primary-key lookup finds it, and one Argon2id comparison proves the
@@ -23,7 +23,10 @@
 //!    can share a prefix).
 //! 3. **Verify** — Argon2id against each candidate hash.
 //! 4. **Scope** — the key must hold the route's required scope; `full` is a
-//!    superset of `send` and `read`. Failure is `403`, never a silent widening.
+//!    superset of `send`, `read` and `decrypt`. Failure is `403`, never a silent
+//!    widening. The scopes are independent tiers, not levels: `read` alone reads
+//!    metadata and ciphertext, `decrypt` alone opens content on the read routes,
+//!    and neither one borrows the other's authority (Gitea #74).
 //! 5. **Rate limit** — one token per request from the per-account bucket.
 //!
 //! # Argon2id is a denial-of-service surface
@@ -161,9 +164,10 @@ impl AuthContext {
     /// True when the credential satisfies `required`.
     ///
     /// A session carries `full` authority — the scope model already defines
-    /// `full` as a superset of `send` and `read`, and a dashboard session *is*
-    /// the account owner's own surface, so it satisfies every scope instead of
-    /// silently failing on the narrower groups.
+    /// `full` as a superset of `send`, `read` and `decrypt`, and a dashboard
+    /// session *is* the account owner's own surface, so it satisfies every scope
+    /// instead of silently failing on the narrower groups. That is also why the
+    /// webmail keeps its plaintext reader after plaintext became its own scope.
     pub fn has_scope(&self, required: ApiKeyScope) -> bool {
         match self {
             AuthContext::ApiKey(key) => key.has_scope(required),
@@ -816,20 +820,39 @@ mod tests {
     }
 
     #[test]
-    fn full_scope_satisfies_send_and_read() {
+    fn full_scope_satisfies_every_narrower_scope() {
         let full = context(vec![ApiKeyScope::Full]);
         assert!(full.has_scope(ApiKeyScope::Send));
         assert!(full.has_scope(ApiKeyScope::Read));
+        assert!(full.has_scope(ApiKeyScope::Decrypt));
         assert!(full.has_scope(ApiKeyScope::Full));
 
         let send = context(vec![ApiKeyScope::Send]);
         assert!(send.has_scope(ApiKeyScope::Send));
         assert!(!send.has_scope(ApiKeyScope::Read));
+        assert!(!send.has_scope(ApiKeyScope::Decrypt));
         assert!(!send.has_scope(ApiKeyScope::Full));
 
         let read = context(vec![ApiKeyScope::Read]);
         assert!(read.has_scope(ApiKeyScope::Read));
         assert!(!read.has_scope(ApiKeyScope::Send));
+        assert!(
+            !read.has_scope(ApiKeyScope::Decrypt),
+            "plaintext is its own scope, not an extra meaning of `read`"
+        );
+
+        // The new tier is narrow in both directions: it opens content and
+        // nothing else.
+        let decrypt = context(vec![ApiKeyScope::Decrypt]);
+        assert!(decrypt.has_scope(ApiKeyScope::Decrypt));
+        assert!(!decrypt.has_scope(ApiKeyScope::Read));
+        assert!(!decrypt.has_scope(ApiKeyScope::Send));
+        assert!(!decrypt.has_scope(ApiKeyScope::Full));
+
+        let read_decrypt = context(vec![ApiKeyScope::Read, ApiKeyScope::Decrypt]);
+        assert!(read_decrypt.has_scope(ApiKeyScope::Read));
+        assert!(read_decrypt.has_scope(ApiKeyScope::Decrypt));
+        assert!(!read_decrypt.has_scope(ApiKeyScope::Full));
     }
 
     #[test]

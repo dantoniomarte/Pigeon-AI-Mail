@@ -364,6 +364,22 @@ mod tests {
         assert_eq!(error.errors.as_ref().unwrap()[0].field, "scopes[0]");
     }
 
+    /// Key creation accepts the plaintext scope: `POST /v1/account/keys` is the
+    /// only place a `read,decrypt` key can be minted, so it has to parse it
+    /// (Gitea #74).
+    #[test]
+    fn key_creation_accepts_the_decrypt_scope() {
+        let scopes = parse_scopes(&["read".into(), "decrypt".into()]).unwrap();
+        assert_eq!(scopes, vec![ApiKeyScope::Read, ApiKeyScope::Decrypt]);
+        assert_eq!(
+            scopes
+                .iter()
+                .map(|scope| scope.as_str())
+                .collect::<Vec<_>>(),
+            vec!["read", "decrypt"]
+        );
+    }
+
     #[test]
     fn view_never_carries_key_material() {
         let row = KeyRow {

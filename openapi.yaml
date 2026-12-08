@@ -16,9 +16,11 @@ info:
 
     Scopes: `send` → POST /v1/emails*, DELETE /v1/emails/{id}, template and draft writes, the sender-alias self
     view (`GET /v1/aliases`) and the caller''s own catch-all pause (`POST /v1/catchall/me/pause|resume`). `read` → all
-    other GETs (metadata + sealed blobs). `full` → everything, including decrypted bodies, keys, webhooks, domains,
+    other GETs (metadata + sealed blobs). `decrypt` → the plaintext view of a message (`GET /v1/messages/{id}?sealed=false`,
+    `GET /v1/messages/{id}/attachments/{aid}?sealed=false`) and the two export paths, which always return plaintext;
+    `read` is still required to reach those routes. `full` → everything, keys, webhooks, domains,
     suppressions, account admin, sender-alias administration, and multi-tenant administration (organizations,
-    members, invitations, catch-all routing).
+    members, invitations, catch-all routing); it is a superset of `send`, `read` and `decrypt`.
 
     Errors are RFC 7807 `application/problem+json`. The WKD key-directory endpoints (`/.well-known/pigeon-pgp`
     and `/.well-known/openpgpkey/...`) are unauthenticated and rate limited per source address: 5 req/s
@@ -504,7 +506,7 @@ paths:
       tags:
       - receive
       summary: 'One inbound message. Default returns SealedMessageView (ciphertext only). Plaintext (DecryptedMessageView)
-        requires scope full.
+        requires scope decrypt.
 
         '
       operationId: getMessage
@@ -516,10 +518,10 @@ paths:
         schema:
           type: boolean
           default: true
-        description: true (default) returns the sealed blob; false requests decryption (scope full required)
+        description: true (default) returns the sealed blob; false requests decryption (scope decrypt required)
       responses:
         '200':
-          description: Sealed view (default) or decrypted view (scope full)
+          description: Sealed view (default) or decrypted view (scope decrypt)
           content:
             application/json:
               schema:
@@ -635,7 +637,8 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
       x-scopes:
-      - full
+      - read
+      - decrypt
   /v1/messages/{id}/export:
     parameters:
     - name: id
@@ -668,7 +671,8 @@ paths:
         '429':
           $ref: '#/components/responses/RateLimited'
       x-scopes:
-      - full
+      - read
+      - decrypt
   /v1/messages/{id}/attachments/{aid}:
     parameters:
     - name: id
@@ -692,7 +696,7 @@ paths:
     get:
       tags:
       - receive
-      summary: Download one attachment (sealed blob by default; decrypted requires scope full)
+      summary: Download one attachment (sealed blob by default; decrypted requires scope decrypt)
       operationId: getMessageAttachment
       security:
       - bearerKey: []
@@ -3940,6 +3944,7 @@ components:
             enum:
             - send
             - read
+            - decrypt
             - full
           minItems: 1
         sandbox:
@@ -3991,6 +3996,7 @@ components:
             enum:
             - send
             - read
+            - decrypt
             - full
         sandbox:
           type: boolean
