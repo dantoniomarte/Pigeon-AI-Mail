@@ -282,9 +282,15 @@ pub fn export_folder(args: &serde_json::Value, state: &McpState) -> Result<Strin
 }
 
 /// `move_message` — move one message to another folder.
+///
+/// Both id shapes are accepted, resolved the same way [`get_message`] and
+/// [`export_message`] resolve them: the mailbox `msg_` form and the lifecycle
+/// `eml_` id `send_email`/`draft_send` return — the id an agent holds right
+/// after sending and wants to file. Ownership is proved before the write either
+/// way, so a foreign id never moves.
 pub fn move_message(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
     let actor = aux::actor(state)?;
-    let row_id = aux::message_row_id(aux::required_str(args, "message_id")?)?;
+    let row_id = resolve_message_row(state, &actor, aux::required_str(args, "message_id")?)?;
     let raw_folder = aux::required_str(args, "folder")?;
     let folder = MessageFolder::parse(raw_folder).ok_or_else(|| {
         format!("`folder` must be one of inbox|sent|spam|trash, got {raw_folder:?}")
@@ -312,9 +318,13 @@ pub fn move_message(args: &serde_json::Value, state: &McpState) -> Result<String
 }
 
 /// `mark_read` — mark one message read or unread.
+///
+/// The same two id shapes [`move_message`] accepts, resolved by the one shared
+/// helper, so the two folder tools can never disagree about which message an id
+/// names.
 pub fn mark_read(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
     let actor = aux::actor(state)?;
-    let row_id = aux::message_row_id(aux::required_str(args, "message_id")?)?;
+    let row_id = resolve_message_row(state, &actor, aux::required_str(args, "message_id")?)?;
     let read = aux::required_bool(args, "read")?;
     let message = owned_message(state, &actor, row_id)?;
     state

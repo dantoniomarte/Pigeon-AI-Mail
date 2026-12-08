@@ -165,7 +165,7 @@ result is a text content block containing JSON.
 | Tool | Agent use |
 |---|---|
 | `send_email` | `to`, `subject`, `text` required; optional `from`, `cc`, `html`, `tags`. Returns the email id + status. |
-| `list_messages` | `limit` (≤500), `offset`. Metadata only — ids for follow-up reads. |
+| `list_messages` | `folder` (`inbox` — the only folder this tool lists, and any other value is refused by name), `limit` (≤500), `offset`. Metadata only — ids for follow-up reads. |
 | `get_message` | `id` (`msg_...` or the `eml_...` id `send_email` returned) → metadata plus the decrypted `text`/`html` body. |
 | `create_template` | `name` + `{{variables}}` in `subject`/`html`/`text`. |
 | `manage_webhooks` | `action: list\|create\|delete`; events `email.sent, email.delivery_delayed, email.bounced, email.failed, email.received`. Create returns the signing secret exactly once. |
@@ -193,8 +193,8 @@ result is a text content block containing JSON.
 |---|---|
 | `draft_save` | Omit `draft_id` to create, pass it to upsert — how an agent keeps composing across turns. |
 | `draft_list` / `draft_send` | Page drafts; send one (`drf_…`). Sending reuses the `POST /v1/emails` path. |
-| `move_message` | `inbox\|sent\|spam\|trash`. |
-| `mark_read` | `read: true` marks read, `false` unread. |
+| `move_message` | `message_id` (`msg_...` or the `eml_...` id `send_email`/`draft_send` returned); target folder `inbox\|sent\|spam\|trash`. |
+| `mark_read` | `message_id` (same two id forms as `move_message`); `read: true` marks read, `false` unread. |
 
 ### Domains, suppressions, keys
 

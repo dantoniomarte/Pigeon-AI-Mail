@@ -321,7 +321,7 @@ fn tools() -> Vec<Tool> {
                 "type": "object",
                 "required": ["message_id", "folder"],
                 "properties": {
-                    "message_id": { "type": "string", "description": "Message id (msg_...) as returned by list_messages" },
+                    "message_id": { "type": "string", "description": "Message id (msg_... from list_messages, or the eml_... id returned by send_email/draft_send)" },
                     "folder": { "type": "string", "enum": ["inbox", "sent", "spam", "trash"] }
                 }
             }),
@@ -333,7 +333,7 @@ fn tools() -> Vec<Tool> {
                 "type": "object",
                 "required": ["message_id", "read"],
                 "properties": {
-                    "message_id": { "type": "string", "description": "Message id (msg_...)" },
+                    "message_id": { "type": "string", "description": "Message id (msg_... from list_messages, or the eml_... id returned by send_email/draft_send)" },
                     "read": { "type": "boolean", "description": "true marks read, false marks unread" }
                 }
             }),
@@ -638,6 +638,12 @@ async fn list_messages(args: &serde_json::Value, state: &McpState) -> Result<Str
 }
 
 async fn create_template(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
+    // The template belongs to the acting account, never to the row id `1` that
+    // only *happens* to be the bootstrap account today (Gitea #54: the same
+    // defect the #45 fix removed from `list_messages`). Resolving the actor also
+    // means a database without it is refused by name instead of gaining a
+    // template row for an account it does not have.
+    let actor = aux::actor(state)?;
     let name = args
         .get("name")
         .and_then(|s| s.as_str())
@@ -648,7 +654,7 @@ async fn create_template(args: &serde_json::Value, state: &McpState) -> Result<S
 
     state
         .store
-        .put_template(1, name, subject, html, text)
+        .put_template(actor.account_id, name, subject, html, text)
         .map_err(|e| format!("store error: {e}"))?;
 
     Ok(serde_json::json!({ "created": name }).to_string())
@@ -950,6 +956,73 @@ mod tests {
         let error = dispatch("list_messages", &serde_json::json!({}), &state)
             .await
             .expect_err("without the bootstrap account there is no inbox to list");
+        assert!(
+            error.contains("bootstrap account"),
+            "the refusal must explain which account is missing: {error}"
+        );
+    }
+
+    /// Gitea #54 (R1): `create_template` writes under the acting account, not
+    /// under the row id `1` it was hardcoded to — the same defect the #45 fix
+    /// removed from `list_messages`.
+    ///
+    /// Honest limit: `aux::actor` loads [`aux::DEFAULT_ACCOUNT_ID`], so the actor
+    /// *is* account 1 in every deployment today and this assertion holds for the
+    /// hardcoded call too. It is the regression guard for the day the actor
+    /// becomes configurable; `create_template_resolves_the_acting_account` is the
+    /// runtime pin that the resolution actually happens.
+    #[tokio::test]
+    async fn create_template_writes_under_the_acting_account() {
+        let (_dir, state) = state();
+        let actor = aux::actor(&state).expect("bootstrap actor");
+        dispatch(
+            "create_template",
+            &serde_json::json!({
+                "name": "welcome",
+                "subject": "Hi {{name}}",
+                "text": "Hello {{name}}"
+            }),
+            &state,
+        )
+        .await
+        .expect("create template");
+
+        let stored = state
+            .store
+            .get_template(actor.account_id, "welcome")
+            .expect("read the template")
+            .expect("the template must be filed under the actor");
+        assert_eq!(stored.account_id, actor.account_id);
+        assert_eq!(stored.subject_tpl, "Hi {{name}}");
+        assert_eq!(stored.text_tpl, "Hello {{name}}");
+
+        // Another account's namespace stays empty: the row is the actor's alone.
+        let other = pigeon_core::EmailAddress::parse("member@example.org").expect("address");
+        let other_id = state.store.create_account(&other).expect("second account");
+        assert!(
+            state
+                .store
+                .get_template(other_id, "welcome")
+                .expect("read")
+                .is_none(),
+            "a template must not appear in another account's namespace"
+        );
+    }
+
+    /// Gitea #54 (R1): the owning account is resolved, not assumed. With no
+    /// bootstrap account the tool refuses and says which account is missing —
+    /// the hardcoded `put_template(1, …)` wrote the row for an account the
+    /// database does not have.
+    #[tokio::test]
+    async fn create_template_resolves_the_acting_account() {
+        let (_dir, state) = empty_state();
+        let error = dispatch(
+            "create_template",
+            &serde_json::json!({ "name": "welcome" }),
+            &state,
+        )
+        .await
+        .expect_err("without the bootstrap account there is no owner for the template");
         assert!(
             error.contains("bootstrap account"),
             "the refusal must explain which account is missing: {error}"
