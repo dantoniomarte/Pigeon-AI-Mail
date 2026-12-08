@@ -122,3 +122,45 @@ async fn inbound_message_without_cc_header_leaves_the_column_null() {
         "no Cc: header means no captured Cc, never an invented empty list"
     );
 }
+
+#[tokio::test]
+async fn inbound_over_cap_to_header_stores_at_most_max_recipients() {
+    // Issue #71: a folded To: header with 60 parseable addresses (each DATA line
+    // under the 1000-byte limit, like a real crafted message) stores exactly the
+    // cap — the excess is deliberately discarded, in header order for the prefix.
+    let env = TestEnv::new();
+    let addrs: Vec<String> = (0..60).map(|i| format!("r{i:02}@example.net")).collect();
+    let mut header = String::from("To: ");
+    for (i, addr) in addrs.iter().enumerate() {
+        if i > 0 {
+            header.push_str(", ");
+        }
+        if header.len() > 800 {
+            header.push_str("\r\n ");
+        }
+        header.push_str(addr);
+    }
+    let (account_id, message_id) = deliver(
+        &env,
+        "carol@example.com",
+        &format!("From: Dana <dana@example.org>\r\n{header}\r\nSubject: big to\r\n\r\nhello\r\n",),
+    )
+    .await;
+
+    let stored = env
+        .db
+        .message_by_row_id(account_id, message_id)
+        .expect("stored message")
+        .expect("message exists");
+    let stored_to = stored.header_to_addrs.expect("capture");
+    assert_eq!(
+        stored_to.len(),
+        pigeon_smtp::MAX_RECIPIENTS,
+        "stored header recipients are capped at the envelope limit"
+    );
+    assert_eq!(
+        stored_to[0], "r00@example.net",
+        "order kept for the kept prefix"
+    );
+    assert_eq!(stored_to[49], "r49@example.net");
+}

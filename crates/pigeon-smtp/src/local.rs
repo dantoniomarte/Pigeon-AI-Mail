@@ -23,7 +23,7 @@ use store::{
 };
 
 use crate::error::{Result, SmtpError};
-use crate::server::{decode_rfc2047, parse_message, CatchallSource};
+use crate::server::{decode_rfc2047, parse_message, CatchallSource, MAX_RECIPIENTS};
 
 /// How one recipient resolved against this deployment.
 #[derive(Debug, Clone)]
@@ -450,10 +450,18 @@ fn insert_sealed_copy(
 /// Normalize parsed header addresses to the stored form (case-folded specs).
 /// `None` when the header was absent or held no parseable address: no capture,
 /// never an invented empty list.
+///
+/// Capped at [`MAX_RECIPIENTS`] (50), the envelope's own per-message limit: a
+/// crafted `To:`/`Cc:` can otherwise carry millions of parseable addresses that
+/// would be serialized whole into the lifecycle columns and echoed back by the
+/// API (issue #71). Reply-all metadata is best-effort, so the excess is
+/// deliberately discarded — the kept prefix preserves header order and delivery
+/// is unaffected; only this metadata view is truncated.
 fn header_recipients(addresses: Vec<EmailAddress>) -> Option<Vec<String>> {
     let normalized: Vec<String> = addresses
         .into_iter()
         .map(|address| address.normalized())
+        .take(MAX_RECIPIENTS)
         .collect();
     (!normalized.is_empty()).then_some(normalized)
 }
@@ -527,6 +535,7 @@ mod tests {
     use store::{SqliteStorage, Storage};
 
     use super::header_recipients;
+    use crate::server::MAX_RECIPIENTS;
 
     #[test]
     fn header_recipients_are_normalized_and_none_when_absent() {
@@ -547,6 +556,31 @@ mod tests {
             "an absent header is no capture, never an invented empty list"
         );
         assert_eq!(header_recipients(Vec::new()), None);
+    }
+
+    #[test]
+    fn header_recipients_truncates_an_over_cap_header_at_max_recipients() {
+        // Issue #71: a crafted header can carry millions of parseable addresses;
+        // the stored capture is capped at the envelope's own per-message limit.
+        let addresses: Vec<String> = (0..60).map(|i| format!("rcpt{i:02}@example.net")).collect();
+        let message = format!("To: {}\r\n\r\nbody", addresses.join(", "));
+        let parsed = crate::server::parse_message(message.as_bytes());
+
+        let stored = header_recipients(parsed.addresses("To")).expect("capture");
+        assert_eq!(
+            stored.len(),
+            MAX_RECIPIENTS,
+            "capped at the envelope limit, the 51st+ deliberately discarded"
+        );
+        assert_eq!(
+            stored[0], "rcpt00@example.net",
+            "header order kept for the prefix"
+        );
+        assert_eq!(stored[MAX_RECIPIENTS - 1], "rcpt49@example.net");
+        assert!(
+            !stored.contains(&"rcpt50@example.net".to_string()),
+            "nothing past the cap is stored"
+        );
     }
 
     /// Minimal in-memory store for the resolver tests.
