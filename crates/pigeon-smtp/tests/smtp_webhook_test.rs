@@ -90,6 +90,9 @@ struct Received {
     signature: String,
     timestamp: String,
     body: Vec<u8>,
+    /// Diagnostics for issue #55: who connected and what the head actually was.
+    peer: Option<std::net::SocketAddr>,
+    head: String,
 }
 
 impl Received {
@@ -158,6 +161,31 @@ impl Receiver {
                     let Some(request) = read_request(&mut stream).await else {
                         return;
                     };
+                    // Diagnostics for issue #55: every request is logged with
+                    // its peer and raw head, so foreign connections stay
+                    // visible.
+                    eprintln!(
+                        "[receiver] request from {:?}: head {:?}",
+                        request.peer, request.head
+                    );
+                    // Issue #55, root cause: this machine runs background
+                    // services that probe every loopback port with unsigned
+                    // `GET /` requests (observed: `Go-http-client/1.1`, empty
+                    // body, once via the IP and once via `localhost`). They
+                    // are not webhook deliveries; counting them raced the
+                    // assertions under load. A webhook delivery is always a
+                    // signed POST to /hook — everything else gets a 200 and
+                    // is not counted.
+                    let is_webhook_delivery = request.head.starts_with("POST ")
+                        && request.signature.starts_with("sha256=");
+                    if !is_webhook_delivery {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
                     counter.fetch_add(1, Ordering::SeqCst);
                     log.lock().expect("lock").push(request);
                     let status = {
@@ -194,6 +222,16 @@ impl Receiver {
         self.received.lock().expect("lock").clone()
     }
 
+    /// The received request bodies (each webhook payload carries the message
+    /// id): failure diagnostics telling which event was delivered and how
+    /// many times (issue #55).
+    fn bodies(&self) -> Vec<String> {
+        self.received()
+            .iter()
+            .map(|r| String::from_utf8_lossy(&r.body).into_owned())
+            .collect()
+    }
+
     /// Wait until the receiver has seen `count` requests.
     async fn wait_for(&self, count: usize) {
         let started = Instant::now();
@@ -204,6 +242,31 @@ impl Receiver {
                 self.requests()
             );
             tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }
+
+    /// Wait until no new request has arrived for `quiet` — a latched stability
+    /// window (issue #55): a fixed sleep races the engine under full-suite load,
+    /// while a quiet period far longer than the retry schedule proves the count
+    /// is final before the assertion reads it.
+    async fn wait_quiet(&self, quiet: Duration) {
+        let started = Instant::now();
+        let mut last_change = Instant::now();
+        let mut last_count = self.requests();
+        loop {
+            assert!(
+                started.elapsed() < Duration::from_secs(20),
+                "the receiver never went quiet: {} requests and counting",
+                self.requests()
+            );
+            tokio::time::sleep(Duration::from_millis(10)).await;
+            let count = self.requests();
+            if count != last_count {
+                last_count = count;
+                last_change = Instant::now();
+            } else if last_change.elapsed() >= quiet {
+                return;
+            }
         }
     }
 }
@@ -242,6 +305,8 @@ async fn read_request(stream: &mut TcpStream) -> Option<Received> {
                 signature,
                 timestamp,
                 body: buffer[start..start + length].to_vec(),
+                peer: stream.peer_addr().ok(),
+                head: head.clone(),
             });
         }
         let read = stream.read(&mut chunk).await.ok()?;
@@ -372,11 +437,15 @@ async fn a_receiver_that_never_accepts_is_dropped_after_the_schedule() {
     // The injected schedule has three entries: the immediate attempt plus three
     // retries, then the delivery is dropped.
     receiver.wait_for(4).await;
-    tokio::time::sleep(Duration::from_millis(200)).await;
+    // Latched stability (issue #55): instead of a fixed sleep, wait until no new
+    // request arrives for a window far longer than the whole retry schedule
+    // (3 × 20 ms), then pin the final count.
+    receiver.wait_quiet(Duration::from_secs(1)).await;
     assert_eq!(
         receiver.requests(),
         4,
-        "the engine stops at the end of the schedule instead of retrying forever"
+        "the engine stops at the end of the schedule instead of retrying forever; bodies: {:?}",
+        receiver.bodies()
     );
     assert!(
         env.store
@@ -500,16 +569,34 @@ async fn a_sandbox_send_never_reaches_a_receiver() {
         .expect("create webhook");
     let dispatcher =
         WebhookDispatcher::spawn(Arc::clone(&env.db), Arc::clone(&env.master_key), config());
+    // A control event proves the dispatcher actually processed this batch: it
+    // is emitted after the sandbox one and must be the ONLY request the receiver
+    // sees (issue #55 — the old fixed sleep could not tell "the guard works"
+    // from "the dispatcher never got to the event under load").
+    let (control_id, _control_public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["carol@example.org"],
+        "Control",
+        "delivered to the receiver",
+    );
     dispatcher.emit(WebhookEvent {
         message_id,
         kind: "email.sent",
         detail: "sandbox",
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    dispatcher.emit(WebhookEvent {
+        message_id: control_id,
+        kind: "email.sent",
+        detail: "control",
+    });
+    receiver.wait_for(1).await;
+    receiver.wait_quiet(Duration::from_millis(500)).await;
     assert_eq!(
         receiver.requests(),
-        0,
-        "a sandbox send must never reach a receiver"
+        1,
+        "a sandbox send must never reach a receiver; the control event must; bodies: {:?}",
+        receiver.bodies()
     );
 }
 
@@ -551,11 +638,15 @@ async fn a_loopback_target_is_refused_at_dispatch_without_the_flag() {
         kind: "email.sent",
         detail: "loopback is not public",
     });
-    tokio::time::sleep(Duration::from_millis(300)).await;
+    // Latched stability (issue #55): the refusal happens at dispatch, before any
+    // connection; wait out a window far longer than the whole retry schedule
+    // before pinning the zero.
+    receiver.wait_quiet(Duration::from_secs(1)).await;
     assert_eq!(
         receiver.requests(),
         0,
-        "a loopback target must be refused when private targets are not allowed"
+        "a loopback target must be refused when private targets are not allowed; bodies: {:?}",
+        receiver.bodies()
     );
 }
 
