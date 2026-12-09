@@ -25,7 +25,7 @@ deployment style that matches your host:
 | Path | Content | Notes |
 |---|---|---|
 | `/var/lib/pigeon` | `pigeon.db` (SQLite, WAL) | real disk, never tmpfs; back it up |
-| `/etc/pigeon/master.key` | 32-byte master key, 64 hex chars | `0640 root:pigeon`; back it up |
+| `/etc/pigeon/master.key` | 32-byte master key, 64 hex chars | `0600` owned by the service user, or `0640` owned by root with the service's own gid. Startup refuses any `other` access and group access from another gid. Back it up. |
 
 Configuration is 12-factor: every knob is a `PIGEON_*` environment variable
 (reference: `.env.example`, source of truth: [ARCHITECTURE.md](ARCHITECTURE.md)).
@@ -41,16 +41,17 @@ Configuration is 12-factor: every knob is a `PIGEON_*` environment variable
 
 ## HTTPS in front of the webmail
 
-Pigeon serves plain HTTP and expects a TLS terminator in front of `:8000`. When
-the webmail is reached over HTTPS (the documented production topology), set
-`PIGEON_SESSION_COOKIE_SECURE=true`: the session cookie then carries `Secure`,
-so a browser will never send it over a plain-HTTP origin. Leave the default
-(`false`) only for a localhost smoke test over plain HTTP, where a `Secure`
-cookie would never come back and login would look like it did nothing.
+Pigeon serves plain HTTP and expects a TLS terminator in front of `:8000`. The
+session cookie carries `Secure` by default: the binary turns it on unless
+`PIGEON_HTTP_ADDR` is loopback-only (`127.0.0.1:8000`, `[::1]:8000` or
+`localhost:8000`). `docker-compose.yml` also defaults
+`PIGEON_SESSION_COOKIE_SECURE` to `true`.
 
-For a docker deployment, add the flag to the container environment (for
-example in the `environment:` block of the compose file, or with
-`docker run -e PIGEON_SESSION_COOKIE_SECURE=true`).
+An explicit `PIGEON_SESSION_COOKIE_SECURE` wins in both directions: set `false`
+only for a localhost smoke test over plain HTTP, where a `Secure` cookie would
+never come back and login would look like it did nothing; set `true` to force it
+on a loopback bind. For `docker run`, pass
+`-e PIGEON_SESSION_COOKIE_SECURE=true` (or `false`).
 
 The binary already stamps `Content-Security-Policy`, `X-Content-Type-Options:
 nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` on every
@@ -82,6 +83,12 @@ Behavior:
 - **peer listed** — `X-Forwarded-For` is walked from right to left, trusted hops
   are skipped, and the first untrusted address is the client. A header that cannot
   be parsed falls back to the peer address.
+
+On a non-loopback `PIGEON_HTTP_ADDR` with `PIGEON_TRUSTED_PROXIES` empty, the
+binary logs one warning at startup: `clients behind a reverse proxy will share
+one rate-limit budget; set PIGEON_TRUSTED_PROXIES`. It stays silent on a loopback
+bind and when a proxy list is configured; a directly reachable instance is
+correct without one.
 
 > **Security note.** `X-Forwarded-For` is client-controlled. Only list proxies you
 > control, and make sure the proxy **appends** to the header (nginx
@@ -128,8 +135,8 @@ message is always available at `GET /v1/emails/{id}`.
 ```bash
 mkdir -p secrets
 openssl rand -hex 32 > secrets/master.key        # 64 hex chars = 32 bytes
-sudo chown root:10001 secrets/master.key          # container runs as uid/gid 10001
-sudo chmod 640 secrets/master.key
+sudo chown 10001:10001 secrets/master.key          # container runs as uid/gid 10001
+sudo chmod 600 secrets/master.key
 
 docker run -d --name pigeon \
   --restart unless-stopped \
@@ -228,6 +235,10 @@ published DMARC policy of the From domain: `p=reject` refuses the message with
 `550 5.7.1` at DATA, `p=quarantine` delivers the copies to the spam folder,
 `p=none` (and domains without a DMARC record) keep the record-only behavior.
 
+`PIGEON_DMARC_ENFORCE` is the documented name. The deprecated
+`PIGEON_SMTP_AUTH_ENFORCE` still works, but when both are set the documented
+name wins (Gitea #96).
+
 ```sh
   -e PIGEON_DMARC_ENFORCE=true \
 ```
@@ -246,7 +257,7 @@ probe.
 ```bash
 cp .env.example .env
 mkdir -p secrets && openssl rand -hex 32 > secrets/master.key
-sudo chown root:10001 secrets/master.key && sudo chmod 640 secrets/master.key
+sudo chown 10001:10001 secrets/master.key && sudo chmod 600 secrets/master.key
 docker compose up -d --build
 docker compose logs -f pigeon
 ```
@@ -287,10 +298,10 @@ What it performs, in order:
    `aarch64` → `arm64`);
 2. creates the `pigeon` system user (no login shell, home = data dir);
 3. creates `<data-dir>` (`0750 pigeon:pigeon` — the service writes there) and
-   `/etc/pigeon` (`0750 root:pigeon` — the group needs traverse access, otherwise
-   the service cannot read `master.key` even at `0640`);
-4. creates `/etc/pigeon/master.key` **only if missing** (`0640 root:pigeon`) —
-   an existing key is never regenerated;
+   `/etc/pigeon` (`0750 root:pigeon` — group traverse reaches the key);
+4. creates `/etc/pigeon/master.key` **only if missing** (`0600 pigeon:pigeon`).
+   An existing key is re-owned to `pigeon:pigeon` and tightened to `0600`, never
+   regenerated;
 5. installs `pigeon` to `/usr/local/bin` — either `--bin <path>` or
    `pigeon-<arch>.tar.gz` from the latest GitHub release (a 404 means no release
    exists yet: build from source and pass `--bin`);
@@ -303,6 +314,12 @@ What it performs, in order:
    `restart` when the unit is already active, which is what makes a re-run
    (binary upgrade, new env) actually take effect;
 9. prints the DNS records, the API-key call and the webhook pointer.
+
+> **Master key mode (Gitea #94).** The server refuses a key file that exposes it
+> to another account. `install.sh` writes it `0600`, owned `pigeon:pigeon`; the
+> documented `root:10001` / `0640` container layout is also accepted because
+> `10001` is the gid the process runs as. The `/etc/pigeon` directory stays
+> `0750 root:pigeon` (group traverse only).
 
 The installer is idempotent: re-running upgrades the binary, restarts an active
 service, and leaves the master key and database alone.
@@ -471,8 +488,11 @@ The key is the only thing that makes stored mail readable (ADR 0003). There is
 no recovery path and no support override:
 
 - **Never commit it.** Not in git, not in an image, not in a ConfigMap.
-- **Permissions:** `0640`, owner `root`, group `pigeon` (uid/gid `10001` in
-  containers). The service only needs to read it.
+- **Permissions:** `0600`, owned by the service user (`pigeon` for a systemd
+  install, uid/gid `10001` in containers). The documented `root:10001` / `0640`
+  layout also works because the file's group is the gid the process runs as.
+  Startup refuses any `other` access and group read/write from a different gid,
+  and names the path plus the `chmod 600` that fixes it (Gitea #94).
 - **One file, one variable:** `PIGEON_MASTER_KEY_FILE` points at it. The key
   value is never an env var.
 - **Back up key + database together.** A database without the key is noise; a key

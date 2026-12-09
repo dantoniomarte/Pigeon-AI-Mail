@@ -6,8 +6,8 @@
 #   cp .env.example .env                      # adjust if needed, never add secrets
 #   mkdir -p secrets
 #   openssl rand -hex 32 > secrets/master.key # 64 hex chars = 32 bytes
-#   sudo chown root:10001 secrets/master.key  # container user is uid/gid 10001
-#   sudo chmod 640 secrets/master.key         # owner root, group pigeon (10001)
+#   sudo chown 10001:10001 secrets/master.key # container user is uid/gid 10001
+#   sudo chmod 600 secrets/master.key         # startup refuses group/other access
 #   docker compose up -d --build              # binary only (no node image)
 #
 # Optional webmail bundle — BOTH variables, they do different jobs:
@@ -39,6 +39,11 @@ services:
     env_file:
       - path: .env
         required: false
+    environment:
+      # Gitea #100/#125: Secure by default. Set PIGEON_SESSION_COOKIE_SECURE=false
+      # only for a plain-HTTP localhost trial; the binary also derives the
+      # default from a loopback-only PIGEON_HTTP_ADDR.
+      PIGEON_SESSION_COOKIE_SECURE: "${PIGEON_SESSION_COOKIE_SECURE:-true}"
 
     # :25 inbound SMTP MUST be free on the host. If another MTA (postfix,
     # exim, mailcow…) already owns :25, either free it, run Pigeon on its own
@@ -55,7 +60,7 @@ services:
     volumes:
       # SQLite lives on real disk (ADR 0002: not tmpfs).
       - pigeon-data:/var/lib/pigeon
-      # Master key: 32 bytes as 64 hex chars, owned root:pigeon(10001), mode 0640.
+      # Master key: 32 bytes as 64 hex chars, owned 10001:10001, mode 0600.
       # Read-only on purpose — the server never writes the key file.
       - ./secrets:/etc/pigeon:ro
 

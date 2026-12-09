@@ -56,6 +56,17 @@ fn seed_database(db: &Path) {
         .expect("insert message");
 }
 
+/// The server refuses a master key readable by group/other (Gitea #94), so the
+/// fixture must look like an installed key: owned by the test user, mode 0600.
+fn restrict_key_file(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("chmod 600 master key fixture");
+    }
+}
+
 /// A running `pigeon mcp` process with a persistent stdout reader.
 ///
 /// One reader for the whole test: a fresh `BufReader` per call could buffer the
@@ -146,6 +157,7 @@ fn mcp_initialize_and_protocol() {
     let dir = tempfile::tempdir().unwrap();
     let key_file = dir.path().join("master.key");
     std::fs::write(&key_file, "a".repeat(64)).unwrap();
+    restrict_key_file(&key_file);
     let db = dir.path().join("pigeon.db");
     seed_database(&db);
 
@@ -255,6 +267,7 @@ fn mcp_agent_manages_the_whole_deployment() {
     let dir = tempfile::tempdir().unwrap();
     let key_file = dir.path().join("master.key");
     std::fs::write(&key_file, "a".repeat(64)).unwrap();
+    restrict_key_file(&key_file);
     let db = dir.path().join("pigeon.db");
     seed_database(&db);
 

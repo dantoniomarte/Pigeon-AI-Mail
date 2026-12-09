@@ -12,8 +12,9 @@
 #   1. checks Linux + CPU arch (x86_64 -> amd64, aarch64 -> arm64)
 #   2. creates the system user `pigeon` (no login shell, home = data dir)
 #   3. creates <data-dir> (0750 pigeon:pigeon) and /etc/pigeon (0750 root:pigeon —
-#      the group needs traverse access to reach master.key)
-#   4. creates /etc/pigeon/master.key when missing (0640 root:pigeon)
+#      group traverse reaches master.key)
+#   4. creates /etc/pigeon/master.key when missing (0600 pigeon:pigeon; the
+#      binary refuses a key that group/other can read)
 #   5. installs the `pigeon` binary to /usr/local/bin (--bin or GitHub release)
 #   6. best-effort setcap cap_net_bind_service=+ep for :25 (587 joins when the
 #      submission listener ships, see docs/ROADMAP.md)
@@ -402,9 +403,10 @@ else
 fi
 
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
-# Config dir is root-owned, group-readable/traversable by the service account
-# only. 0700 would keep the group out and the service could not reach
-# master.key even with the file at 0640 — 0750 is the narrowest mode that works.
+# Config dir is root-owned, group-traversable by the service account only. The
+# key itself is owned by the service user at 0600 (the binary refuses group or
+# other access, Gitea #94); 0750 is the narrowest dir mode that lets the service
+# reach it.
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 
 # ---------------------------------------------------------------------------
@@ -413,15 +415,16 @@ install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 
 if [[ -f "$KEY_FILE" ]]; then
     info "master key exists, keeping it: ${KEY_FILE}"
-    chown root:"$SERVICE_USER" "$KEY_FILE"
-    chmod 0640 "$KEY_FILE"
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$KEY_FILE"
+    chmod 0600 "$KEY_FILE"
 else
     info "generating master key: ${KEY_FILE}"
     umask 077
     openssl rand -hex 32 >"$KEY_FILE"
-    # 64 hex chars = 32 raw bytes. Readable by the service group, never world.
-    chown root:"$SERVICE_USER" "$KEY_FILE"
-    chmod 0640 "$KEY_FILE"
+    # 64 hex chars = 32 raw bytes. Readable only by the service account: the
+    # binary refuses a key that group or other can read (Gitea #94).
+    chown "${SERVICE_USER}:${SERVICE_USER}" "$KEY_FILE"
+    chmod 0600 "$KEY_FILE"
     warn "back up ${KEY_FILE} now, together with the database. Losing the key means losing all stored mail."
 fi
 
@@ -595,11 +598,15 @@ PIGEON_SMTP_HOSTNAME=mail.${DOMAIN}
 PIGEON_SMTP_OUT_STARTTLS=required
 ${PUBLIC_IP:+PIGEON_PUBLIC_IP=$PUBLIC_IP}
 PIGEON_WEBMAIL=${WEBMAIL_VALUE}
-# Set to true when TLS terminates in front (reverse proxy) so session cookies
-# carry the Secure attribute (see docs/DEPLOY.md "HTTPS in front of the webmail").
-PIGEON_SESSION_COOKIE_SECURE=${SESSION_COOKIE_SECURE:-false}
+# PIGEON_SESSION_COOKIE_SECURE is intentionally not written: the binary marks
+# the session cookie Secure unless PIGEON_HTTP_ADDR is loopback-only. Set it to
+# false only for a plain-HTTP localhost trial (docs/DEPLOY.md, "HTTPS in front
+# of the webmail").
 PIGEON_LOG=info,json
 EOF
+# The env file carries no secrets (paths and flags only) and the documented
+# manual keygen step reads it as the service user, so it stays root:pigeon 0640.
+# The master key file above is the secret and is 0600.
 chown root:"$SERVICE_USER" "$ENV_FILE"
 chmod 0640 "$ENV_FILE"
 
@@ -677,7 +684,7 @@ Pigeon Mail is installed.
 
   binary      ${INSTALL_BIN}
   config      ${ENV_FILE}
-  master key  ${KEY_FILE}   (0640 root:${SERVICE_USER} — back it up!)
+  master key  ${KEY_FILE}   (0600 ${SERVICE_USER}:${SERVICE_USER} — back it up!)
   database    ${DATA_DIR}/pigeon.db
   webmail     ${WEBMAIL_VALUE}
   service     pigeon.service ($([[ "$START_SERVICE" -eq 1 ]] && echo "running" || echo "not started"))

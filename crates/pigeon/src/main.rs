@@ -199,6 +199,7 @@ fn run() -> Result<(), Box<dyn Error>> {
 #[tokio::main]
 async fn mcp(config: Config) -> Result<(), Box<dyn Error>> {
     use std::sync::Arc;
+    check_master_key_permissions(&config.master_key_file)?;
     let master_key = Arc::new(MasterKey::from_file(&config.master_key_file)?);
     let store = Arc::new(store::SqliteStorage::open(&config.db_path)?);
     let api_db = pigeon_api::db::ApiDb::open(&config.db_path)
@@ -217,6 +218,8 @@ async fn mcp(config: Config) -> Result<(), Box<dyn Error>> {
 /// until SIGINT/SIGTERM.
 #[tokio::main]
 async fn serve(config: Config, api_config: ApiConfig) -> Result<(), Box<dyn Error>> {
+    warn_when_proxies_are_untrusted(&config);
+    check_master_key_permissions(&config.master_key_file)?;
     let master_key = MasterKey::from_file(&config.master_key_file)?;
     // One database file, two handles: `AppState` owns the `Storage` seam and the
     // API's auxiliary connection, and the SMTP engine borrows both.
@@ -464,6 +467,7 @@ async fn wait_for_stop(mut stop: tokio::sync::watch::Receiver<bool>) {
 
 /// Generate the master key and the first API key, and print what to configure.
 fn keygen(config: &Config, account: &str, db_path: Option<PathBuf>) -> Result<(), Box<dyn Error>> {
+    check_master_key_permissions(&config.master_key_file)?;
     let path = db_path.unwrap_or_else(|| config.db_path.clone());
     let email = EmailAddress::parse(account)?;
     let existing_master_key = MasterKey::from_file(&config.master_key_file).ok();
@@ -631,6 +635,80 @@ fn unpin_peer_key(
     Ok(())
 }
 
+/// Warn once at startup when the HTTP API is exposed without a trusted-proxy
+/// list (Gitea #122): behind the documented TLS terminator every request then
+/// carries the proxy's address and the per-client brute-force budgets collapse
+/// into one shared bucket.
+fn warn_when_proxies_are_untrusted(config: &Config) {
+    if !config.trusted_proxies.is_empty() || config.http_bind_is_loopback() {
+        return;
+    }
+    tracing::warn!(
+        http_addr = %config.http_addr,
+        "clients behind a reverse proxy will share one rate-limit budget; set PIGEON_TRUSTED_PROXIES"
+    );
+}
+
+/// The group id this process runs as.
+///
+/// Read from `/proc/self/status` on Linux, where the documented `root:10001`
+/// `0640` deployment depends on the file's group matching the service gid. On
+/// other unix systems `/proc` is absent and the group exemption is skipped, so
+/// a group-readable key is refused there.
+#[cfg(unix)]
+fn effective_gid() -> Option<u32> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let line = status.lines().find(|line| line.starts_with("Gid:"))?;
+    // `Gid:	<real>	<effective>	<saved>	<fs>`.
+    line.split_whitespace().nth(2)?.parse().ok()
+}
+
+/// Decide whether a master key file's mode is safe to start with (Gitea #94).
+///
+/// `other` must have no access at all (`0o007`), and group read/write (`0o060`)
+/// is accepted only when the file's group is the group this process runs as —
+/// the documented `root:10001` / `0640` production layout. Owner bits and the
+/// group execute bit do not expose key material and are ignored.
+#[cfg(unix)]
+fn master_key_mode_is_safe(mode: u32, file_gid: u32, process_gid: Option<u32>) -> bool {
+    if mode & 0o007 != 0 {
+        return false;
+    }
+    mode & 0o060 == 0 || process_gid == Some(file_gid)
+}
+
+/// Refuse a master key file that exposes its material to another account
+/// (Gitea #94).
+///
+/// The key is the only thing that decrypts stored mail; a `0644` file — what a
+/// shell redirect creates under the default umask — hands it to every local
+/// user. Group read/write is allowed when the file's group is the service's own
+/// gid, which keeps the documented `root:10001` / `0640` deployment working.
+/// The check runs before the key is read by `serve`, `mcp` and `keygen`. A
+/// missing file is keygen's fresh-install case (the installer writes the key it
+/// prints), so it is not an error here.
+fn check_master_key_permissions(path: &std::path::Path) -> Result<(), Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        if let Ok(metadata) = std::fs::metadata(path) {
+            let mode = metadata.permissions().mode() & 0o777;
+            if !master_key_mode_is_safe(mode, metadata.gid(), effective_gid()) {
+                return Err(format!(
+                    "master key file {} is accessible by group/other (mode {mode:03o}); run `chmod 600 {}`, or give the file to the service's group and use `chmod 640`",
+                    path.display(),
+                    path.display()
+                )
+                .into());
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
 /// Parse `PIGEON_HTTP_ADDR`, accepting the documented `:8000` shorthand.
 fn listen_address(raw: &str) -> Result<SocketAddr, Box<dyn Error>> {
     let candidate = raw.trim();
@@ -778,6 +856,7 @@ mod tests {
         let master_key_file = dir.path().join("master.key");
         let raw = pigeon_crypto::generate_content_key();
         std::fs::write(&master_key_file, hex::encode(raw)).expect("write master key file");
+        restrict_key_file(&master_key_file);
         let db_path = dir.path().join("pigeon.db");
 
         let config = Config {
@@ -805,6 +884,7 @@ mod tests {
             ..Config::default()
         };
         std::fs::write(&wrong.master_key_file, hex::encode([0x5Au8; 32])).expect("write other");
+        restrict_key_file(&wrong.master_key_file);
         let refused = keygen(&wrong, "admin@example.com", None);
         assert!(
             refused.is_err(),
@@ -1161,5 +1241,193 @@ mod tests {
             .get_pgp_peer_key("carol@example.org")
             .expect("get")
             .is_none());
+    }
+
+    /// The master key files created by tests must satisfy the startup check on
+    /// unix (Gitea #94); non-unix has no mode to restrict.
+    fn restrict_key_file(path: &std::path::Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+                .expect("chmod 600 key file");
+        }
+    }
+
+    struct LogBuffer(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuffer {
+        fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log buffer").extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Gitea #122: behind the documented TLS terminator every request arrives
+    /// from the proxy's address, so an empty PIGEON_TRUSTED_PROXIES collapses
+    /// every client into one brute-force budget. The binary says so once at
+    /// startup, and stays silent on loopback or with a configured list.
+    #[test]
+    fn the_untrusted_proxy_warning_fires_once_for_an_exposed_bind() {
+        fn captured(config: &Config) -> String {
+            let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+            let sink = std::sync::Arc::clone(&buffer);
+            let subscriber = tracing_subscriber::fmt()
+                .with_max_level(tracing::Level::WARN)
+                .with_ansi(false)
+                .with_writer(move || LogBuffer(std::sync::Arc::clone(&sink)))
+                .finish();
+            tracing::subscriber::with_default(subscriber, || {
+                warn_when_proxies_are_untrusted(config);
+            });
+            let logs =
+                String::from_utf8(buffer.lock().expect("log buffer").clone()).expect("utf-8 logs");
+            logs
+        }
+
+        let exposed = Config::from_lookup(|key| {
+            Ok(match key {
+                "PIGEON_HTTP_ADDR" => Some("0.0.0.0:8000".to_string()),
+                _ => None,
+            })
+        })
+        .expect("exposed config");
+        let logs = captured(&exposed);
+        assert_eq!(
+            logs.matches("clients behind a reverse proxy will share one rate-limit budget")
+                .count(),
+            1,
+            "exactly one warning per startup: {logs}"
+        );
+
+        for addr in ["127.0.0.1:8000", "[::1]:8000", "localhost:8000"] {
+            let loopback = Config::from_lookup(|key| {
+                Ok(match key {
+                    "PIGEON_HTTP_ADDR" => Some(addr.to_string()),
+                    _ => None,
+                })
+            })
+            .expect("loopback config");
+            assert!(
+                captured(&loopback).is_empty(),
+                "{addr} is loopback: no proxy warning"
+            );
+        }
+
+        let proxied = Config::from_lookup(|key| {
+            Ok(match key {
+                "PIGEON_HTTP_ADDR" => Some("0.0.0.0:8000".to_string()),
+                "PIGEON_TRUSTED_PROXIES" => Some("127.0.0.1/32".to_string()),
+                _ => None,
+            })
+        })
+        .expect("proxied config");
+        assert!(
+            captured(&proxied).is_empty(),
+            "a configured proxy list silences the warning"
+        );
+    }
+
+    /// Gitea #94: the key file is the only thing that decrypts stored mail, and
+    /// a shell redirect under the default umask creates it `0644` — readable by
+    /// every local user. Startup must refuse it and name both the path and the
+    /// fix instead of booting with a world-readable key.
+    #[cfg(unix)]
+    #[test]
+    fn keygen_refuses_a_master_key_readable_by_group_or_others() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("master.key");
+        std::fs::write(&path, hex::encode([0x42u8; 32])).expect("write master key");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).expect("chmod");
+
+        let config = Config {
+            master_key_file: path.clone(),
+            db_path: dir.path().join("pigeon.db"),
+            ..Config::default()
+        };
+        let error = keygen(&config, "admin@example.com", None)
+            .expect_err("a 0644 master key must refuse startup");
+        let message = error.to_string();
+        assert!(
+            message.contains(&path.display().to_string()),
+            "the error names the path: {message}"
+        );
+        assert!(
+            message.contains("chmod 600"),
+            "the error names the fix: {message}"
+        );
+    }
+
+    /// Gitea #94, production compatibility: the documented deployment runs the
+    /// binary as uid/gid 10001 with a `root:10001` `0640` key. Group read/write
+    /// is therefore accepted when the file's gid is the gid the process runs
+    /// as; `other` access and any foreign group stay refused.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn master_key_group_access_is_allowed_only_for_the_process_group() {
+        use std::os::unix::fs::{chown, PermissionsExt};
+
+        /// A supplementary group the test process can `chgrp` to, other than
+        /// its effective gid (Linux `Groups:` line).
+        fn supplementary_gid_except(egid: u32) -> Option<u32> {
+            let status = std::fs::read_to_string("/proc/self/status").ok()?;
+            status
+                .lines()
+                .find(|line| line.starts_with("Groups:"))?
+                .split_whitespace()
+                .skip(1)
+                .filter_map(|value| value.parse::<u32>().ok())
+                .find(|gid| *gid != egid)
+        }
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("master.key");
+        let check = |mode: u32, gid: Option<u32>| -> Result<(), String> {
+            std::fs::write(&path, hex::encode([0x42u8; 32])).expect("write master key");
+            if let Some(gid) = gid {
+                chown(&path, None, Some(gid)).expect("chgrp master key");
+            }
+            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(mode)).expect("chmod");
+            check_master_key_permissions(&path).map_err(|error| error.to_string())
+        };
+
+        let egid = effective_gid().expect("the Linux Gid: line");
+
+        // (a) world-readable and (b) others-readable are refused.
+        check(0o644, None).expect_err("a world-readable key must be refused");
+        check(0o604, None).expect_err("an others-readable key must be refused");
+
+        // (e) the safe default and (d) the documented root:service-group 0640
+        // layout are accepted.
+        check(0o600, None).expect("0600 is the safe default");
+        check(0o640, Some(egid)).expect("0640 owned by the process gid must be accepted");
+
+        // (c) the same mode under a group the process does not run as is refused.
+        match supplementary_gid_except(egid) {
+            Some(foreign) => {
+                let message = check(0o640, Some(foreign))
+                    .expect_err("0640 with a foreign group must be refused");
+                assert!(
+                    message.contains("chmod 600"),
+                    "the error names the owner-only fix: {message}"
+                );
+            }
+            None => eprintln!(
+                "skipping the foreign-gid case: the test process has no supplementary group"
+            ),
+        }
+
+        // The policy matrix is deterministic even where the test process has no
+        // second group to chgrp to: 0640 is safe only for the process's own gid.
+        assert!(!master_key_mode_is_safe(0o640, 2000, Some(1000)));
+        assert!(master_key_mode_is_safe(0o640, 1000, Some(1000)));
+        assert!(!master_key_mode_is_safe(0o604, 1000, Some(1000)));
+        assert!(master_key_mode_is_safe(0o600, 2000, Some(1000)));
     }
 }

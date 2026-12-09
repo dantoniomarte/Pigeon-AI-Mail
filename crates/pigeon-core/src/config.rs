@@ -165,14 +165,13 @@ pub struct Config {
     pub smtp_tls_key: Option<std::path::PathBuf>,
     /// Serve the webmail UI (`PIGEON_WEBMAIL`).
     pub webmail: bool,
-    /// Append `Secure` to the session cookie (`PIGEON_SESSION_COOKIE_SECURE`,
-    /// default `false`).
+    /// Append `Secure` to the session cookie (`PIGEON_SESSION_COOKIE_SECURE`).
     ///
-    /// Off by default because a self-hosted v0.1 may serve plain HTTP on
-    /// localhost, where a `Secure` cookie would never be sent back. A
-    /// deployment that terminates TLS in front of the API sets it to `true` so
-    /// the session cookie cannot travel over an accidental plain-HTTP origin
-    /// (Gitea #25).
+    /// On by default unless [`Config::http_addr`] binds loopback only
+    /// (`127.0.0.0/8`, `::1`, `localhost`): a self-hosted smoke test over plain
+    /// HTTP keeps working, while any off-box bind sends the cookie only over
+    /// TLS. An explicit `PIGEON_SESSION_COOKIE_SECURE` — either value — always
+    /// wins (Gitea #25, #100, #125).
     pub session_cookie_secure: bool,
     /// Recipient domains exempted from end-to-end sealing
     /// (`PIGEON_E2E_PLAINTEXT_DOMAINS`, comma-separated).
@@ -214,7 +213,10 @@ impl Default for Config {
             smtp_tls_cert: None,
             smtp_tls_key: None,
             webmail: false,
-            session_cookie_secure: false,
+            // The default bind is `:8000` (all interfaces), so the cookie
+            // defaults to Secure; `from_lookup` re-derives this after parsing
+            // PIGEON_HTTP_ADDR.
+            session_cookie_secure: true,
             e2e_plaintext_domains: Vec::new(),
             trusted_proxies: Vec::new(),
             webhook_allow_private_targets: false,
@@ -224,6 +226,16 @@ impl Default for Config {
 }
 
 impl Config {
+    /// True when `PIGEON_HTTP_ADDR` can only be reached from this host.
+    ///
+    /// `:8000`, `0.0.0.0:8000` and `[::]:8000` bind every interface and are
+    /// **not** loopback; `127.0.0.0/8`, `::1` and the `localhost` spelling are.
+    /// Used to derive the session-cookie `Secure` default and the startup
+    /// warning about an unconfigured reverse proxy (Gitea #100/#122/#125).
+    pub fn http_bind_is_loopback(&self) -> bool {
+        host_is_loopback(&self.http_addr)
+    }
+
     /// Read the process environment.
     ///
     /// A variable that exists but is not valid Unicode is a hard error: falling
@@ -272,13 +284,16 @@ impl Config {
         if let Some(v) = get("SMTP_OUT_TLS")? {
             cfg.smtp_out_tls = OutboundTlsVerification::parse(&v)?;
         }
-        // The new name (issue #129): PIGEON_DMARC_ENFORCE
-        if let Some(v) = get("DMARC_ENFORCE")? {
-            cfg.smtp_auth_enforce = parse_bool("DMARC_ENFORCE", &v)?;
-        }
-        // The old name still works (deprecated, issue #129)
+        // PIGEON_DMARC_ENFORCE is the documented name; PIGEON_SMTP_AUTH_ENFORCE
+        // is the deprecated alias kept for one release. Apply the alias first
+        // and the documented name second, so the documented one wins when both
+        // are set — the same precedence rule as PIGEON_LOG/PIGEON_LOG_FILTER
+        // (Gitea #96).
         if let Some(v) = get("SMTP_AUTH_ENFORCE")? {
             cfg.smtp_auth_enforce = parse_bool("SMTP_AUTH_ENFORCE", &v)?;
+        }
+        if let Some(v) = get("DMARC_ENFORCE")? {
+            cfg.smtp_auth_enforce = parse_bool("DMARC_ENFORCE", &v)?;
         }
         if let Some(v) = get("SMTP_TLS_CERT")? {
             cfg.smtp_tls_cert = Some(std::path::PathBuf::from(v));
@@ -289,9 +304,13 @@ impl Config {
         if let Some(v) = get("WEBMAIL")? {
             cfg.webmail = parse_bool("WEBMAIL", &v)?;
         }
-        if let Some(v) = get("SESSION_COOKIE_SECURE")? {
-            cfg.session_cookie_secure = parse_bool("SESSION_COOKIE_SECURE", &v)?;
-        }
+        // Secure by default unless the bind is loopback-only; an explicit
+        // value (true or false) always overrides the derived default
+        // (Gitea #100/#125).
+        cfg.session_cookie_secure = match get("SESSION_COOKIE_SECURE")? {
+            Some(v) => parse_bool("SESSION_COOKIE_SECURE", &v)?,
+            None => !cfg.http_bind_is_loopback(),
+        };
         if let Some(v) = get("WEBHOOK_ALLOW_PRIVATE_TARGETS")? {
             cfg.webhook_allow_private_targets = parse_bool("WEBHOOK_ALLOW_PRIVATE_TARGETS", &v)?;
         }
@@ -373,6 +392,28 @@ fn parse_networks(suffix: &str, value: &str) -> Result<Vec<IpCidr>> {
     Ok(networks)
 }
 
+/// True when a configured bind address is loopback-only.
+///
+/// Socket addresses are parsed (so `[::1]:8000` works); a hostname may carry an
+/// optional `:port`, and only the `localhost` spelling counts. Anything else is
+/// treated as exposed, which is the safe answer for a cookie flag and for the
+/// reverse-proxy warning.
+fn host_is_loopback(raw: &str) -> bool {
+    let raw = raw.trim();
+    if let Ok(addr) = raw.parse::<std::net::SocketAddr>() {
+        return addr.ip().is_loopback();
+    }
+    if let Ok(ip) = raw.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    let host = raw.rsplit_once(':').map_or(raw, |(host, _port)| host);
+    let host = host.trim_start_matches('[').trim_end_matches(']');
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.is_loopback();
+    }
+    host.eq_ignore_ascii_case("localhost")
+}
+
 fn parse_bool(suffix: &str, value: &str) -> Result<bool> {
     match value.to_ascii_lowercase().as_str() {
         "1" | "true" | "on" => Ok(true),
@@ -408,8 +449,8 @@ mod tests {
         assert_eq!(cfg.smtp_out_tls, OutboundTlsVerification::Verify);
         assert!(!cfg.webmail);
         assert!(
-            !cfg.session_cookie_secure,
-            "the session cookie keeps today's localhost-friendly default"
+            cfg.session_cookie_secure,
+            "the default bind (:8000, all interfaces) is not loopback, so Secure is on"
         );
         assert_eq!(cfg.log_filter, "info");
         assert!(
@@ -481,6 +522,44 @@ mod tests {
         for scope in documented_scopes {
             assert!(ApiKeyScope::parse(scope).is_ok(), "{scope} must parse");
         }
+    }
+
+    #[test]
+    fn dmarc_enforce_documented_name_wins_over_the_deprecated_alias() {
+        // Gitea #96: `PIGEON_DMARC_ENFORCE` is the documented name;
+        // `PIGEON_SMTP_AUTH_ENFORCE` is the deprecated alias. When both are
+        // set the documented one wins, mirroring PIGEON_LOG/PIGEON_LOG_FILTER.
+        let documented_wins = from_pairs(&[
+            ("PIGEON_DMARC_ENFORCE", "false"),
+            ("PIGEON_SMTP_AUTH_ENFORCE", "true"),
+        ])
+        .unwrap();
+        assert!(
+            !documented_wins.smtp_auth_enforce,
+            "PIGEON_DMARC_ENFORCE=false must beat the deprecated alias"
+        );
+
+        let still_wins = from_pairs(&[
+            ("PIGEON_DMARC_ENFORCE", "true"),
+            ("PIGEON_SMTP_AUTH_ENFORCE", "false"),
+        ])
+        .unwrap();
+        assert!(
+            still_wins.smtp_auth_enforce,
+            "PIGEON_DMARC_ENFORCE=true must beat the deprecated alias"
+        );
+
+        // Each name still works on its own.
+        assert!(
+            from_pairs(&[("PIGEON_DMARC_ENFORCE", "true")])
+                .unwrap()
+                .smtp_auth_enforce
+        );
+        assert!(
+            from_pairs(&[("PIGEON_SMTP_AUTH_ENFORCE", "true")])
+                .unwrap()
+                .smtp_auth_enforce
+        );
     }
 
     #[test]
@@ -631,6 +710,45 @@ mod tests {
     }
 
     #[test]
+    fn session_cookie_secure_defaults_on_except_for_loopback_binds() {
+        // Gitea #100/#125: `Secure` is on unless the HTTP bind can only be
+        // reached from this box, so the documented localhost trial still works.
+        for addr in [
+            "127.0.0.1:8000",
+            "127.0.0.2:8000",
+            "[::1]:8000",
+            "localhost:8000",
+        ] {
+            let cfg = from_pairs(&[("PIGEON_HTTP_ADDR", addr)]).unwrap();
+            assert!(
+                !cfg.session_cookie_secure,
+                "{addr} is loopback: plain HTTP must keep working"
+            );
+        }
+        for addr in [":8000", "0.0.0.0:8000", "[::]:8000", "192.168.1.10:8000"] {
+            let cfg = from_pairs(&[("PIGEON_HTTP_ADDR", addr)]).unwrap();
+            assert!(
+                cfg.session_cookie_secure,
+                "{addr} is reachable off-box: the cookie must be Secure"
+            );
+        }
+
+        // An explicit operator choice wins in both directions.
+        let disabled = from_pairs(&[
+            ("PIGEON_HTTP_ADDR", "0.0.0.0:8000"),
+            ("PIGEON_SESSION_COOKIE_SECURE", "false"),
+        ])
+        .unwrap();
+        assert!(!disabled.session_cookie_secure);
+        let enabled = from_pairs(&[
+            ("PIGEON_HTTP_ADDR", "127.0.0.1:8000"),
+            ("PIGEON_SESSION_COOKIE_SECURE", "true"),
+        ])
+        .unwrap();
+        assert!(enabled.session_cookie_secure);
+    }
+
+    #[test]
     fn session_cookie_secure_parses_truthy_and_falsy_values() {
         // Gitea #25: the flag is documented in docs/DEPLOY.md and parsed here.
         assert!(KNOWN_ENV_SUFFIXES.contains(&"SESSION_COOKIE_SECURE"));
@@ -642,15 +760,21 @@ mod tests {
             let cfg = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", falsy)]).unwrap();
             assert!(!cfg.session_cookie_secure, "{falsy} should not set Secure");
         }
-        // Unset is the documented default: localhost keeps working over HTTP.
+        // Unset derives from the bind: the default (:8000) is not loopback, so
+        // Secure is on; a loopback bind keeps the plain-HTTP localhost path.
         assert!(
-            !Config::from_lookup(|_| Ok(None))
+            Config::from_lookup(|_| Ok(None))
                 .unwrap()
                 .session_cookie_secure
         );
-        // An empty value is unset, not a parse error.
+        assert!(
+            !from_pairs(&[("PIGEON_HTTP_ADDR", "127.0.0.1:8000")])
+                .unwrap()
+                .session_cookie_secure
+        );
+        // An empty value is unset, not a parse error: it derives like an unset.
         let empty = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", "")]).unwrap();
-        assert!(!empty.session_cookie_secure);
+        assert!(empty.session_cookie_secure);
         let err = from_pairs(&[("PIGEON_SESSION_COOKIE_SECURE", "yes please")]).unwrap_err();
         assert!(matches!(err, CoreError::Config(_)), "{err}");
     }

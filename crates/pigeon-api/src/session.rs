@@ -62,12 +62,15 @@ pub const TOTP_WINDOW: u32 = 1;
 pub const TOTP_STEP_SECS: u64 = 30;
 
 /// Whether the session cookie carries the `Secure` attribute
-/// (`PIGEON_SESSION_COOKIE_SECURE`, default `false`).
+/// (`PIGEON_SESSION_COOKIE_SECURE`).
 ///
 /// Process-wide because the `Set-Cookie` header is built by [`IssuedSession`]
-/// with no request state in hand; the binary applies the 12-factor value once at
-/// startup with [`set_secure_cookies`]. Off by default so a self-hosted v0.1 on
-/// plain-HTTP localhost keeps working (Gitea #25).
+/// with no request state in hand; the binary applies the effective value once at
+/// startup with [`set_secure_cookies`]. The default is derived from the HTTP
+/// bind: on unless the bind is loopback-only, so a plain-HTTP localhost trial
+/// keeps working while any exposed deployment is marked `Secure`
+/// (`pigeon_core::Config`, Gitea #25/#100/#125). This static starts `false`
+/// only because a library test may not run the binary's setup.
 static SECURE_COOKIE: AtomicBool = AtomicBool::new(false);
 
 /// Apply `PIGEON_SESSION_COOKIE_SECURE` for this process.
@@ -107,11 +110,11 @@ impl IssuedSession {
     ///
     /// `HttpOnly` keeps it away from page scripts, `SameSite=Strict` makes a
     /// cross-site form post unable to ride the cookie (CSRF), and `Path=`
-    /// scopes it to the whole dashboard. `Secure` is appended only when the
-    /// deployment opts in with `PIGEON_SESSION_COOKIE_SECURE` (see
-    /// [`set_secure_cookies`]): a self-hosted v0.1 may serve plain HTTP on
-    /// localhost, while a TLS-terminating deployment sets the flag so the
-    /// cookie can never travel over an accidental plain-HTTP origin.
+    /// scopes it to the whole dashboard. `Secure` is appended unless the
+    /// operator turned `PIGEON_SESSION_COOKIE_SECURE` off: the binary derives
+    /// the default from the HTTP bind (on for any non-loopback address), so the
+    /// cookie cannot travel over an accidental plain-HTTP origin (see
+    /// [`set_secure_cookies`]).
     pub fn set_cookie(&self) -> String {
         let secure = if secure_cookies() { "; Secure" } else { "" };
         format!(
@@ -504,9 +507,10 @@ mod tests {
 
     #[test]
     fn the_secure_attribute_follows_the_configuration_flag() {
-        // Gitea #25: `Secure` is opt-in (PIGEON_SESSION_COOKIE_SECURE) so the
-        // documented localhost-over-HTTP setup keeps working, and mandatory once
-        // the webmail is served over TLS.
+        // Gitea #25/#100/#125: the binary derives the default from the bind
+        // (on unless loopback), and an explicit PIGEON_SESSION_COOKIE_SECURE
+        // still wins; the flag is process-wide because no request state is in
+        // hand when the cookie is built.
         let session = IssuedSession {
             session_id: "sess_0000000000000001".to_string(),
             token: "sess_0000000000000001.secret".to_string(),
