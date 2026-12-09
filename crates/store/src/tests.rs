@@ -18,7 +18,10 @@ use pigeon_crypto::{
 use rusqlite::params;
 use tempfile::TempDir;
 
-use crate::storage::{list_folder_after_sql, list_folder_sql, QUEUE_CLAIM_SQL};
+use crate::storage::{
+    invitation_kdf, invitation_token_prefix, list_folder_after_sql, list_folder_sql,
+    INVITATION_PREFIX_LEN, QUEUE_CLAIM_SQL,
+};
 use crate::{
     DeadJob, FolderCursor, NewDraft, NewMessage, SqliteStorage, Storage, StoreError,
     MAX_PAGE_LIMIT, MIGRATIONS,
@@ -3512,6 +3515,205 @@ fn invitations_are_created_with_a_one_time_token_and_burn_on_accept() {
     let listed = fixture.storage.list_invitations(org_id).expect("list");
     assert_eq!(listed.len(), 1);
     assert!(!listed[0].is_pending(), "the burned row keeps its history");
+}
+
+#[test]
+fn a_wrong_invitation_token_costs_one_argon2_verification() {
+    // Gitea #121: redemption used to Argon2-verify the presented token against
+    // every live invitation (up to `MAX_INVITATION_SCAN`), so one unauthenticated
+    // login could buy 256 KDFs. The prefix lookup makes a wrong token cost at
+    // most one verify, however many invitations are pending.
+    let fixture = fixture();
+    let org_id = fixture.storage.create_org("Acme").expect("org");
+    let inviter = fixture
+        .storage
+        .create_member_account(&addr("owner@acme.com"), "Owner", org_id, OrgRole::Owner)
+        .expect("owner");
+    let mut tokens = Vec::new();
+    for index in 0..50 {
+        let invited = addr(&format!("member{index}@acme.com"));
+        tokens.push(
+            fixture
+                .storage
+                .create_invitation(org_id, &invited, OrgRole::Member, inviter)
+                .expect("invitation"),
+        );
+    }
+
+    // The worst case for the prefixed path: the wrong token keeps a live prefix,
+    // so the single candidate row really has to be hashed.
+    let mut wrong = tokens[0].clone();
+    let last = wrong.pop().expect("token is not empty");
+    wrong.push(if last == 'A' { 'B' } else { 'A' });
+    assert_eq!(
+        invitation_token_prefix(&wrong),
+        invitation_token_prefix(&tokens[0]),
+        "the wrong token still carries a live lookup prefix"
+    );
+
+    invitation_kdf::reset();
+    assert!(fixture
+        .storage
+        .get_invitation_by_token(&wrong)
+        .expect("lookup")
+        .is_none());
+    assert_eq!(
+        invitation_kdf::calls(),
+        1,
+        "one candidate row, one Argon2id verify"
+    );
+
+    // A token whose prefix matches nothing does not hash at all.
+    invitation_kdf::reset();
+    assert!(fixture
+        .storage
+        .get_invitation_by_token("not-a-real-invitation-token")
+        .expect("lookup")
+        .is_none());
+    assert_eq!(
+        invitation_kdf::calls(),
+        0,
+        "an unknown prefix resolves no candidate"
+    );
+}
+
+#[test]
+fn migration_0022_adds_the_invitation_prefix_and_legacy_tokens_still_redeem() {
+    // A database created by an earlier build: migrations `0001`-`0021` applied,
+    // with a pending invitation written before the prefix column existed. The
+    // upgrade must add the column without stranding that token (bounded legacy
+    // fallback), and invitations minted afterwards must store the prefix so the
+    // lookup stays one row and one hash (Gitea #121 S2/S3).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("legacy.db");
+    let conn = rusqlite::Connection::open(&path).expect("open legacy db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _migrations (
+            id   INTEGER PRIMARY KEY,
+            name TEXT UNIQUE NOT NULL
+        )",
+    )
+    .expect("_migrations");
+    // `MIGRATIONS[21]` is `0022`; everything before it is the pre-upgrade shape.
+    for (index, sql) in MIGRATIONS.iter().enumerate().take(21) {
+        conn.execute_batch(sql).expect("apply pre-0022 migration");
+        conn.execute(
+            "INSERT INTO _migrations (id, name) VALUES (?1, ?2)",
+            params![(index + 1) as i64, format!("m{:04}", index + 1)],
+        )
+        .expect("record pre-0022 migration");
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (email, email_norm) VALUES ('owner@acme.com', 'owner@acme.com');
+         INSERT INTO orgs (name) VALUES ('Acme');",
+    )
+    .expect("legacy rows");
+    let legacy_token = "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA";
+    assert_eq!(legacy_token.len(), 43);
+    conn.execute(
+        "INSERT INTO invitations (org_id, email, role, token_hash, invited_by, expires_at)
+         VALUES (1, 'dana@acme.com', 'member', ?1, 1, datetime('now', '+7 days'))",
+        [hash_api_key(legacy_token).expect("hash")],
+    )
+    .expect("legacy invitation");
+    assert_eq!(
+        count_raw(
+            &conn,
+            "SELECT COUNT(*) FROM pragma_table_info('invitations') WHERE name = 'token_prefix'"
+        ),
+        0,
+        "the pre-0022 shape has no prefix column"
+    );
+
+    // The upgrade itself: exactly the `0022` batch, recorded the way the runner
+    // records it.
+    conn.execute_batch(MIGRATIONS[21]).expect("apply 0022");
+    conn.execute(
+        "INSERT INTO _migrations (id, name) VALUES (22, 'm0022')",
+        [],
+    )
+    .expect("record 0022");
+    drop(conn);
+
+    // The upgraded file opens through the normal store, with the column and the
+    // partial index the prefix lookup needs.
+    let storage = SqliteStorage::open(&path).expect("open upgraded db");
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_table_info('invitations') WHERE name = 'token_prefix'"
+        ),
+        1,
+        "`0022` adds the prefix column"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_index_list('invitations') \
+              WHERE name = 'idx_invitations_prefix'"
+        ),
+        1,
+        "the partial prefix index exists"
+    );
+
+    // The token minted before the upgrade still redeems through the bounded
+    // fallback scan.
+    let found = storage
+        .get_invitation_by_token(legacy_token)
+        .expect("lookup")
+        .expect("a NULL-prefix row still redeems after the upgrade");
+    assert_eq!(found.email, "dana@acme.com");
+    assert!(storage
+        .get_invitation_by_token("another-wrong-token")
+        .expect("lookup")
+        .is_none());
+
+    // New invitations always carry the prefix: it is derived from the token, and
+    // the token itself never lands in the row.
+    let token = storage
+        .create_invitation(1, &addr("erin@acme.com"), OrgRole::Member, 1)
+        .expect("invitation");
+    let stored: Option<String> = storage
+        .raw_conn()
+        .query_row(
+            "SELECT token_prefix FROM invitations WHERE email = 'erin@acme.com'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("prefix");
+    assert_eq!(
+        stored.as_deref(),
+        Some(invitation_token_prefix(&token)),
+        "the stored prefix is derived from the token, not the token"
+    );
+    assert_eq!(stored.as_deref(), Some(&token[..INVITATION_PREFIX_LEN]));
+    assert_ne!(stored.as_deref(), Some(token.as_str()));
+    assert!(storage
+        .get_invitation_by_token(&token)
+        .expect("lookup")
+        .is_some());
+
+    // Re-inviting replaces the prefix along with the hash, and the old token is
+    // gone.
+    let replacement = storage
+        .create_invitation(1, &addr("erin@acme.com"), OrgRole::Admin, 1)
+        .expect("re-invitation");
+    let rotated: Option<String> = storage
+        .raw_conn()
+        .query_row(
+            "SELECT token_prefix FROM invitations WHERE email = 'erin@acme.com'",
+            [],
+            |row| row.get(0),
+        )
+        .expect("rotated prefix");
+    assert_eq!(
+        rotated.as_deref(),
+        Some(invitation_token_prefix(&replacement))
+    );
+    assert!(storage
+        .get_invitation_by_token(&token)
+        .expect("lookup")
+        .is_none());
 }
 
 #[test]

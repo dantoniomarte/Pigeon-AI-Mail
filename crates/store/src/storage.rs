@@ -47,14 +47,23 @@ pub const MAX_SESSION_TTL_SECS: u64 = 30 * 86_400;
 /// it shares the time source of every other row.
 pub const INVITATION_TTL_SECS: u64 = 7 * 86_400;
 
-/// Most pending invitations [`Storage::get_invitation_by_token`] will hash.
+/// Most pending invitations a legacy invitation-token lookup will hash.
 ///
-/// A salted Argon2id hash cannot be looked up by equality, so redemption is a
-/// verify against each live row. The cap is what keeps a pathological table (a
-/// scripted invitation flood) from turning one login into an unbounded KDF sweep;
-/// beyond it, older pending invitations are simply not redeemable until the
-/// flood is cleaned up.
+/// A salted Argon2id hash cannot be looked up by equality, so a redemption that
+/// carries no lookup prefix verifies against each live row. Every invitation
+/// minted since `0022` stores its prefix (`idx_invitations_prefix`), so the
+/// normal path is one row and one hash; this cap only bounds the fallback for
+/// rows written before the prefix column existed (Gitea #121) and keeps a
+/// pathological table from turning one login into an unbounded KDF sweep.
 pub const MAX_INVITATION_SCAN: i64 = 256;
+
+/// Leading characters of an invitation token used as its indexed lookup prefix.
+///
+/// Eight base64url characters (48 bits) keep the prefix selective enough that a
+/// lookup has one candidate, while the remaining 35 characters are what the
+/// Argon2id hash actually protects. The same scheme as `pigeon-api`'s API-key
+/// prefix; a collision costs an extra verify, never a false accept.
+pub const INVITATION_PREFIX_LEN: usize = 8;
 
 /// Longest trash retention [`Storage::set_trash_retention`] will accept, in days.
 ///
@@ -1098,7 +1107,8 @@ pub trait Storage {
     /// token, the expiry and the role, so two live tokens for one seat can never
     /// exist.
     ///
-    /// Only the Argon2id hash of the token is stored.
+    /// Only the Argon2id hash of the token and its public lookup prefix are
+    /// stored; the raw token never reaches the database.
     fn create_invitation(
         &self,
         org_id: i64,
@@ -1110,10 +1120,11 @@ pub trait Storage {
     /// The pending, unexpired invitation a plaintext token belongs to.
     ///
     /// `None` for an unknown, expired or already-accepted token — the three cases
-    /// are deliberately indistinguishable to the caller. The lookup is a
-    /// `verify` against each pending row because a salted Argon2id hash cannot be
-    /// searched by equality; the scan is bounded ([`MAX_INVITATION_SCAN`]) and a
-    /// deployment has few pending invitations by construction.
+    /// are deliberately indistinguishable to the caller. The lookup is keyed by
+    /// the token's public prefix (`idx_invitations_prefix`), so a presented token
+    /// costs one Argon2id verify instead of one per pending invitation (Gitea
+    /// #121). Rows written before `0022` carry no prefix and redeem through a
+    /// bounded fallback scan ([`MAX_INVITATION_SCAN`]) until they expire.
     fn get_invitation_by_token(&self, token: &str) -> Result<Option<InvitationRow>>;
 
     /// Burn `invitation_id` and attach `account_id` to its organization with the
@@ -1658,6 +1669,17 @@ fn enable_wal(conn: &Connection) -> Result<()> {
     ))
 }
 
+/// Verify one presented invitation token against a stored Argon2id hash.
+///
+/// The only KDF call on the redemption path, through one function so the "a
+/// wrong token costs at most one hash" contract is countable in tests (Gitea
+/// #121).
+fn verify_invitation_token(token: &str, stored_hash: &str) -> bool {
+    #[cfg(test)]
+    invitation_kdf::record();
+    pigeon_crypto::verify_api_key(token, stored_hash)
+}
+
 /// 16 OS-random bytes, hex encoded, for queue claim ownership.
 fn new_claim_token() -> String {
     // The crypto crate owns the OS RNG; reuse it instead of adding a second
@@ -1703,6 +1725,19 @@ fn new_verification_token() -> String {
 
 fn new_invitation_token() -> String {
     b64url(&pigeon_crypto::generate_content_key())
+}
+
+/// The lookup prefix stored beside an invitation's Argon2id hash.
+///
+/// Public by construction — the leading [`INVITATION_PREFIX_LEN`] characters of
+/// the token itself, exactly like an API key's `key_prefix`. It is an index key,
+/// never a credential: the hash still decides whether a token is accepted.
+pub fn invitation_token_prefix(token: &str) -> &str {
+    let end = token
+        .char_indices()
+        .nth(INVITATION_PREFIX_LEN)
+        .map_or(token.len(), |(index, _)| index);
+    &token[..end]
 }
 
 /// Normalize a domain for storage and lookup: trimmed and ASCII-lowercased.
@@ -3518,6 +3553,7 @@ impl Storage for SqliteStorage {
             ));
         }
         let token = new_invitation_token();
+        let token_prefix = invitation_token_prefix(&token);
         let token_hash = pigeon_crypto::hash_api_key(&token).map_err(StoreError::from)?;
         let conn = self.lock();
         let org_exists: bool = conn.query_row(
@@ -3532,11 +3568,13 @@ impl Storage for SqliteStorage {
         // leaving two live tokens for one seat; `accepted_at` is cleared because
         // the row is a fresh invitation again.
         conn.execute(
-            "INSERT INTO invitations (org_id, email, role, token_hash, invited_by, expires_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, datetime('now', ?6))
+            "INSERT INTO invitations
+                 (org_id, email, role, token_hash, token_prefix, invited_by, expires_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, datetime('now', ?7))
              ON CONFLICT (org_id, email) DO UPDATE SET
                  role = excluded.role,
                  token_hash = excluded.token_hash,
+                 token_prefix = excluded.token_prefix,
                  invited_by = excluded.invited_by,
                  created_at = datetime('now'),
                  expires_at = excluded.expires_at,
@@ -3546,6 +3584,7 @@ impl Storage for SqliteStorage {
                 email.normalized(),
                 role.as_str(),
                 token_hash,
+                token_prefix,
                 invited_by,
                 format!("+{INVITATION_TTL_SECS} seconds")
             ],
@@ -3558,11 +3597,36 @@ impl Storage for SqliteStorage {
         if token.is_empty() {
             return Ok(None);
         }
+        let prefix = invitation_token_prefix(token);
         let conn = self.lock();
+        // Prefixed rows resolve through `idx_invitations_prefix`: one candidate in
+        // practice, and one Argon2id verify, however many invitations are pending
+        // (Gitea #121). A prefix collision only costs an extra verify.
         let candidates = {
             let mut statement = conn.prepare(&format!(
                 "{INVITATION_SELECT}
                   WHERE accepted_at IS NULL AND expires_at > datetime('now')
+                    AND token_prefix = ?1
+                  ORDER BY id DESC LIMIT ?2"
+            ))?;
+            let rows = statement
+                .query_map(params![prefix, MAX_INVITATION_SCAN], map_raw_invitation)?
+                .collect::<rusqlite::Result<Vec<_>>>()?;
+            rows
+        };
+        for candidate in candidates {
+            if verify_invitation_token(token, &candidate.token_hash) {
+                return decode_invitation(candidate).map(Some);
+            }
+        }
+        // Rows written before `0022` have no prefix, so a pending token minted by
+        // an older build still redeems here. The scan stays bounded, and it
+        // shrinks to nothing as those rows expire or are accepted.
+        let legacy = {
+            let mut statement = conn.prepare(&format!(
+                "{INVITATION_SELECT}
+                  WHERE accepted_at IS NULL AND expires_at > datetime('now')
+                    AND token_prefix IS NULL
                   ORDER BY id DESC LIMIT ?1"
             ))?;
             let rows = statement
@@ -3570,8 +3634,8 @@ impl Storage for SqliteStorage {
                 .collect::<rusqlite::Result<Vec<_>>>()?;
             rows
         };
-        for candidate in candidates {
-            if pigeon_crypto::verify_api_key(token, &candidate.token_hash) {
+        for candidate in legacy {
+            if verify_invitation_token(token, &candidate.token_hash) {
                 return decode_invitation(candidate).map(Some);
             }
         }
@@ -4564,4 +4628,30 @@ fn require_name(what: &str, raw: &str) -> Result<String> {
         return Err(StoreError::InvalidArgument(format!("{what} needs a name")));
     }
     Ok(name.to_string())
+}
+
+/// Counts invitation-token Argon2id verifications during unit tests.
+///
+/// Thread-local on purpose: the store suite runs tests in parallel, and a
+/// process-global counter would make "one wrong token costs one hash" flaky.
+#[cfg(test)]
+pub(crate) mod invitation_kdf {
+    use std::cell::Cell;
+
+    thread_local! {
+        static CALLS: Cell<usize> = const { Cell::new(0) };
+    }
+
+    /// Verifications this thread performed since the last [`reset`].
+    pub(crate) fn calls() -> usize {
+        CALLS.with(Cell::get)
+    }
+
+    pub(crate) fn reset() {
+        CALLS.with(|calls| calls.set(0));
+    }
+
+    pub(super) fn record() {
+        CALLS.with(|calls| calls.set(calls.get() + 1));
+    }
 }

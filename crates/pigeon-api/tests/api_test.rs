@@ -3894,6 +3894,53 @@ async fn bootstrap_token_burns_on_login_and_replay_is_rejected() {
     replay.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
 }
 
+/// Gitea #121: a wrong bootstrap code used to Argon2-verify every live
+/// invitation, so one unauthenticated request could buy a KDF sweep. The store
+/// resolves the token's public lookup prefix now, so a wrong code costs at most
+/// one hash and the 401 stays fast however many invitations are pending.
+#[tokio::test]
+async fn a_wrong_bootstrap_code_does_not_scan_every_invitation() {
+    let app = TestApp::new();
+    // 20 live invitations: the shape a busy organization produces after an invite
+    // run. Before the prefix index each wrong login hashed all of them.
+    let org_id = app.state.store.create_org("test-org").expect("org");
+    for index in 0..20 {
+        let invited = EmailAddress::parse(&format!("member{index}@example.com")).expect("address");
+        app.state
+            .store
+            .create_invitation(
+                org_id,
+                &invited,
+                pigeon_core::types::OrgRole::Member,
+                app.account_id,
+            )
+            .expect("invitation");
+    }
+
+    // `owner@example.com` has no TOTP, so `code` is read as a bootstrap token.
+    // Five attempts is exactly the per-account budget; each must stay a 401 (the
+    // fifth exhausts the bucket, and a sixth attempt would be a 429).
+    let wrong = "not-a-real-invitation-token-000000000000";
+    let started = std::time::Instant::now();
+    for attempt in 0..MAX_LOGIN_FAILURES {
+        let response = app
+            .login(json!({"email": "owner@example.com", "code": wrong}))
+            .await;
+        assert_eq!(
+            response.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            response.body
+        );
+    }
+    let average = started.elapsed() / MAX_LOGIN_FAILURES as u32;
+    assert!(
+        average < std::time::Duration::from_millis(300),
+        "{MAX_LOGIN_FAILURES} wrong bootstrap codes averaged {average:?}, which is a \
+         per-invitation Argon2id sweep, not one lookup"
+    );
+}
+
 #[tokio::test]
 async fn login_never_reveals_whether_the_address_exists() {
     // An address the instance has never heard of must be indistinguishable,

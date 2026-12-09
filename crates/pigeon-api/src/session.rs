@@ -419,9 +419,10 @@ pub fn consume_second_factor(
 /// code pays one HMAC verification against a constant dummy secret, a
 /// recovery-shaped code pays one Argon2id comparison against a constant dummy
 /// hash — the same primitives the real paths run. Deeper channels remain (a
-/// recovery check compares up to ten hashes, an invitation check is one DB
-/// read); they are a documented residual, and the per-account/per-address
-/// login budgets cap the samples any observer can collect.
+/// recovery check compares up to ten hashes, an invitation check is one indexed
+/// read plus one hash); they are a documented residual, and the
+/// per-account/per-address login budgets cap the samples any observer can
+/// collect.
 pub fn equalize_second_factor_work(code: &str) {
     if is_totp_code(code) {
         let secret = [0x5eu8; 20];

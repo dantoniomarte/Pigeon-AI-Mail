@@ -27,9 +27,10 @@
 //!   `POST /v1/invitations/accept` redeems it against an account that already
 //!   exists.
 //!
-//! Both paths store only an Argon2id hash of the token, both burn it on first use,
-//! and neither can grant `owner`: ownership moves by patching an existing member's
-//! role, so a leaked invitation can never hand over the organization.
+//! Both paths store only an Argon2id hash of the token (plus its public lookup
+//! prefix) and burn it on first use, and neither can grant `owner`: ownership
+//! moves by patching an existing member's role, so a leaked invitation can never
+//! hand over the organization.
 //!
 //! # Honest limits of this PR
 //!

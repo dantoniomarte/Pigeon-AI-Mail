@@ -29,8 +29,10 @@
 //! # Failure accounting
 //!
 //! Every failed step — unknown address, wrong code, replayed code, burned recovery
-//! code, rejected bootstrap token — is one failure against two budgets, checked
-//! *before* any database work or Argon2id hashing:
+//! code, rejected bootstrap token — is one failure against two budgets. A
+//! code-bearing login charges the account bucket *before* the store lookup and
+//! the Argon2id work it triggers (Gitea #121), so a wrong bootstrap token cannot
+//! spend CPU faster than the budget allows:
 //!
 //! * the **account** budget ([`MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`]):
 //!   what makes guessing a 6-digit TOTP code impractical, and what keeps five
@@ -132,6 +134,14 @@ pub async fn login(
         .map(|code| code.trim().to_string())
         .filter(|code| !code.is_empty());
 
+    // Gitea #121: a code-bearing login is a guessed credential, so its
+    // per-account failure is charged *before* the store lookup and the Argon2id
+    // verification behind it (including the bounded legacy invitation scan). A
+    // successful login clears the bucket below, so the early charge never counts
+    // against the owner.
+    let charged = code.is_some();
+    let budget_exhausted = charged && state.auth.record_login_account_failure(&account);
+
     let work = state.clone();
     let issued = blocking(move || login_blocking(&work, &email, code.as_deref())).await;
     match issued {
@@ -143,21 +153,17 @@ pub async fn login(
             session_response(&session)
         }
         Err(problem) => {
-            // Count the failure before answering: the budgets are what make
-            // guessing a 6-digit TOTP code (10^6 space) impractical, and what stop
-            // one address from spraying many accounts.
+            // Count the failure before answering: the address ceiling is what
+            // stops one source from spraying many accounts. The account bucket was
+            // already charged above when a code was present; a code-less failure
+            // is the `403 mfa-required` challenge, the documented first step of an
+            // enrolled login (right password, no code yet), which is exempt from
+            // the account budget by design — charging it would lock the mailbox
+            // out for asking. The lockout signal still fires on the failure that
+            // exhausts the bucket, never on a login that succeeds right after the
+            // early charge was taken.
             state.auth.record_login_failure(ip);
-            // The `403 mfa-required` challenge is the documented first step of an
-            // enrolled login (right password, no code yet), not a guessed
-            // credential: charging the account bucket for it would lock the mailbox
-            // out for asking — five code-less submissions would spend the budget
-            // with nothing guessed and page the operator with a false
-            // multi-address-abuse signal. The address ceiling above still counts it,
-            // so the challenge is not free to hammer; every other failure charges
-            // both buckets.
-            if problem.type_ != ProblemType::MfaRequired.as_str()
-                && state.auth.record_login_account_failure(&account)
-            {
+            if budget_exhausted {
                 warn_account_lockout(&account);
             }
             problem.into_response()

@@ -208,6 +208,17 @@ use crate::error::Result;
 /// this migration — because a guess would be invented data. The value is a
 /// sanitized BCP-47-ish tag (see `MessageRow::lang`), never markup, so the
 /// webmail can hand it to the reader's `<html lang>` unchanged.
+///
+/// `0022` adds `invitations.token_prefix`: the public lookup prefix of an
+/// invitation token (Gitea #121). `token_hash` is a salted Argon2id hash, so it
+/// cannot be searched by equality: before this column every redemption verified
+/// the presented token against each live invitation, which let one
+/// unauthenticated login buy up to [`crate::MAX_INVITATION_SCAN`] KDFs. The
+/// prefix is the leading characters of the token — public, like
+/// `api_keys.key_prefix` — so redemption resolves one row and pays one hash.
+/// The column is **nullable on purpose**: rows written before this migration
+/// keep `NULL` and redeem through a bounded fallback scan, which disappears as
+/// those rows expire or are accepted, and a re-invitation writes the new prefix.
 pub const MIGRATIONS: &[&str] = &[
     // ---------------------------------------------------------------- 0001
     r#"
@@ -752,6 +763,28 @@ CREATE INDEX IF NOT EXISTS idx_org_domains_org ON org_domains (org_id);
 -- every existing row NULL rather than inventing a language. The value is
 -- sanitized to a BCP-47-ish tag ([A-Za-z0-9-], bounded length) at ingest.
 ALTER TABLE messages ADD COLUMN lang TEXT NULL;
+"#,
+    // ---------------------------------------------------------------- 0022
+    r#"
+-- The public lookup prefix of an invitation token (Gitea #121).
+--
+-- `token_hash` is a salted Argon2id hash, so it cannot be searched by equality.
+-- Without this column a redemption verified the presented token against every
+-- live invitation (up to `MAX_INVITATION_SCAN`), turning one unauthenticated
+-- login into a KDF sweep. The prefix is the leading characters of the token —
+-- public, exactly like `api_keys.key_prefix` — so the lookup is one indexed row
+-- and one hash.
+--
+-- Nullable on purpose: rows written before this migration keep NULL and still
+-- redeem through the bounded fallback scan, and that fallback disappears as
+-- those rows expire or are accepted. Re-inviting writes the new prefix.
+ALTER TABLE invitations ADD COLUMN token_prefix TEXT NULL;
+
+-- "Which invitation carries this prefix" is the redemption lookup. Partial on
+-- the live rows so accepted history never widens it.
+CREATE INDEX IF NOT EXISTS idx_invitations_prefix
+    ON invitations (token_prefix)
+ WHERE accepted_at IS NULL;
 "#,
 ];
 
