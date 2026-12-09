@@ -12,11 +12,32 @@
 //! QUIT               -> 221
 //! ```
 //!
-//! The reply **class** after `DATA` is the delivery verdict:
+//! The reply **class** after `DATA` is the transaction's verdict:
 //!
 //! * `250` → [`DeliveryStatus::Sent`],
 //! * `4xx` → [`DeliveryStatus::Deferred`] (retry, the queue backs off),
-//! * `5xx` → [`DeliveryStatus::Bounced`] (permanent, do not retry).
+//! * `5xx` → the message itself was refused, with no recipient to blame.
+//!
+//! # Which refusal blames whom
+//!
+//! A refusal *before* `DATA` is not a verdict on the message, so it is not one on
+//! every recipient of the transaction either. Each phase means something different:
+//!
+//! * `RCPT TO` `5xx` → **that address** bounced. Its siblings are still offered,
+//!   `DATA` is sent whenever at least one of them was accepted, and only the
+//!   addresses that received a `RCPT TO` `5xx` are ever suppressed — never the
+//!   whole recipient list (Gitea #105). [`RecipientVerdict`] records the
+//!   per-address answers every suppression is derived from.
+//! * `RCPT TO` `4xx` → **that address** defers. `DATA` is not sent: the queue is
+//!   per message, so the retry re-offers the whole domain, and delivering the
+//!   accepted siblings now would put a second copy in their mailbox on that retry.
+//! * `MAIL FROM` `4xx`/`5xx` → the **sender** was refused (a receiver blocklist, an
+//!   SPF failure at the receiver). The transaction defers with **no recipient
+//!   attached**, so a transient sender-side block cannot suppress anybody
+//!   (Gitea #107).
+//! * `530`/`535` at any phase → the peer demands `AUTH`, which this dialogue does
+//!   not speak (see [`SMTP_OUT_ADDR_ENV`]): an operator/configuration error, so the
+//!   job defers and nothing is suppressed (Gitea #106).
 //!
 //! # TLS posture
 //!
@@ -108,7 +129,8 @@ pub enum DeliveryStatus {
     Sent,
     /// Temporary failure (`4xx`, timeout, connection refused): retry.
     Deferred,
-    /// Permanent failure (`5xx`): do not retry, suppress the recipient.
+    /// Permanent failure (`5xx`): do not retry. Only a `RCPT TO` `5xx` is a
+    /// per-recipient bounce and may suppress the address it was received for.
     Bounced,
     /// Local refusal (for example `STARTTLS` required but not offered).
     Failed,
@@ -159,6 +181,41 @@ pub struct DeliveryResult {
     /// aggregate, and this list is what lets the worker attribute a bounce to the
     /// recipients that actually bounced.
     pub groups: Vec<DeliveryGroup>,
+    /// Per recipient detail of **this** transaction, in `RCPT TO` order.
+    ///
+    /// A domain group carries the verdicts of its own transaction; the aggregate
+    /// over several groups leaves this empty and exposes the groups' verdicts
+    /// through [`Self::recipients_with`]. Only these verdicts can suppress an
+    /// address, which is what keeps a `MAIL FROM`, authentication or `DATA`-phase
+    /// refusal from blaming a mailbox it knows nothing about (Gitea #105–#107).
+    pub verdicts: Vec<RecipientVerdict>,
+}
+
+/// What the peer answered about **one** recipient, at `RCPT TO` time.
+///
+/// A transaction carries the recipients of one domain, but their fates are
+/// independent: an MX can accept one mailbox and refuse its sibling. The answer is
+/// therefore recorded per address, which is what lets a `5xx` suppress only the
+/// addresses it was actually received for (Gitea #105).
+///
+/// A `530`/`535` is never a recipient verdict: the transaction defers instead (see
+/// [`is_auth_required`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecipientVerdict {
+    /// The address the peer answered about.
+    pub recipient: EmailAddress,
+    /// The address's own verdict: [`DeliveryStatus::Sent`] for a `2xx`, `Bounced`
+    /// for a `5xx`, `Deferred` for a `4xx`.
+    ///
+    /// After `DATA` this is the transaction's answer for that address: a
+    /// whole-message `5xx` marks the accepted addresses [`DeliveryStatus::Failed`],
+    /// never `Bounced`, because the message was refused rather than the mailbox.
+    pub status: DeliveryStatus,
+    /// The reply code this verdict came from (the `RCPT TO` code, or the `DATA`
+    /// code when the whole message was refused).
+    pub code: u16,
+    /// The reply text, for the event log and the suppression reason.
+    pub message: String,
 }
 
 impl DeliveryResult {
@@ -174,20 +231,42 @@ impl DeliveryResult {
             code,
             message: message.into(),
             groups: Vec::new(),
+            verdicts: Vec::new(),
         }
     }
 
-    /// The recipients whose own transaction ended in `status`.
+    /// Attach the transaction's per-recipient verdicts.
+    fn with_verdicts(mut self, verdicts: Vec<RecipientVerdict>) -> Self {
+        self.verdicts = verdicts;
+        self
+    }
+
+    /// The recipients whose **own** reply was `status`.
     ///
-    /// Used to suppress exactly the addresses a `5xx` was received for, instead
-    /// of every recipient of a multi-domain message.
+    /// Used to suppress exactly the addresses a `RCPT TO` `5xx` was received for,
+    /// instead of every recipient of the transaction or of a multi-domain message.
+    /// A refusal that blames nobody — `MAIL FROM` (`5xx`/`4xx`), an authentication
+    /// demand, a `DATA`-phase rejection, a transport failure — has no verdict to
+    /// match, so it returns an empty list and can never suppress an address
+    /// (Gitea #105, #106, #107).
     pub fn recipients_with(&self, status: DeliveryStatus) -> Vec<EmailAddress> {
+        if self.groups.is_empty() {
+            return matching_recipients(&self.verdicts, status);
+        }
         self.groups
             .iter()
-            .filter(|group| group.result.status == status)
-            .flat_map(|group| group.recipients.iter().cloned())
+            .flat_map(|group| matching_recipients(&group.result.verdicts, status))
             .collect()
     }
+}
+
+/// The addresses whose verdict is `status`, in the order the peer answered them.
+fn matching_recipients(verdicts: &[RecipientVerdict], status: DeliveryStatus) -> Vec<EmailAddress> {
+    verdicts
+        .iter()
+        .filter(|verdict| verdict.status == status)
+        .map(|verdict| verdict.recipient.clone())
+        .collect()
 }
 
 /// One SMTP transaction: the recipients that share a domain, and its verdict.
@@ -633,42 +712,160 @@ impl OutboundSmtpClient {
 
         let mail = wire.command(&format!("MAIL FROM:<{from}>")).await?;
         if mail.code / 100 != 2 {
-            let status = DeliveryStatus::from_code(mail.code);
             let _ = wire.command("QUIT").await;
-            return Ok(DeliveryResult::new(status, host, mail.code, mail.text()));
+            // The **sender** was refused, not a mailbox: a receiver blocklist or an
+            // SPF failure (`550 5.7.1 sender rejected`) says nothing about any
+            // recipient, and an authentication demand (`530`/`535`) says nothing
+            // about the message either — it says the relay wants `AUTH`, which is
+            // operator configuration (Gitea #106, #107). Both defer with **no
+            // recipient attached**, so this transaction cannot suppress anybody;
+            // only a `RCPT TO` `5xx` ever can.
+            let message = if is_auth_required(mail.code) {
+                format!(
+                    "{host} requires authentication before it will take a sender ({} {}): configure {SMTP_OUT_ADDR_ENV} with a relay that accepts unauthenticated submission, or terminate the authentication upstream; deferred as an operator error, no suppression",
+                    mail.code,
+                    mail.text()
+                )
+            } else {
+                format!(
+                    "the sender was rejected at MAIL FROM ({} {}): a sender-side refusal blames no recipient, so the job defers instead of suppressing them",
+                    mail.code,
+                    mail.text()
+                )
+            };
+            return Ok(DeliveryResult::new(
+                DeliveryStatus::Deferred,
+                host,
+                mail.code,
+                message,
+            ));
         }
 
+        // One verdict **per recipient** (Gitea #105): a refusal for one address must
+        // never speak for its siblings, so the loop records what the peer said about
+        // each of them and keeps going. These verdicts are the only thing that can
+        // ever suppress an address.
+        let mut verdicts: Vec<RecipientVerdict> = Vec::with_capacity(recipients.len());
         for recipient in recipients {
             let reply = wire.command(&format!("RCPT TO:<{recipient}>")).await?;
-            if reply.code / 100 != 2 {
-                let status = DeliveryStatus::from_code(reply.code);
+            if is_auth_required(reply.code) {
+                // The session needs authentication, so every later command would
+                // fail the same way: defer the whole transaction and blame nobody
+                // (Gitea #106).
                 let _ = wire.command("QUIT").await;
                 return Ok(DeliveryResult::new(
-                    status,
+                    DeliveryStatus::Deferred,
                     host,
                     reply.code,
-                    format!("{recipient}: {}", reply.text()),
+                    format!(
+                        "{host} requires authentication before it will take recipients ({recipient}: {} {}): operator/configuration error, not a recipient fault — deferred, no suppression",
+                        reply.code,
+                        reply.text()
+                    ),
                 ));
             }
+            verdicts.push(RecipientVerdict {
+                recipient: recipient.clone(),
+                status: DeliveryStatus::from_code(reply.code),
+                code: reply.code,
+                message: reply.text(),
+            });
+        }
+
+        // `DATA` only when it can carry something: at least one recipient was
+        // accepted, and no recipient asked for a retry. A retryable address keeps
+        // its whole domain outstanding (the queue is per message), so delivering the
+        // accepted siblings now would put a second copy in their mailbox on that
+        // retry.
+        let accepted = verdicts
+            .iter()
+            .filter(|verdict| verdict.status == DeliveryStatus::Sent)
+            .count();
+        let retryable = verdicts
+            .iter()
+            .any(|verdict| verdict.status == DeliveryStatus::Deferred);
+        if accepted == 0 || retryable {
+            let _ = wire.command("QUIT").await;
+            let note = if retryable && accepted > 0 {
+                // A `250` at `RCPT` promises nothing without `DATA`, so the accepted
+                // addresses are still outstanding and are reported as deferred.
+                for verdict in &mut verdicts {
+                    if verdict.status == DeliveryStatus::Sent {
+                        verdict.status = DeliveryStatus::Deferred;
+                        verdict.message = format!(
+                            "{} (no DATA was sent: a sibling recipient asked for a retry)",
+                            verdict.message
+                        );
+                    }
+                }
+                "no DATA was sent: a retryable sibling keeps the whole domain outstanding"
+            } else {
+                ""
+            };
+            return Ok(transaction_result(host, verdicts, note));
         }
 
         let data = wire.command("DATA").await?;
         if data.code != 354 {
-            let status = DeliveryStatus::from_code(data.code);
             let _ = wire.command("QUIT").await;
-            return Ok(DeliveryResult::new(status, host, data.code, data.text()));
+            // The peer refused the message before it took any bytes: no address was
+            // blamed for that.
+            return Ok(message_refusal(
+                host,
+                verdicts,
+                data.code,
+                &data.text(),
+                "DATA",
+            ));
         }
 
         wire.write_block(&dot_stuff(mime)).await?;
-        let accepted = wire.read_reply().await?;
-        let status = DeliveryStatus::from_code(accepted.code);
+        let answer = wire.read_reply().await?;
         let _ = wire.command("QUIT").await;
-        Ok(DeliveryResult::new(
-            status,
-            host,
-            accepted.code,
-            accepted.text(),
-        ))
+        if answer.code / 100 != 2 {
+            // A non-`2xx` after `DATA` refuses the **message**, not a mailbox.
+            return Ok(message_refusal(
+                host,
+                verdicts,
+                answer.code,
+                &answer.text(),
+                "the message after DATA",
+            ));
+        }
+
+        // The transaction is complete: every address the peer accepted at `RCPT`
+        // time received the message, and the addresses it refused are the ones that
+        // bounced. Only the latter may be suppressed.
+        let bounced = verdicts
+            .iter()
+            .filter(|verdict| verdict.status == DeliveryStatus::Bounced)
+            .count();
+        if bounced == 0 {
+            return Ok(
+                DeliveryResult::new(DeliveryStatus::Sent, host, answer.code, answer.text())
+                    .with_verdicts(verdicts),
+            );
+        }
+        let delivered = verdicts.len() - bounced;
+        Ok(DeliveryResult {
+            status: DeliveryStatus::Bounced,
+            mx_host: host.to_string(),
+            code: verdicts
+                .iter()
+                .find(|verdict| verdict.status == DeliveryStatus::Bounced)
+                .map_or(answer.code, |verdict| verdict.code),
+            message: format!(
+                "{delivered} of {} recipients accepted; bounced: {}",
+                verdicts.len(),
+                describe_verdicts(
+                    verdicts
+                        .iter()
+                        .filter(|verdict| verdict.status == DeliveryStatus::Bounced)
+                )
+            ),
+            groups: Vec::new(),
+            verdicts,
+        })
     }
 
     /// What is left of the attempt budget, or the **transient** timeout that says it
@@ -716,6 +913,119 @@ impl OutboundSmtpClient {
                 "STARTTLS is required but unavailable: {text} (PIGEON_SMTP_OUT_STARTTLS=required)"
             ),
         )
+    }
+}
+
+/// `530`/`535`: the peer demands authentication before it will accept mail.
+///
+/// Relay submission hosts answer this when the deployment cannot authenticate, and
+/// `PIGEON_SMTP_OUT_ADDR` documents the relay as the outbound address, not as a
+/// submission login: this dialogue never sends `AUTH`. The reply is therefore an
+/// **operator/configuration** error, never a fault of a recipient or of the
+/// message, so it defers the job and must never suppress an address (Gitea #106).
+fn is_auth_required(code: u16) -> bool {
+    matches!(code, 530 | 535)
+}
+
+/// `address: code text` for each verdict, joined for the event log.
+fn describe_verdicts<'a>(verdicts: impl Iterator<Item = &'a RecipientVerdict>) -> String {
+    verdicts
+        .map(|verdict| {
+            format!(
+                "{}: {} {}",
+                verdict.recipient, verdict.code, verdict.message
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("; ")
+}
+
+/// The verdict for a transaction whose **message** was refused, not an address.
+///
+/// A `5xx` here is a refusal of the bytes (too large, virus, content policy), not
+/// of a mailbox, so the recipients the peer had accepted become
+/// [`DeliveryStatus::Failed`] — never `Bounced`, because only a `RCPT TO` `5xx` may
+/// suppress an address (Gitea #105–#107). A `4xx` defers them, and a `RCPT TO` `5xx`
+/// a sibling already collected keeps its own bounce.
+fn message_refusal(
+    host: &str,
+    mut verdicts: Vec<RecipientVerdict>,
+    code: u16,
+    text: &str,
+    when: &str,
+) -> DeliveryResult {
+    let refused = if code / 100 == 5 {
+        DeliveryStatus::Failed
+    } else {
+        DeliveryStatus::Deferred
+    };
+    for verdict in &mut verdicts {
+        if verdict.status == DeliveryStatus::Sent {
+            verdict.status = refused;
+            verdict.code = code;
+            verdict.message = text.to_string();
+        }
+    }
+    let retryable = verdicts
+        .iter()
+        .any(|verdict| verdict.status == DeliveryStatus::Deferred);
+    DeliveryResult {
+        status: if retryable {
+            DeliveryStatus::Deferred
+        } else {
+            DeliveryStatus::Bounced
+        },
+        mx_host: host.to_string(),
+        code,
+        message: format!(
+            "the peer refused {when} ({code} {text}): no recipient is blamed, so nothing is suppressed"
+        ),
+        groups: Vec::new(),
+        verdicts,
+    }
+}
+
+/// The transaction verdict folded from its final per-recipient verdicts.
+///
+/// Precedence mirrors [`aggregate`]: a retryable address keeps the group
+/// outstanding, a per-recipient bounce is permanent (and the only shape that may
+/// suppress an address), and a whole-message refusal is permanent without blaming
+/// anybody.
+fn transaction_result(host: &str, verdicts: Vec<RecipientVerdict>, note: &str) -> DeliveryResult {
+    let status = if verdicts
+        .iter()
+        .any(|verdict| verdict.status == DeliveryStatus::Deferred)
+    {
+        DeliveryStatus::Deferred
+    } else if verdicts
+        .iter()
+        .any(|verdict| verdict.status == DeliveryStatus::Bounced)
+    {
+        DeliveryStatus::Bounced
+    } else if verdicts
+        .iter()
+        .any(|verdict| verdict.status == DeliveryStatus::Failed)
+    {
+        DeliveryStatus::Failed
+    } else {
+        DeliveryStatus::Sent
+    };
+    let code = verdicts
+        .iter()
+        .find(|verdict| verdict.status == status)
+        .map_or(0, |verdict| verdict.code);
+    let message = if note.is_empty() {
+        describe_verdicts(verdicts.iter())
+    } else {
+        format!("{} — {note}", describe_verdicts(verdicts.iter()))
+    };
+    DeliveryResult {
+        status,
+        mx_host: host.to_string(),
+        code,
+        message,
+        groups: Vec::new(),
+        verdicts,
     }
 }
 
@@ -829,6 +1139,7 @@ fn aggregate(groups: Vec<DeliveryGroup>) -> DeliveryResult {
         code: representative.result.code,
         message,
         groups,
+        verdicts: Vec::new(),
     }
 }
 

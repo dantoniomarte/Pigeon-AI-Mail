@@ -9,6 +9,7 @@
 
 #![allow(dead_code)]
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::{Arc, Mutex};
 
@@ -308,6 +309,55 @@ pub struct ReceivedMessage {
     pub payload: String,
 }
 
+/// What a [`FakeMx`] answers to the envelope commands of one session.
+///
+/// The default accepts everything, which is what most tests need. Naming a reply
+/// is how a test scripts the shapes the outbound client has to get right **per
+/// recipient**: a refusal for one address whose sibling on the same domain was
+/// accepted (issue #105), an authentication demand from a submission relay
+/// (issue #106), or a sender rejection at `MAIL FROM` (issue #107).
+#[derive(Debug, Clone, Default)]
+pub struct FakeMxScript {
+    /// Reply to `MAIL FROM`; `None` answers `250 2.0.0 Ok`.
+    pub mail_from_reply: Option<String>,
+    /// Reply to `RCPT TO` for every address this script does not name.
+    pub rcpt_default_reply: Option<String>,
+    /// Reply to `RCPT TO`, keyed by the recipient address as it appears on the
+    /// wire (no angle brackets), so a test can refuse one sibling and accept the
+    /// other in the same transaction.
+    pub rcpt_replies: HashMap<String, String>,
+}
+
+impl FakeMxScript {
+    /// Refuse the sender at `MAIL FROM` with `reply` (for example
+    /// `530 5.7.0 Authentication required`).
+    pub fn refusing_sender(reply: &str) -> Self {
+        Self {
+            mail_from_reply: Some(reply.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// Refuse **every** recipient with `reply`.
+    pub fn refusing_all_recipients(reply: &str) -> Self {
+        Self {
+            rcpt_default_reply: Some(reply.to_string()),
+            ..Self::default()
+        }
+    }
+
+    /// Refuse exactly `recipients` with `reply`, accepting every other address.
+    pub fn refusing_recipients(recipients: &[&str], reply: &str) -> Self {
+        Self {
+            rcpt_replies: recipients
+                .iter()
+                .map(|recipient| ((*recipient).to_string(), reply.to_string()))
+                .collect(),
+            ..Self::default()
+        }
+    }
+}
+
 /// A fake MX host: speaks just enough ESMTP to accept one message per
 /// connection and remembers what it received.
 pub struct FakeMx {
@@ -337,24 +387,34 @@ impl FakeMx {
         .await
     }
 
+    /// Start a fake MX that follows `script` for `MAIL FROM` and every `RCPT TO`,
+    /// so a test can script a per-recipient or a sender-level refusal.
+    pub async fn start_scripted(offer_starttls: bool, script: FakeMxScript) -> Self {
+        Self::start_full(offer_starttls, script, 0).await
+    }
+
     /// Start a fake MX that **temporarily** fails its first `failures` transactions
     /// (`451` after `DATA`) and accepts everything afterwards.
     ///
     /// This is the "one domain deferred, the other accepted" shape a retry has to
     /// survive without sending a duplicate copy.
     pub async fn start_deferring(failures: usize, offer_starttls: bool) -> Self {
-        Self::start_full(offer_starttls, None, failures).await
+        Self::start_full(offer_starttls, FakeMxScript::default(), failures).await
     }
 
     async fn start_with(offer_starttls: bool, rcpt_reply: Option<String>) -> Self {
-        Self::start_full(offer_starttls, rcpt_reply, 0).await
+        Self::start_full(
+            offer_starttls,
+            FakeMxScript {
+                rcpt_default_reply: rcpt_reply,
+                ..FakeMxScript::default()
+            },
+            0,
+        )
+        .await
     }
 
-    async fn start_full(
-        offer_starttls: bool,
-        rcpt_reply: Option<String>,
-        defer_first: usize,
-    ) -> Self {
+    async fn start_full(offer_starttls: bool, script: FakeMxScript, defer_first: usize) -> Self {
         let listener = TcpListener::bind("127.0.0.1:0")
             .await
             .expect("bind fake mx");
@@ -374,7 +434,7 @@ impl FakeMx {
                 };
                 let sink = Arc::clone(&sink);
                 let seen = Arc::clone(&seen);
-                let rcpt_reply = rcpt_reply.clone();
+                let script = script.clone();
                 let pending = Arc::clone(&pending_failures);
                 tokio::spawn(async move {
                     // Each connection consumes one programmed failure.
@@ -387,7 +447,7 @@ impl FakeMx {
                             false
                         }
                     };
-                    handle_fake_session(stream, sink, seen, offer_starttls, rcpt_reply, defer_this)
+                    handle_fake_session(stream, sink, seen, offer_starttls, script, defer_this)
                         .await;
                 });
             }
@@ -530,6 +590,11 @@ impl Drop for TlsFakeMx {
     fn drop(&mut self) {
         self.handle.abort();
     }
+}
+
+/// The numeric reply code a scripted reply line starts with, if any.
+fn reply_code(reply: &str) -> Option<u16> {
+    reply.get(..3)?.parse::<u16>().ok()
 }
 
 /// Read one CRLF-terminated line, keeping any bytes past it in `buffer`.
@@ -695,7 +760,7 @@ async fn handle_fake_session(
     sink: Arc<Mutex<Vec<ReceivedMessage>>>,
     commands: Arc<Mutex<Vec<String>>>,
     offer_starttls: bool,
-    rcpt_reply: Option<String>,
+    script: FakeMxScript,
     defer_data: bool,
 ) {
     let (read_half, mut write_half) = stream.into_split();
@@ -739,19 +804,35 @@ async fn handle_fake_session(
                     .split_once(':')
                     .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
                     .unwrap_or_default();
-                "250 2.0.0 Ok\r\n".to_string()
-            }
-            "RCPT" => match &rcpt_reply {
-                Some(reply) => format!("{reply}\r\n"),
-                None => {
-                    let recipient = command
-                        .split_once(':')
-                        .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
-                        .unwrap_or_default();
-                    recipients.push(recipient);
-                    "250 2.0.0 Ok\r\n".to_string()
+                match &script.mail_from_reply {
+                    Some(reply) => format!("{reply}\r\n"),
+                    None => "250 2.0.0 Ok\r\n".to_string(),
                 }
-            },
+            }
+            "RCPT" => {
+                let recipient = command
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                    .unwrap_or_default();
+                match script
+                    .rcpt_replies
+                    .get(&recipient)
+                    .or(script.rcpt_default_reply.as_ref())
+                {
+                    Some(reply) => {
+                        // Only a recipient the peer accepted joins the envelope of
+                        // the message the test then inspects.
+                        if reply_code(reply).is_some_and(|code| code / 100 == 2) {
+                            recipients.push(recipient);
+                        }
+                        format!("{reply}\r\n")
+                    }
+                    None => {
+                        recipients.push(recipient);
+                        "250 2.0.0 Ok\r\n".to_string()
+                    }
+                }
+            }
             "HELO" | "NOOP" => "250 2.0.0 Ok\r\n".to_string(),
             "STARTTLS" => "454 4.7.0 TLS not available here\r\n".to_string(),
             "DATA" if defer_data => {

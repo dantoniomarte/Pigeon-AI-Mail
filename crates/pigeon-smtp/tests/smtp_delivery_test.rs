@@ -14,7 +14,7 @@ use pigeon_smtp::{
     DeliveryConfig, OutboundSmtpClient, QueueWorker, Result as SmtpResult, WorkerConfig,
 };
 use store::Storage;
-use support::{FakeMx, TestEnv};
+use support::{FakeMx, FakeMxScript, TestEnv};
 
 /// A resolver that always answers with the same records, so no test needs DNS.
 struct FixedMxSource {
@@ -38,6 +38,24 @@ fn client_for(fake: &FakeMx, starttls: StartTlsMode) -> OutboundSmtpClient {
         DeliveryConfig {
             starttls,
             timeout: Duration::from_secs(5),
+            ..DeliveryConfig::default()
+        },
+    )
+}
+
+/// A client that relays every message through `relay`, resolving no MX at all.
+fn relay_client_for(relay: &FakeMx, starttls: StartTlsMode) -> OutboundSmtpClient {
+    let resolver = MxResolver::new(FixedMxSource {
+        records: vec![MxRecord::new(10, "127.0.0.1")],
+    })
+    // A relay resolves nothing; port 1 keeps a stray lookup from listening.
+    .with_test_port(1);
+    OutboundSmtpClient::new(
+        resolver,
+        DeliveryConfig {
+            starttls,
+            timeout: Duration::from_secs(5),
+            relay: Some(("127.0.0.1".to_string(), relay.address.port())),
             ..DeliveryConfig::default()
         },
     )
@@ -601,4 +619,153 @@ async fn mixed_recipients_store_the_local_copy_and_mail_the_remote_one() {
     assert_eq!(rows[0].subject, "mixed delivery");
     let body = env.open_body(bob, rows[0].id);
     assert!(body.contains("one local, one remote"), "{body}");
+}
+
+/// Issue #106: a relay that demands `AUTH` answers `530` to `MAIL FROM`. This
+/// client speaks no `AUTH` (`PIGEON_SMTP_OUT_ADDR` is documented as the outbound
+/// address, not as a submission login), so the reply is an operator /
+/// configuration error — never a recipient fault. It must defer the job without
+/// suppressing anybody.
+#[tokio::test]
+async fn a_relay_demanding_authentication_defers_without_suppressing_anyone() {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["carol@example.org", "dave@example.net"],
+        "relay needs auth",
+        "body",
+    );
+    let relay = FakeMx::start_scripted(
+        false,
+        FakeMxScript::refusing_sender("530 5.7.0 Authentication required"),
+    )
+    .await;
+    let worker = worker(
+        &env,
+        relay_client_for(&relay, StartTlsMode::Opportunistic),
+        "test-530",
+    );
+
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+    assert_eq!(relay.count(), 0, "nothing was accepted by the relay");
+
+    // The relay did receive the envelope sender; no recipient was offered after
+    // the authentication demand (every later command would fail the same way).
+    let commands = relay.commands();
+    assert!(
+        commands
+            .iter()
+            .any(|command| command.to_ascii_uppercase().starts_with("MAIL FROM")),
+        "the relay saw MAIL FROM: {commands:?}"
+    );
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.to_ascii_uppercase().starts_with("RCPT")),
+        "no recipient is offered to a relay that wants authentication: {commands:?}"
+    );
+
+    // Deferred, never bounced — and not a single suppression.
+    let events = env.store.list_events(message_id).expect("events");
+    assert!(
+        events.iter().any(|(kind, _, _)| kind == "email.deferred"),
+        "a 530 is a deferral: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|(kind, _, _)| kind == "email.bounced"),
+        "an authentication demand is never a bounce: {events:?}"
+    );
+    let (suppressed, total) = env
+        .db
+        .suppression_page(account_id, 10, 0)
+        .expect("suppressions");
+    assert_eq!(
+        total, 0,
+        "an operator misconfiguration suppresses no recipient: {suppressed:?}"
+    );
+
+    assert_eq!(
+        env.queue_rows_for(message_id),
+        1,
+        "the job stays queued for the retry"
+    );
+    let email = env
+        .db
+        .email_by_public_id(account_id, &public_id)
+        .expect("email row")
+        .expect("email row present");
+    assert_eq!(email.status, "deferred");
+}
+
+/// Issue #107: a `5xx` to `MAIL FROM` is sender-side (a receiver blocklist, an SPF
+/// failure), so it must not be attributed to any recipient: the job defers with
+/// **no recipients attached** and nothing is suppressed. Only a `RCPT`-phase `5xx`
+/// may suppress.
+#[tokio::test]
+async fn a_mail_from_rejection_defers_and_suppresses_nobody() {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["carol@example.org", "dave@example.org"],
+        "sender rejected",
+        "body",
+    );
+    let fake = FakeMx::start_scripted(
+        false,
+        FakeMxScript::refusing_sender("550 5.7.1 sender rejected by policy"),
+    )
+    .await;
+    let worker = worker(
+        &env,
+        client_for(&fake, StartTlsMode::Opportunistic),
+        "test-550-mail-from",
+    );
+
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+    assert_eq!(fake.count(), 0, "nothing was delivered");
+
+    // The recipients were never offered: the refusal was about the sender.
+    let commands = fake.commands();
+    assert!(
+        !commands
+            .iter()
+            .any(|command| command.to_ascii_uppercase().starts_with("RCPT")),
+        "no recipient is offered when MAIL FROM was refused: {commands:?}"
+    );
+
+    // The verdict is a deferral with no recipients attached, so the suppression
+    // list is untouched and the queue retries once the blocklist expires.
+    let events = env.store.list_events(message_id).expect("events");
+    assert!(
+        events.iter().any(|(kind, _, _)| kind == "email.deferred"),
+        "a MAIL FROM 5xx defers: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|(kind, _, _)| kind == "email.bounced"),
+        "a sender-side refusal never bounces a recipient: {events:?}"
+    );
+    let (suppressed, total) = env
+        .db
+        .suppression_page(account_id, 10, 0)
+        .expect("suppressions");
+    assert_eq!(
+        total, 0,
+        "no RCPT ever got a 5xx, so nothing may be suppressed: {suppressed:?}"
+    );
+
+    assert_eq!(
+        env.queue_rows_for(message_id),
+        1,
+        "the job stays queued for the retry"
+    );
+    let email = env
+        .db
+        .email_by_public_id(account_id, &public_id)
+        .expect("email row")
+        .expect("email row present");
+    assert_eq!(email.status, "deferred");
 }

@@ -57,6 +57,16 @@
 //! and `example.net` (deferred) stays queued, and a `5xx` suppresses only the
 //! addresses that actually bounced — never the whole recipient list.
 //!
+//! "Actually bounced" is exact, not per domain: suppression is derived from
+//! [`crate::client::DeliveryResult::recipients_with`], which matches the
+//! **per-recipient** `RCPT TO` verdicts only. A sibling the same MX accepted is
+//! still delivered, and the rest of the vocabulary never suppresses at all — a
+//! `MAIL FROM` refusal (a receiver blocklist, an SPF failure at the receiver) and
+//! an authentication demand (`530`/`535` from a relay this client cannot
+//! authenticate to) defer the job with **no recipient attached**, and a
+//! `DATA`-phase rejection blames the message rather than a mailbox (Gitea
+//! #105–#107).
+//!
 //! The dangerous half of that shape is the **retry**. Re-sending the whole message
 //! would deliver a second copy to the domain that already accepted it, so every
 //! domain that reached a terminal verdict in an attempt is recorded on the queue
@@ -793,9 +803,11 @@ impl QueueWorker {
     ///
     /// Suppression is scoped to the sending account (the message owner), not to
     /// the domain: one account's bounce must not silence another account's mail.
-    /// Recipients are taken from the domains the `5xx` actually came from, so a
+    /// Recipients are taken from the **per-recipient** `RCPT TO` verdicts, so a
     /// single bounced address never suppresses a sibling recipient that was
-    /// delivered.
+    /// delivered — and a refusal that blames no mailbox (a `MAIL FROM` rejection, a
+    /// relay's authentication demand, a `DATA`-phase rejection) suppresses
+    /// nobody.
     async fn suppress(&self, prepared: &Prepared, result: &DeliveryResult, detail: &str) {
         let bounced = result.recipients_with(DeliveryStatus::Bounced);
         if bounced.is_empty() {

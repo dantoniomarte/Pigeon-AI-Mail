@@ -22,7 +22,7 @@ use pigeon_smtp::{
     DeliveryConfig, OutboundSmtpClient, QueueWorker, Result as SmtpResult, WorkerConfig,
 };
 use store::Storage;
-use support::{FakeMx, TestEnv};
+use support::{FakeMx, FakeMxScript, TestEnv};
 
 /// A resolver with an explicit answer table that remembers every domain it was
 /// asked about.
@@ -445,5 +445,141 @@ async fn a_job_marked_delivered_settles_without_reconnecting() -> SmtpResult<()>
         "an already-delivered message is never sent again"
     );
     assert_eq!(env.queue_rows_for(message_id), 0, "the job is settled");
+    Ok(())
+}
+
+/// Issue #105: a `5xx` for **one** recipient of a domain must not speak for its
+/// siblings. The MX accepts `a@example.net` and refuses `b@example.net`, so `DATA`
+/// must still be sent for `a`, and only `b` may be suppressed.
+#[tokio::test]
+async fn a_recipient_refusal_delivers_the_siblings_and_suppresses_only_that_address(
+) -> SmtpResult<()> {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, _public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["a@example.net", "b@example.net"],
+        "mixed verdicts",
+        "body",
+    );
+
+    let mx = FakeMx::start_scripted(
+        false,
+        FakeMxScript::refusing_recipients(&["b@example.net"], "550 5.1.1 no such user here"),
+    )
+    .await;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let resolver = MxResolver::new(TableMxSource::new(&[("example.net", "127.0.0.1")], asked))
+        .with_test_port_for("example.net", mx.address.port());
+
+    let worker = worker(&env, resolver, "mx-105-mixed");
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+
+    // --- the accepted sibling is delivered, with DATA ------------------------
+    assert_eq!(
+        mx.count(),
+        1,
+        "one refused recipient must not cancel the transaction for the other: {:?}",
+        mx.commands()
+    );
+    assert_eq!(
+        mx.recipient_sets(),
+        vec![vec!["a@example.net".to_string()]],
+        "the accepted envelope holds only the address the peer accepted"
+    );
+
+    // --- exactly the refused address is suppressed ---------------------------
+    let (suppressed, total) = env
+        .db
+        .suppression_page(account_id, 10, 0)
+        .expect("suppressions");
+    assert_eq!(total, 1, "only b bounced: {suppressed:?}");
+    assert_eq!(suppressed[0].address, "b@example.net");
+
+    // --- the event names the bounced recipient -------------------------------
+    let events = env.store.list_events(message_id).expect("events");
+    let bounced = events
+        .iter()
+        .find(|(kind, _, _)| kind == "email.bounced")
+        .expect("an email.bounced event");
+    assert!(
+        bounced.1.contains("b@example.net"),
+        "the event must name the bounced recipient: {}",
+        bounced.1
+    );
+
+    // --- the job is settled: a retry would duplicate the delivered copy ------
+    assert_eq!(
+        env.queue_rows_for(message_id),
+        0,
+        "the domain's verdict is terminal, so the job must not be retried"
+    );
+    Ok(())
+}
+
+/// Issue #105: when the MX refuses **every** recipient of the domain, no `DATA`
+/// is sent and every refused address is suppressed — exactly as before the fix.
+#[tokio::test]
+async fn a_domain_refusing_every_recipient_sends_no_data_and_suppresses_all() -> SmtpResult<()> {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, _public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["a@example.net", "b@example.net"],
+        "all refused",
+        "body",
+    );
+
+    let mx = FakeMx::start_scripted(
+        false,
+        FakeMxScript::refusing_all_recipients("550 5.1.1 no such user here"),
+    )
+    .await;
+    let asked = Arc::new(Mutex::new(Vec::new()));
+    let resolver = MxResolver::new(TableMxSource::new(&[("example.net", "127.0.0.1")], asked))
+        .with_test_port_for("example.net", mx.address.port());
+
+    let worker = worker(&env, resolver, "mx-105-all");
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+
+    assert_eq!(
+        mx.count(),
+        0,
+        "no recipient was accepted, so nothing is sent"
+    );
+    assert!(
+        !mx.commands()
+            .iter()
+            .any(|command| command.to_ascii_uppercase().starts_with("DATA")),
+        "DATA must not be issued when every RCPT was refused: {:?}",
+        mx.commands()
+    );
+
+    let (mut suppressed, total) = env
+        .db
+        .suppression_page(account_id, 10, 0)
+        .expect("suppressions");
+    assert_eq!(
+        total, 2,
+        "both refused addresses are suppressed: {suppressed:?}"
+    );
+    suppressed.sort_by(|left, right| left.address.cmp(&right.address));
+    assert_eq!(suppressed[0].address, "a@example.net");
+    assert_eq!(suppressed[1].address, "b@example.net");
+
+    let events = env.store.list_events(message_id).expect("events");
+    let bounced = events
+        .iter()
+        .find(|(kind, _, _)| kind == "email.bounced")
+        .expect("an email.bounced event");
+    assert!(
+        bounced.1.contains("a@example.net") && bounced.1.contains("b@example.net"),
+        "the event must name every bounced recipient: {}",
+        bounced.1
+    );
+
+    assert_eq!(env.queue_rows_for(message_id), 0, "a 5xx is terminal");
     Ok(())
 }

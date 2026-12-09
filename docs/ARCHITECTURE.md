@@ -61,6 +61,12 @@ domains are marked terminal on the queue row and a job whose every recipient is
 local settles `sent` without opening a connection. Remote recipients are grouped
 by MX, connected over opportunistic STARTTLS, the MIME handed over, and
 per-domain verdicts recorded so a retry only targets outstanding domains.
+Within a domain the verdict is per **recipient**: an address whose `RCPT TO` was
+accepted is still delivered when a sibling was refused, and only the addresses
+that received a `5xx` at `RCPT TO` are ever suppressed. A `MAIL FROM` rejection
+(a receiver blocklist or SPF failure) and a relay's `530`/`535` authentication
+demand are deferred with no recipient blamed, so neither can suppress an
+address.
 
 **Receive**: a remote MX connects to `:25` → ESMTP dialog (size and rate
 limits, no open relay) → every `RCPT TO` is resolved through the shared
