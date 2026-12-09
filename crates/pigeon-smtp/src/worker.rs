@@ -1876,6 +1876,9 @@ mod tests {
     struct FakeMx {
         port: u16,
         accepted: Arc<Mutex<Vec<Vec<String>>>>,
+        /// Every greeting command (`EHLO`/`HELO`) verbatim, in arrival order:
+        /// the wire evidence of how the client announced itself (issue #84).
+        greetings: Arc<Mutex<Vec<String>>>,
         handle: tokio::task::JoinHandle<()>,
     }
 
@@ -1886,7 +1889,9 @@ mod tests {
                 .expect("bind fake mx");
             let port = listener.local_addr().expect("fake mx address").port();
             let accepted = Arc::new(Mutex::new(Vec::new()));
+            let greetings = Arc::new(Mutex::new(Vec::new()));
             let sink = Arc::clone(&accepted);
+            let greetings_sink = Arc::clone(&greetings);
             // A mutex, not an atomic: the decrement is a read-modify-write and one
             // short critical section per connection costs nothing.
             let pending = Arc::new(Mutex::new(defer_first));
@@ -1896,6 +1901,7 @@ mod tests {
                         return;
                     };
                     let sink = Arc::clone(&sink);
+                    let greetings = Arc::clone(&greetings_sink);
                     let pending = Arc::clone(&pending);
                     tokio::spawn(async move {
                         let defer_this = {
@@ -1907,13 +1913,14 @@ mod tests {
                                 false
                             }
                         };
-                        serve_fake_session(stream, sink, defer_this).await;
+                        serve_fake_session(stream, sink, greetings, defer_this).await;
                     });
                 }
             });
             Self {
                 port,
                 accepted,
+                greetings,
                 handle,
             }
         }
@@ -1927,6 +1934,11 @@ mod tests {
         fn recipient_sets(&self) -> Vec<Vec<String>> {
             self.accepted.lock().expect("lock").clone()
         }
+
+        /// Every greeting command the client sent, verbatim.
+        fn greetings(&self) -> Vec<String> {
+            self.greetings.lock().expect("lock").clone()
+        }
     }
 
     impl Drop for FakeMx {
@@ -1938,6 +1950,7 @@ mod tests {
     async fn serve_fake_session(
         stream: tokio::net::TcpStream,
         accepted: Arc<Mutex<Vec<Vec<String>>>>,
+        greetings: Arc<Mutex<Vec<String>>>,
         defer_data: bool,
     ) {
         use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -1966,8 +1979,11 @@ mod tests {
                 .unwrap_or(command.as_str())
                 .to_ascii_uppercase();
             let response: String = match verb.as_str() {
-                "EHLO" => String::from("250-fake-mx.test greets you\r\n250 8BITMIME\r\n"),
-                "HELO" | "NOOP" | "MAIL" => "250 2.0.0 Ok\r\n".to_string(),
+                "EHLO" | "HELO" => {
+                    greetings.lock().expect("lock").push(command.clone());
+                    String::from("250-fake-mx.test greets you\r\n250 8BITMIME\r\n")
+                }
+                "NOOP" | "MAIL" => "250 2.0.0 Ok\r\n".to_string(),
                 "RCPT" => {
                     recipients.push(
                         command
@@ -2148,6 +2164,87 @@ mod tests {
         assert_eq!(
             status, "sent",
             "the settled job is reported as sent only once both deliveries happened"
+        );
+    }
+
+    // ------------ issue #84 (the outbound EHLO argument is operator-configurable)
+
+    /// The configured `ehlo_name` is what the session actually announces on the
+    /// wire, and the `pigeon-mail` literal never appears when a name is set.
+    /// Strict receivers (RFC 2821 §4.1.1.1) reject a non-FQDN greeting before
+    /// `RCPT TO`, so this is the exact acceptance criterion of the issue.
+    #[tokio::test]
+    async fn the_outbound_session_announces_the_configured_ehlo_name() {
+        let mx = FakeMx::start(0).await;
+        let client = OutboundSmtpClient::new(
+            crate::dns::MxResolver::new(UnreachableMxSource {
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            crate::DeliveryConfig {
+                ehlo_name: "mail.example.com".to_string(),
+                starttls: pigeon_core::StartTlsMode::Opportunistic,
+                timeout: Duration::from_secs(5),
+                relay: Some(("127.0.0.1".to_string(), mx.port)),
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let result = client
+            .deliver(
+                &EmailAddress::parse("ventas@example.org").expect("addr"),
+                &[EmailAddress::parse("carol@relay.test").expect("addr")],
+                b"Subject: ehlo wire\r\n\r\nbody\r\n",
+                deadline,
+            )
+            .await
+            .expect("deliver through the relay");
+        assert_eq!(result.status, DeliveryStatus::Sent);
+
+        let greetings = mx.greetings();
+        assert_eq!(
+            greetings,
+            vec!["EHLO mail.example.com"],
+            "the session must announce the configured FQDN, and only that"
+        );
+        assert!(
+            !greetings
+                .iter()
+                .any(|greeting| greeting.contains("pigeon-mail")),
+            "the literal default must never reach the wire once a name is configured"
+        );
+    }
+
+    /// With no name configured the honest fallback is the literal, announced
+    /// verbatim: startup warns about it, but the transaction still completes
+    /// against receivers that tolerate a non-FQDN greeting (issue #84 R2).
+    #[tokio::test]
+    async fn an_unconfigured_client_still_announces_the_literal_fallback() {
+        let mx = FakeMx::start(0).await;
+        let client = OutboundSmtpClient::new(
+            crate::dns::MxResolver::new(UnreachableMxSource {
+                lookups: Arc::new(AtomicUsize::new(0)),
+            }),
+            crate::DeliveryConfig {
+                starttls: pigeon_core::StartTlsMode::Opportunistic,
+                timeout: Duration::from_secs(5),
+                relay: Some(("127.0.0.1".to_string(), mx.port)),
+                ..crate::DeliveryConfig::default()
+            },
+        );
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        let result = client
+            .deliver(
+                &EmailAddress::parse("ventas@example.org").expect("addr"),
+                &[EmailAddress::parse("carol@relay.test").expect("addr")],
+                b"Subject: ehlo fallback\r\n\r\nbody\r\n",
+                deadline,
+            )
+            .await
+            .expect("deliver through the relay");
+        assert_eq!(result.status, DeliveryStatus::Sent);
+        assert_eq!(
+            mx.greetings(),
+            vec!["EHLO pigeon-mail"],
+            "without a configured name the session announces the fallback"
         );
     }
 }

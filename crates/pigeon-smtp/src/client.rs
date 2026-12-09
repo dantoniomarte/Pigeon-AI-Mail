@@ -52,6 +52,10 @@ use crate::server::Reply;
 /// default (unset) does.
 pub const SMTP_OUT_ADDR_ENV: &str = "PIGEON_SMTP_OUT_ADDR";
 
+/// The operator's FQDN, announced by the inbound banner, the `Received:` header
+/// and the outbound `EHLO` greeting (issue #84).
+pub const SMTP_HOSTNAME_ENV: &str = "PIGEON_SMTP_HOSTNAME";
+
 /// How long a single command may take before the attempt is abandoned.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
 
@@ -212,12 +216,24 @@ impl Default for DeliveryConfig {
 
 impl DeliveryConfig {
     /// Build from the process environment: `PIGEON_SMTP_OUT_ADDR` selects a
-    /// smarthost. An unusable value is a startup error, not a silent default.
+    /// smarthost, and `PIGEON_SMTP_HOSTNAME` — the same FQDN the inbound banner
+    /// already uses — becomes the outbound `EHLO` argument. An unusable value is
+    /// a startup error, not a silent default.
     pub fn from_env(starttls: StartTlsMode) -> Result<Self> {
         let mut config = Self {
             starttls,
             ..Self::default()
         };
+        let hostname = std::env::var(SMTP_HOSTNAME_ENV);
+        config.ehlo_name = Self::ehlo_name_from(match &hostname {
+            Ok(value) => Some(value.as_str()),
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(SmtpError::Config(format!(
+                    "{SMTP_HOSTNAME_ENV} is not valid Unicode"
+                )))
+            }
+            Err(_) => None,
+        })?;
         match std::env::var(SMTP_OUT_ADDR_ENV) {
             Ok(raw) if raw.trim().is_empty() => {}
             Ok(raw) => config.relay = Some(parse_host_port(raw.trim())?),
@@ -229,6 +245,17 @@ impl DeliveryConfig {
             }
         }
         Ok(config)
+    }
+
+    /// Resolve the `EHLO` name from the raw value: blank or unset keeps the literal with a startup warn (R2); real values pass the inbound sanitizer (R3).
+    fn ehlo_name_from(hostname: Option<&str>) -> Result<String> {
+        match hostname.map(str::trim) {
+            Some("") | None => {
+                tracing::warn!("{SMTP_HOSTNAME_ENV} is not set or empty: outbound sessions announce \"{DEFAULT_EHLO_NAME}\", which receivers enforcing RFC 2821 §4.1.1.1 reject before RCPT");
+                Ok(DEFAULT_EHLO_NAME.to_string())
+            }
+            Some(name) => Ok(crate::server::sanitize_helo(name)),
+        }
     }
 
     /// Relay every message through `host:port`.
@@ -1242,5 +1269,51 @@ mod tests {
         assert_eq!(config.starttls, StartTlsMode::Required);
         assert_eq!(config.ehlo_name, DEFAULT_EHLO_NAME);
         assert!(config.relay.is_none());
+    }
+
+    /// Issue #84: drives the pure `EHLO`-name seam; no test mutates the process-
+    /// global environment, so the suite stays deterministic (review R3 finding).
+    /// The boundary cases below pin the review advisories: interior control
+    /// characters (R1-002), a post-sanitize empty result being impossible
+    /// (R1-001/R4-002), and the punctuation-only class announced verbatim
+    /// (R3-sanitized-empty-coverage).
+    #[test]
+    fn hostname_env_drives_the_outbound_ehlo_name() {
+        let cases = [
+            (Some("mail.example.com"), "mail.example.com"),
+            (Some("  mail.example.com\r\n"), "mail.example.com"),
+            (Some(""), DEFAULT_EHLO_NAME),
+            (None, DEFAULT_EHLO_NAME),
+        ];
+        for (value, expected) in cases {
+            assert_eq!(
+                DeliveryConfig::ehlo_name_from(value).expect("config"),
+                expected
+            );
+        }
+
+        // An interior CRLF would carry an SMTP command boundary onto the wire.
+        let sanitized = DeliveryConfig::ehlo_name_from(Some("mail.example.com\r\nX-Injected: 1"))
+            .expect("config");
+        assert!(
+            !sanitized.chars().any(char::is_control),
+            "the EHLO argument must be free of control characters"
+        );
+
+        // The sanitizer cannot reduce a value to an empty greeting: a control-
+        // character-only input (non-whitespace, so trim keeps it) reaches the
+        // sanitizer, which maps the emptied result to the "unknown" fallback —
+        // never an empty EHLO argument.
+        assert_eq!(
+            DeliveryConfig::ehlo_name_from(Some("\x07")).expect("config"),
+            "unknown"
+        );
+
+        // Punctuation-only values are announced verbatim — the sanitizer filters
+        // control bytes only; pinning it keeps that a deliberate choice.
+        assert_eq!(
+            DeliveryConfig::ehlo_name_from(Some("!!!")).expect("config"),
+            "!!!"
+        );
     }
 }

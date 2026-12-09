@@ -38,8 +38,13 @@
 //!
 //! # Environment this binary adds on top of [`pigeon_core::Config`]
 //!
-//! * `PIGEON_SMTP_HOSTNAME` — name used in the SMTP banner and `Received:`
-//!   header (default `pigeon.local`).
+//! * `PIGEON_SMTP_HOSTNAME` — name announced in the inbound SMTP banner and the
+//!   `Received:` header (default `pigeon.local`), and in the outbound `EHLO`
+//!   greeting when set; unset, the outbound session falls back to the literal
+//!   `pigeon-mail`. The outbound value is what receivers enforce under RFC 2821
+//!   §4.1.1.1: set it to the deployment's fully-qualified domain name, or strict
+//!   receivers (Postfix-class) reject every message with `504`/`550` before
+//!   `RCPT TO`.
 //! * `PIGEON_SMTP_OUT_ADDR` — smarthost `host:port` every outbound message is
 //!   relayed through; unset means direct-to-MX delivery.
 //! * `PIGEON_SMTP_TEST_MX_PORT` — pins every MX connection to one port (loopback
