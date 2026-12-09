@@ -4918,13 +4918,19 @@ impl SmtpClient {
     }
 
     /// Run `EHLO`/`MAIL`/`RCPT`/`DATA` and return the reply to the message data.
+    ///
+    /// For a recipient this deployment resolves — an ordinary mailbox, a sender
+    /// alias, or a catch-all `route`/`discard` domain — `RCPT` answers `250`
+    /// before `DATA`, because locality is decided at `RCPT` time (issue #112). A
+    /// recipient nobody hosts is refused right there, so that case drives the
+    /// commands itself instead of calling this helper.
     async fn deliver(&mut self, from: &str, to: &str, body: &str) -> (u16, String) {
         assert_eq!(self.command("EHLO test.local").await.0, 250);
         assert_eq!(self.command(&format!("MAIL FROM:<{from}>")).await.0, 250);
-        let (rcpt_code, _) = self.command(&format!("RCPT TO:<{to}>")).await;
+        let (rcpt_code, rcpt_text) = self.command(&format!("RCPT TO:<{to}>")).await;
         assert_eq!(
             rcpt_code, 250,
-            "RCPT is accepted; resolution happens at DATA"
+            "RCPT is accepted for a hosted recipient before DATA (issue #112): {rcpt_text}"
         );
         assert_eq!(self.command("DATA").await.0, 354);
         use tokio::io::AsyncWriteExt;
@@ -5075,17 +5081,32 @@ async fn catchall_route_copies_the_mail_to_every_assignee() {
         );
     }
 
-    // A recipient of a domain without a rule still gets the ordinary 550.
+    // A recipient of a domain without a rule is refused at `RCPT` time, so the
+    // body is never uploaded (issue #112). The refusal moved earlier; the
+    // outcome is the same ordinary 550.
     let mut client = SmtpClient::connect(address).await;
-    let (code, _) = client
-        .deliver(
-            "dana@example.org",
-            "nobody@unmanaged.example",
-            "Subject: nope\r\n\r\nbody",
-        )
-        .await;
-    assert_eq!(code, 550, "an unmanaged domain is still refused");
+    assert_eq!(client.command("EHLO test.local").await.0, 250);
+    assert_eq!(client.command("MAIL FROM:<dana@example.org>").await.0, 250);
+    let (code, text) = client.command("RCPT TO:<nobody@unmanaged.example>").await;
+    assert_eq!(code, 550, "an unmanaged domain is refused at RCPT: {text}");
+    assert!(text.contains("5.1.1"), "{text}");
+    // No accepted recipient: `DATA` is a sequence error, never a data phase.
+    assert_eq!(client.command("DATA").await.0, 503);
     let _ = stop.send(());
+
+    // And it stored nothing: the only copies are the two catch-all ones above.
+    for account_id in [app.account_id, second_id] {
+        let rows = app
+            .state
+            .store
+            .list_folder(account_id, pigeon_core::MessageFolder::Inbox, 10, 0)
+            .expect("inbox");
+        assert_eq!(
+            rows.len(),
+            1,
+            "a refused recipient stores nothing for account {account_id}: {rows:?}"
+        );
+    }
 }
 
 #[tokio::test]
@@ -5119,7 +5140,8 @@ async fn catchall_discard_accepts_and_stores_nothing() {
         "a discarded message is not stored anywhere"
     );
 
-    // Removing the rule restores the 550 for the same address.
+    // Removing the rule makes the same address a 550 again (answered at RCPT,
+    // before any body is uploaded: issue #112).
     let deleted = app
         .delete("/v1/catchall/example.com", Some(&app.full_key))
         .await;

@@ -143,6 +143,18 @@ fn resolve_local_with_caches(
     }
 }
 
+/// Whether the deployment accepts `RCPT TO` for a recipient that resolved this
+/// way, which is the question the inbound server must answer *before* `DATA`
+/// (issue #112).
+///
+/// Every outcome except [`LocalResolution::NotLocal`] is a "yes". A catch-all
+/// `discard` rule and an all-paused `route` are accepted **and dropped**: that is
+/// the anti-enumeration answer, because a sender that can tell a refused address
+/// from an accepted one can map the deployment's mailboxes.
+pub(crate) fn accepts_recipient(resolution: &LocalResolution) -> bool {
+    !matches!(resolution, LocalResolution::NotLocal)
+}
+
 /// One sealed copy to write: who receives it, and under which shared-address
 /// marker. `via` is the event fragment the mailbox owner reads to tell "own
 /// address" (empty) from "shared alias" (` via=alias`) and from "catch-all

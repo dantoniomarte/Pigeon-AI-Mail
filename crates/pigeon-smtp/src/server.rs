@@ -11,7 +11,8 @@
 //!
 //! ```text
 //! CONNECT  -> 220 banner
-//! EHLO/HELO -> 250 (capabilities)          MAIL -> 250 -> RCPT -> 250 (xN)
+//! EHLO/HELO -> 250 (capabilities)          MAIL -> 250
+//! RCPT -> resolve locality -> 250 | 550    (xN, before any message data)
 //! DATA -> 354 -> raw lines -> "." -> 250   QUIT -> 221
 //! ```
 //!
@@ -20,7 +21,7 @@
 //! | limit | value | reply when exceeded |
 //! |---|---|---|
 //! | message size | [`MAX_MESSAGE_SIZE`] (35 MiB) | `552` |
-//! | recipients | [`MAX_RECIPIENTS`] (50) | `452` |
+//! | accepted recipients/transaction | [`MAX_RECIPIENTS`] (50) | `452` |
 //! | line length | [`MAX_LINE_LEN`] (1000 bytes) | `500` |
 //! | commands/connection | [`MAX_COMMANDS`] (1000) | `421` + close |
 //! | idle/command timeout | [`CONNECTION_TIMEOUT`] (5 min) | `421` + close |
@@ -28,7 +29,8 @@
 //! # Storage
 //!
 //! A complete message is sealed per owning account before it reaches
-//! `store` (ADR 0003). A recipient is resolved in four steps:
+//! `store` (ADR 0003). A recipient is resolved in four steps, at `RCPT TO`
+//! time as well as at ingest (issue #112):
 //!
 //! 1. **Exact match** — `ApiDb::account_id_by_email`, the ordinary mailbox.
 //! 2. **Sender alias** — an address in `store`'s `sender_aliases` that owns no
@@ -49,6 +51,27 @@
 //! and stores nothing, exactly like `discard`: the rule says "this domain takes
 //! catch-all mail", so bouncing it because everybody is on holiday would turn a
 //! configuration choice into a delivery failure.
+//!
+//! # When a recipient is refused (issue #112)
+//!
+//! [`Session::handle_line`] cannot reach the store, so `RCPT TO` returns
+//! [`Action::ResolveRcpt`]: the connection loop resolves the recipient with the
+//! same [`crate::local::resolve_all_local`] the ingest step uses and answers
+//! before a single body byte is read.
+//!
+//! * resolved locally (mailbox, alias, catch-all `route`) → `250`, recipient
+//!   recorded for `DATA`;
+//! * catch-all `discard`, or a `route` with every assignee paused → `250` and
+//!   nothing stored, because the sender must not learn which addresses exist;
+//! * [`crate::local::LocalResolution::NotLocal`] → `550 5.1.1`, so a mixed
+//!   transaction refuses exactly the remote recipients and the sending MTA can
+//!   bounce them instead of believing they were delivered;
+//! * a store/DB failure → `451 4.3.0`, so an outage is never remembered as a
+//!   permanent "no such mailbox".
+//!
+//! Because a refused recipient is never recorded, `DATA` after a transaction
+//! whose every recipient was refused is a plain `503`: the 35 MiB body is never
+//! uploaded for a message that cannot be stored.
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -258,6 +281,11 @@ pub(crate) enum Action {
     /// the stream, and reset the session state (RFC 3207 §4). Only returned
     /// when a TLS acceptor is configured (issue #118).
     StartTls,
+    /// `RCPT TO` parsed and sequence-checked: resolve locality against the
+    /// store, then answer. The session cannot do it itself — it is deliberately
+    /// free of I/O — so the connection loop resolves the recipient and calls
+    /// [`Session::accept_recipient`] when it is accepted (issue #112).
+    ResolveRcpt(EmailAddress),
     /// Send the reply and close the connection.
     Close(Reply),
 }
@@ -356,7 +384,12 @@ impl Session {
         if argument.is_empty() {
             return Action::Reply(Reply::new(501, "5.5.4 HELO/EHLO requires a domain"));
         }
-        self.helo = Some(sanitize_helo(argument));
+        // The reply echoes the *sanitized* argument, never the raw one
+        // (issue #111): bytes the parser cannot strip (0x01, 0x7F, any other
+        // non-whitespace control character) must not reach the socket, or a
+        // strict client or a log parser can be desynchronized.
+        let helo = sanitize_helo(argument);
+        self.helo = Some(helo.clone());
         self.esmtp = esmtp;
         // A repeated EHLO starts a new session (RFC 5321 §4.1.4).
         self.reset_envelope();
@@ -364,13 +397,13 @@ impl Session {
         if !esmtp {
             return Action::Reply(Reply::new(
                 250,
-                format!("{} Hello {}", self.config.hostname, argument),
+                format!("{} Hello {}", self.config.hostname, helo),
             ));
         }
 
         let hostname = &self.config.hostname;
         let mut capabilities = vec![
-            format!("{hostname} Hello {}", argument),
+            format!("{hostname} Hello {helo}"),
             format!("SIZE {}", self.config.max_message_size),
             "8BITMIME".to_string(),
         ];
@@ -426,8 +459,21 @@ impl Session {
                 ),
             ));
         }
+        // Locality is decided before the reply, not after `DATA` (issue #112):
+        // the loop resolves the recipient and only records the ones that will
+        // actually receive a copy.
+        Action::ResolveRcpt(recipient)
+    }
+
+    /// Record a recipient the connection loop resolved as hosted here (or as a
+    /// configured catch-all accept) and answer `250` (issue #112).
+    ///
+    /// Only recorded recipients reach [`Session::data`] and the envelope, so a
+    /// transaction whose every recipient was refused never opens the data
+    /// phase.
+    fn accept_recipient(&mut self, recipient: EmailAddress) -> Reply {
         self.recipients.push(recipient);
-        Action::Reply(Reply::new(250, "2.1.5 Ok"))
+        Reply::new(250, "2.1.5 Ok")
     }
 
     fn data(&mut self) -> Action {
@@ -770,6 +816,12 @@ impl InboundSmtpServer {
                         }
                     }
                 }
+                Action::ResolveRcpt(recipient) => {
+                    let reply = self.resolve_recipient(recipient, &mut session).await;
+                    if !write(&mut write_half, &reply).await {
+                        break;
+                    }
+                }
                 Action::StartData => {
                     if !write(
                         &mut write_half,
@@ -811,6 +863,66 @@ impl InboundSmtpServer {
         }
 
         tracing::debug!(%peer, commands = session.commands, "inbound smtp session closed");
+    }
+
+    /// Answer one `RCPT TO` by resolving the recipient now (issue #112).
+    ///
+    /// Runs the same resolver ingest uses (`resolve_all_local`: mailbox, sender
+    /// alias, catch-all rule) on the blocking pool, because every step is
+    /// `rusqlite`. The three answers are the protocol-level ones:
+    ///
+    /// * accepted (including the catch-all accept-and-drop cases) → `250`;
+    /// * not hosted here → `550 5.1.1`, before a single body byte is read;
+    /// * a store/DB failure → `451 4.3.0`: a transient outage must never be
+    ///   remembered by the sender as a permanent "no such mailbox".
+    async fn resolve_recipient(&self, recipient: EmailAddress, session: &mut Session) -> Reply {
+        let store = Arc::clone(&self.store);
+        let db = Arc::clone(&self.db);
+        let catchall = Arc::clone(&self.catchall);
+        let probe = recipient.clone();
+        let outcome = tokio::task::spawn_blocking(move || {
+            crate::local::resolve_all_local(
+                &store,
+                &db,
+                catchall.as_ref(),
+                std::slice::from_ref(&probe),
+            )
+        })
+        .await;
+
+        let resolution = match outcome {
+            Ok(Ok(mut resolutions)) => match resolutions.pop() {
+                Some((_, resolution)) => resolution,
+                // Unreachable: one recipient in, one resolution out.
+                None => crate::local::LocalResolution::NotLocal,
+            },
+            Ok(Err(error)) => {
+                tracing::warn!(
+                    recipient = %recipient,
+                    %error,
+                    "inbound recipient could not be resolved; deferring"
+                );
+                return Reply::new(451, "4.3.0 temporary failure, try again later");
+            }
+            Err(error) => {
+                tracing::error!(
+                    recipient = %recipient,
+                    %error,
+                    "inbound recipient resolution task failed"
+                );
+                return Reply::new(451, "4.3.0 temporary failure, try again later");
+            }
+        };
+
+        if crate::local::accepts_recipient(&resolution) {
+            session.accept_recipient(recipient)
+        } else {
+            tracing::info!(
+                recipient = %recipient,
+                "inbound recipient has no local account; refused at RCPT"
+            );
+            Reply::new(550, "5.1.1 no such mailbox here")
+        }
     }
 
     /// Seal and store one received message for every local recipient account.
@@ -874,10 +986,12 @@ fn ingest_message(
     // Recipient → (account, delivery marker), resolved in the documented order
     // (exact mailbox, then sender alias, then the domain's catch-all rule) by
     // the resolver this server shares with the delivery worker (issue #100).
-    // Recipients nobody resolves are not local: they are logged and dropped
-    // rather than bounced (v0.1 has no outbound bounce generator); if nobody
-    // was stored and nobody was deliberately discarded, the whole message is
-    // refused with 550.
+    // `RCPT TO` already refused every non-local recipient (issue #112), so the
+    // envelope holds only recipients that resolve — plus a race window, where a
+    // mailbox disappears between RCPT and DATA. A recipient that resolves
+    // nowhere is still logged and dropped rather than bounced (v0.1 has no
+    // outbound bounce generator); if nobody was stored and nobody was
+    // deliberately discarded, the whole message is refused with 550.
     let mut copies: Vec<crate::local::LocalCopy> = Vec::new();
     let mut discarded = 0usize;
     let resolutions =
@@ -1521,6 +1635,9 @@ mod tests {
             Action::Reply(reply) | Action::Close(reply) => reply.encode(),
             Action::StartData => "354 start".to_string(),
             Action::StartTls => "220 starttls".to_string(),
+            Action::ResolveRcpt(recipient) => {
+                panic!("RCPT {recipient} is answered by the connection loop, not the session")
+            }
         }
     }
 
@@ -1529,6 +1646,17 @@ mod tests {
             Action::Reply(reply) | Action::Close(reply) => reply.code,
             Action::StartData => 354,
             Action::StartTls => 220,
+            Action::ResolveRcpt(recipient) => {
+                panic!("RCPT {recipient} is answered by the connection loop, not the session")
+            }
+        }
+    }
+
+    /// The recipient a `ResolveRcpt` action asks the loop to resolve.
+    fn pending_recipient(action: Action) -> EmailAddress {
+        match action {
+            Action::ResolveRcpt(recipient) => recipient,
+            other => panic!("expected ResolveRcpt, got {other:?}"),
         }
     }
 
@@ -1594,10 +1722,11 @@ mod tests {
             code(&session.handle_line("MAIL FROM:<dana@example.org>")),
             250
         );
-        assert_eq!(
-            code(&session.handle_line("RCPT TO:<carol@example.com>")),
-            250
-        );
+        // `RCPT` is parsed and sequence-checked here, but the reply is decided
+        // by the loop, which owns the store (issue #112).
+        let recipient = pending_recipient(session.handle_line("RCPT TO:<carol@example.com>"));
+        assert_eq!(recipient.to_string(), "carol@example.com");
+        assert_eq!(session.accept_recipient(recipient).code, 250);
         assert_eq!(
             session.handle_line("DATA"),
             Action::StartData,
@@ -1651,8 +1780,11 @@ mod tests {
             code(&session.handle_line("MAIL FROM:<dana@example.org>")),
             250
         );
-        assert_eq!(code(&session.handle_line("RCPT TO:<a@example.com>")), 250);
-        assert_eq!(code(&session.handle_line("RCPT TO:<b@example.com>")), 250);
+        for local in ["a", "b"] {
+            let recipient =
+                pending_recipient(session.handle_line(&format!("RCPT TO:<{local}@example.com>")));
+            assert_eq!(session.accept_recipient(recipient).code, 250);
+        }
         let action = session.handle_line("RCPT TO:<c@example.com>");
         assert_eq!(code(&action), 452);
         assert!(reply_text(&action).contains("too many recipients"));
@@ -1694,7 +1826,9 @@ mod tests {
     fn rset_and_ehlo_clear_the_envelope() {
         let mut session = session();
         session.handle_line("MAIL FROM:<dana@example.org>");
-        session.handle_line("RCPT TO:<carol@example.com>");
+        let recipient = pending_recipient(session.handle_line("RCPT TO:<carol@example.com>"));
+        session.accept_recipient(recipient);
+        assert_eq!(session.recipients.len(), 1, "the recipient was recorded");
         assert_eq!(code(&session.handle_line("RSET")), 250);
         assert!(session.mail_from.is_none());
         assert!(session.recipients.is_empty());

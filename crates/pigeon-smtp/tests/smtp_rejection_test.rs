@@ -86,7 +86,11 @@ async fn a_declared_oversize_message_is_refused_before_the_data_phase() {
 #[tokio::test]
 async fn too_many_recipients_is_refused_with_452() {
     let env = TestEnv::new();
-    env.account("carol@example.com");
+    // Three hosted mailboxes: a recipient counts toward the limit only once it
+    // resolves locally (issue #112), so the under-limit RCPTs must be real ones.
+    for local in ["first", "second", "third"] {
+        env.account(&format!("{local}@example.com"));
+    }
     let server = server_with(
         &env,
         ServerConfig {
@@ -100,12 +104,12 @@ async fn too_many_recipients_is_refused_with_452() {
     assert_eq!(client.read_reply().await.0, 220);
     assert_eq!(client.ehlo("sender.example").await.0, 250);
     assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
-    for index in 0..3 {
-        let (code, _) = client
-            .send(&format!("RCPT TO:<carol+{index}@example.com>"))
-            .await;
-        assert_eq!(code, 250, "recipient {index} is within the limit");
+    for local in ["first", "second", "third"] {
+        let (code, text) = client.send(&format!("RCPT TO:<{local}@example.com>")).await;
+        assert_eq!(code, 250, "recipient {local} is within the limit: {text}");
     }
+    // The limit is checked before the address is resolved: a fourth recipient is
+    // a 452 whether or not anybody hosts it.
     let (code, text) = client.send("RCPT TO:<one-too-many@example.com>").await;
     assert_eq!(code, 452, "{text}");
     assert!(text.contains("too many recipients"), "{text}");
@@ -116,6 +120,9 @@ async fn too_many_recipients_is_refused_with_452() {
 #[tokio::test]
 async fn out_of_sequence_commands_are_refused_with_503() {
     let env = TestEnv::new();
+    // A hosted mailbox, so the accepted `RCPT` below is a sequencing assertion
+    // and not a 550 about locality (issue #112).
+    env.account("carol@example.com");
     let server = server_with(&env, ServerConfig::default());
     let (address, stop) = start_inbound(server).await;
 

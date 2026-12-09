@@ -63,10 +63,16 @@ by MX, connected over opportunistic STARTTLS, the MIME handed over, and
 per-domain verdicts recorded so a retry only targets outstanding domains.
 
 **Receive**: a remote MX connects to `:25` → ESMTP dialog (size and rate
-limits, no open relay) → parse MIME → evaluate SPF/DKIM/DMARC → seal the body at
-rest → resolve recipients via the shared `resolve_all_local` (mailbox, sender
-alias, catch-all rule) → store through `store_local_copies` → `email.received`
-event, which the same funnel hands to the webhook dispatcher (see below).
+limits, no open relay) → every `RCPT TO` is resolved through the shared
+`resolve_all_local` (mailbox, sender alias, catch-all rule) **before** `DATA`:
+a recipient this deployment does not host is refused with `550 5.1.1` (a store
+failure answers `451` so the sender retries, and a catch-all `discard` rule or
+an all-paused `route` still answers `250` so the sender cannot enumerate
+mailboxes) → `DATA` → parse MIME → evaluate SPF/DKIM/DMARC → seal the body at
+rest → store through `store_local_copies` → `email.received` event, which the
+same funnel hands to the webhook dispatcher (see below). The HELO/EHLO reply and
+the `Received:` trace header echo the **sanitized** argument only, so a client
+cannot put control bytes on the wire or into a stored header.
 
 **Notify (webhooks)**: both funnels — the delivery worker's `record_event` and
 `store_local_copies`'s `email.received` — call `WebhookEmitter::emit`, which is
