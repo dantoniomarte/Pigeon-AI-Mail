@@ -2185,6 +2185,7 @@ mod tests {
                 starttls: pigeon_core::StartTlsMode::Opportunistic,
                 timeout: Duration::from_secs(5),
                 relay: Some(("127.0.0.1".to_string(), mx.port)),
+                ..crate::DeliveryConfig::default()
             },
         );
         let deadline = std::time::Instant::now() + Duration::from_secs(5);

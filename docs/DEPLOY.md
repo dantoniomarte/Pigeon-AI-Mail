@@ -193,6 +193,33 @@ reverse proxy (Caddy, nginx) obtains the certificate, sync it to the
 pigeon directory with a cron job that compares the hash and restarts the
 container when it changes — the binary reads the certificate at startup.
 
+### Outbound TLS (verified by default)
+
+The outbound client verifies the MX certificate chain against the Mozilla
+roots compiled into the binary, and checks the hostname it dialled. There is
+nothing to mount or configure: the image ships no CA bundle (`SSL_CERT_FILE`
+is not consulted), because the trust anchors are part of the binary.
+
+A peer that advertises `STARTTLS` and then refuses the upgrade is treated as
+a transient failure: the delivery is deferred so the queue retries later or
+the next MX is tried. It is **never** sent in clear text. Plaintext only
+happens when the peer never advertised `STARTTLS` and
+`PIGEON_SMTP_OUT_STARTTLS=opportunistic` (the explicit default is
+`required`, which fails such a delivery instead).
+
+For a peer whose certificate cannot validate (an isolated test MX, not a
+production relay), the accept-any verifier is available behind an explicit
+switch:
+
+```sh
+  -e PIGEON_SMTP_OUT_TLS=insecure \
+```
+
+It logs a startup warning and must not be used on a deployment that carries
+real mail: an on-path attacker can read and rewrite every message. Any value
+other than `verify` (the default) or `insecure` is a startup error, never a
+silent fallback.
+
 ### DMARC enforcement (optional, default off)
 
 Inbound authentication (SPF, DKIM, DMARC) always **evaluates and records** the

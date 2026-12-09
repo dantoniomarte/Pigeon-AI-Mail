@@ -108,8 +108,12 @@ Pigeon applies three independent layers, documented in
    the capability is advertised in EHLO and the session upgrades on the
    command (issue #118). Without a certificate the server stays plaintext
    and does **not** advertise STARTTLS (the #99 honesty rule: never
-   advertise what you cannot present). Outbound opportunistic STARTTLS
-   (peer certificate validation is planned).
+   advertise what you cannot present). Outbound, the client upgrades with
+   STARTTLS whenever the peer advertises it and verifies the MX certificate
+   chain against the Mozilla roots compiled into the binary, plus the
+   hostname it dialled. A peer that advertises STARTTLS and then refuses it
+   defers the delivery instead of falling back to plaintext;
+   `PIGEON_SMTP_OUT_TLS=insecure` is the explicit, warned escape hatch.
 3. **End-to-end OpenPGP** (layer 3): when every recipient publishes a key
    (WKD), the body part is sealed so only the keys can open it.
 

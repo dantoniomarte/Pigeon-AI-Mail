@@ -18,20 +18,26 @@
 //! * `4xx` → [`DeliveryStatus::Deferred`] (retry, the queue backs off),
 //! * `5xx` → [`DeliveryStatus::Bounced`] (permanent, do not retry).
 //!
-//! # TLS posture (v0.1, documented honestly)
+//! # TLS posture
 //!
-//! `STARTTLS` is used whenever the peer advertises it, and the client verifies
-//! that a TLS handshake completed — but **not** the certificate chain. Chain
-//! verification, hostname checks and pinning are v0.2 (there is no CA store in
-//! the image yet). [`pigeon_core::StartTlsMode`] still decides what happens when
-//! the peer does *not* offer TLS: `required` fails the delivery, `opportunistic`
-//! sends in clear text.
+//! `STARTTLS` is used whenever the peer advertises it, and the default verifier
+//! checks the peer's certificate chain against the Mozilla roots compiled into
+//! the binary (`webpki-roots`) and the hostname of the exchanger that was
+//! dialled. A peer that advertises `STARTTLS` and then refuses the upgrade is a
+//! transient failure — never a plaintext downgrade (RFC 3207 §4 / RFC 7435):
+//! `required` reports the delivery as failed and `opportunistic` defers it so
+//! the queue retries or the next MX is tried. `PIGEON_SMTP_OUT_TLS=insecure`
+//! swaps in the accept-any verifier (one warning at startup) for a peer whose
+//! certificate cannot validate. [`pigeon_core::StartTlsMode`] still decides what
+//! happens when the peer does *not* offer TLS: `required` fails the delivery,
+//! `opportunistic` sends in clear text.
 
 use std::io;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use pigeon_core::config::OutboundTlsVerification;
 use pigeon_core::{EmailAddress, StartTlsMode};
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::pki_types::{CertificateDer, ServerName, UnixTime};
@@ -55,6 +61,12 @@ pub const SMTP_OUT_ADDR_ENV: &str = "PIGEON_SMTP_OUT_ADDR";
 /// The operator's FQDN, announced by the inbound banner, the `Received:` header
 /// and the outbound `EHLO` greeting (issue #84).
 pub const SMTP_HOSTNAME_ENV: &str = "PIGEON_SMTP_HOSTNAME";
+
+/// Outbound peer-certificate policy: `verify` (default) or `insecure`.
+///
+/// [`DeliveryConfig::from_env`] parses it and logs one warning when `insecure`
+/// is active. `verify` is the only mode that authenticates the MX.
+pub const SMTP_OUT_TLS_ENV: &str = "PIGEON_SMTP_OUT_TLS";
 
 /// How long a single command may take before the attempt is abandoned.
 pub const DEFAULT_COMMAND_TIMEOUT: Duration = Duration::from_secs(120);
@@ -195,6 +207,8 @@ pub struct DeliveryGroup {
 pub struct DeliveryConfig {
     /// What to do when the peer does not offer `STARTTLS`.
     pub starttls: StartTlsMode,
+    /// How the peer's certificate is authenticated (`PIGEON_SMTP_OUT_TLS`).
+    pub tls_verification: OutboundTlsVerification,
     /// `EHLO` argument.
     pub ehlo_name: String,
     /// Per-command budget.
@@ -207,6 +221,7 @@ impl Default for DeliveryConfig {
     fn default() -> Self {
         Self {
             starttls: StartTlsMode::Required,
+            tls_verification: OutboundTlsVerification::Verify,
             ehlo_name: DEFAULT_EHLO_NAME.to_string(),
             timeout: DEFAULT_COMMAND_TIMEOUT,
             relay: None,
@@ -216,9 +231,10 @@ impl Default for DeliveryConfig {
 
 impl DeliveryConfig {
     /// Build from the process environment: `PIGEON_SMTP_OUT_ADDR` selects a
-    /// smarthost, and `PIGEON_SMTP_HOSTNAME` — the same FQDN the inbound banner
-    /// already uses — becomes the outbound `EHLO` argument. An unusable value is
-    /// a startup error, not a silent default.
+    /// smarthost, `PIGEON_SMTP_OUT_TLS` selects the certificate policy, and
+    /// `PIGEON_SMTP_HOSTNAME` — the same FQDN the inbound banner already uses —
+    /// becomes the outbound `EHLO` argument. An unusable value is a startup
+    /// error, not a silent default.
     pub fn from_env(starttls: StartTlsMode) -> Result<Self> {
         let mut config = Self {
             starttls,
@@ -243,6 +259,22 @@ impl DeliveryConfig {
                     "{SMTP_OUT_ADDR_ENV} is not valid Unicode"
                 )))
             }
+        }
+        match std::env::var(SMTP_OUT_TLS_ENV) {
+            // An exported-but-empty variable is unset, matching the core config.
+            Ok(raw) if raw.trim().is_empty() => {}
+            Ok(raw) => config.tls_verification = OutboundTlsVerification::parse(&raw)?,
+            Err(std::env::VarError::NotPresent) => {}
+            Err(std::env::VarError::NotUnicode(_)) => {
+                return Err(SmtpError::Config(format!(
+                    "{SMTP_OUT_TLS_ENV} is not valid Unicode"
+                )))
+            }
+        }
+        if config.tls_verification == OutboundTlsVerification::Insecure {
+            tracing::warn!(
+                "{SMTP_OUT_TLS_ENV}=insecure: outbound SMTP accepts any server certificate; an on-path attacker can read and rewrite every message"
+            );
         }
         Ok(config)
     }
@@ -544,57 +576,17 @@ impl OutboundSmtpClient {
 
         let mut wire = if ehlo.has_capability("STARTTLS") {
             let starttls = wire.command("STARTTLS").await?;
-            // 220 means "go ahead"; anything else leaves the session unusable for
-            // TLS, and `required` must then fail the delivery.
+            // 220 means "go ahead". A peer that advertised STARTTLS and then
+            // refused it is a downgrade attempt (RFC 3207 §4 / RFC 7435): the
+            // message must never continue in plaintext. `required` fails the
+            // delivery; `opportunistic` defers it so the queue retries or the
+            // next exchanger is tried.
             if starttls.code != 220 {
-                // Opportunistic mode falls through to plaintext when the peer
-                // advertised STARTTLS but then refused the upgrade (e.g. 454 no
-                // cert); required mode fails the delivery.
-                if self.config.starttls == StartTlsMode::Required {
-                    return Ok(self.starttls_missing(host, starttls.code, &starttls.text()));
-                }
-                tracing::debug!(
-                    mx = %host,
-                    code = starttls.code,
-                    "STARTTLS advertised but refused; continuing in plaintext (opportunistic)"
-                );
-                // The session is still usable: the server rejected the upgrade
-                // but expects the dialogue to continue (RFC 5321 §4.2.4).
-                let mail = wire.command(&format!("MAIL FROM:<{from}>")).await?;
-                if mail.code / 100 != 2 {
-                    let status = DeliveryStatus::from_code(mail.code);
-                    let _ = wire.command("QUIT").await;
-                    return Ok(DeliveryResult::new(status, host, mail.code, mail.text()));
-                }
-                for recipient in recipients {
-                    let reply = wire.command(&format!("RCPT TO:<{recipient}>")).await?;
-                    if reply.code / 100 != 2 {
-                        let status = DeliveryStatus::from_code(reply.code);
-                        let _ = wire.command("QUIT").await;
-                        return Ok(DeliveryResult::new(
-                            status,
-                            host,
-                            reply.code,
-                            format!("{recipient}: {}", reply.text()),
-                        ));
-                    }
-                }
-                let data = wire.command("DATA").await?;
-                if data.code != 354 {
-                    let status = DeliveryStatus::from_code(data.code);
-                    let _ = wire.command("QUIT").await;
-                    return Ok(DeliveryResult::new(status, host, data.code, data.text()));
-                }
-                wire.write_block(&dot_stuff(mime)).await?;
-                let accepted = wire.read_reply().await?;
-                let status = DeliveryStatus::from_code(accepted.code);
-                let _ = wire.command("QUIT").await;
-                return Ok(DeliveryResult::new(
-                    status,
-                    host,
-                    accepted.code,
-                    accepted.text(),
-                ));
+                return Ok(if self.config.starttls == StartTlsMode::Required {
+                    self.starttls_missing(host, starttls.code, &starttls.text())
+                } else {
+                    self.starttls_refused(host, starttls.code, &starttls.text())
+                });
             }
             let stream = wire.into_stream();
             // The handshake had no timeout of its own; the attempt budget is what
@@ -609,7 +601,7 @@ impl OutboundSmtpClient {
             let budget_capped = handshake_left < self.config.timeout;
             let tls = tokio::time::timeout(
                 handshake_left.min(self.config.timeout),
-                upgrade(stream, host),
+                upgrade(stream, host, self.config.tls_verification),
             )
             .await
             .map_err(|_| {
@@ -700,6 +692,19 @@ impl OutboundSmtpClient {
         Ok(self
             .remaining_budget(deadline, &format!("talking to {host}"))?
             .min(self.config.timeout))
+    }
+
+    /// The transient verdict for a peer that advertised `STARTTLS` and then
+    /// refused it. `opportunistic` mode retries instead of downgrading.
+    fn starttls_refused(&self, host: &str, code: u16, text: &str) -> DeliveryResult {
+        DeliveryResult::new(
+            DeliveryStatus::Deferred,
+            host,
+            code,
+            format!(
+                "STARTTLS was advertised but refused: {text} (opportunistic mode does not fall back to plaintext)"
+            ),
+        )
     }
 
     fn starttls_missing(&self, host: &str, code: u16, text: &str) -> DeliveryResult {
@@ -1071,12 +1076,13 @@ pub(crate) fn dot_stuff(mime: &[u8]) -> Vec<u8> {
     out
 }
 
-/// Upgrade `stream` to TLS for `host`.
-///
-/// The handshake is real — a peer that cannot complete it fails the delivery —
-/// but the certificate is accepted unconditionally: `AcceptAnyServerCert`
-/// documents the v0.1 gap instead of disguising it.
-async fn upgrade(stream: Stream, host: &str) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
+/// Upgrade `stream` to TLS for `host`, verifying the peer according to
+/// `verification` (`verify` by default; `insecure` only when explicitly set).
+async fn upgrade(
+    stream: Stream,
+    host: &str,
+    verification: OutboundTlsVerification,
+) -> Result<tokio_rustls::client::TlsStream<TcpStream>> {
     let Stream::Plain(tcp) = stream else {
         return Err(SmtpError::Tls(
             "connection is already encrypted".to_string(),
@@ -1085,39 +1091,56 @@ async fn upgrade(stream: Stream, host: &str) -> Result<tokio_rustls::client::Tls
     let server_name = ServerName::try_from(host.to_string()).map_err(|error| {
         SmtpError::Tls(format!("{host:?} is not a valid TLS server name: {error}"))
     })?;
-    TlsConnector::from(tls_config()?)
+    TlsConnector::from(tls_config(verification)?)
         .connect(server_name, tcp)
         .await
         .map_err(|error| SmtpError::Tls(format!("handshake with {host} failed: {error}")))
 }
 
-/// Shared client configuration: a fresh one per connection would rebuild the
-/// crypto provider on every delivery.
-fn tls_config() -> Result<Arc<ClientConfig>> {
-    static CONFIG: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
-    if let Some(config) = CONFIG.get() {
+/// Shared client configuration, one per verification policy: a fresh one per
+/// connection would rebuild the crypto provider on every delivery.
+fn tls_config(verification: OutboundTlsVerification) -> Result<Arc<ClientConfig>> {
+    static VERIFY: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+    static INSECURE: std::sync::OnceLock<Arc<ClientConfig>> = std::sync::OnceLock::new();
+    let cached = match verification {
+        OutboundTlsVerification::Verify => &VERIFY,
+        OutboundTlsVerification::Insecure => &INSECURE,
+    };
+    if let Some(config) = cached.get() {
         return Ok(Arc::clone(config));
     }
     let provider = Arc::new(rustls::crypto::ring::default_provider());
-    let config = ClientConfig::builder_with_provider(provider.clone())
+    let builder = ClientConfig::builder_with_provider(provider.clone())
         .with_safe_default_protocol_versions()
-        .map_err(|error| SmtpError::Tls(format!("cannot build the TLS client config: {error}")))?
-        .dangerous()
-        .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
-        .with_no_client_auth();
+        .map_err(|error| SmtpError::Tls(format!("cannot build the TLS client config: {error}")))?;
+    let config = match verification {
+        // The Mozilla roots compiled into the binary (the image ships no CA
+        // bundle). The default verifier checks the chain *and* the `ServerName`
+        // the MX was dialled as.
+        OutboundTlsVerification::Verify => {
+            let mut roots = rustls::RootCertStore::empty();
+            roots.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+            builder.with_root_certificates(roots).with_no_client_auth()
+        }
+        // The explicit, logged escape hatch: accept any certificate.
+        OutboundTlsVerification::Insecure => builder
+            .dangerous()
+            .with_custom_certificate_verifier(Arc::new(AcceptAnyServerCert(provider)))
+            .with_no_client_auth(),
+    };
     let config = Arc::new(config);
     // Losing the race just means another thread stored an equivalent config.
-    let _ = CONFIG.set(Arc::clone(&config));
+    let _ = cached.set(Arc::clone(&config));
     Ok(config)
 }
 
-/// v0.1 certificate policy: accept the handshake, verify nothing.
+/// The explicit `PIGEON_SMTP_OUT_TLS=insecure` policy: accept the handshake,
+/// verify no identity.
 ///
-/// This is a deliberate, documented gap (see the module docs): the image ships no
-/// CA bundle and pinning is v0.2. It is *not* a placeholder that silently
-/// pretends to verify — `verify_server_cert` returns `assertion()` with a
-/// comment, and the delivery still proves that the peer completed a TLS
-/// handshake.
+/// Only reachable when the operator asked for it, and the client logs a warning
+/// at startup when they did. It exists for a peer whose certificate cannot
+/// validate (an isolated test MX), never as a default: an on-path attacker can
+/// read and rewrite every message delivered over it.
 #[derive(Debug)]
 struct AcceptAnyServerCert(Arc<rustls::crypto::CryptoProvider>);
 
@@ -1267,6 +1290,11 @@ mod tests {
     fn default_config_requires_starttls() {
         let config = DeliveryConfig::default();
         assert_eq!(config.starttls, StartTlsMode::Required);
+        assert_eq!(
+            config.tls_verification,
+            OutboundTlsVerification::Verify,
+            "verification is the default; insecure has to be asked for"
+        );
         assert_eq!(config.ehlo_name, DEFAULT_EHLO_NAME);
         assert!(config.relay.is_none());
     }

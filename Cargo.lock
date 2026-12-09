@@ -2116,6 +2116,7 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "tracing",
+ "webpki-roots",
 ]
 
 [[package]]

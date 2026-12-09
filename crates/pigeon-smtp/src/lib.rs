@@ -23,10 +23,14 @@
 //!   answers `454 4.7.0 TLS not available` when asked for it: a self-signed
 //!   certificate lifecycle is v0.2. Clients that *require* TLS simply refuse to
 //!   send, which is the correct outcome.
-//! * **No certificate verification outbound.** The outbound client upgrades with
-//!   STARTTLS when the peer offers it, but trusts any certificate: chain
-//!   verification and pinning are v0.2. `PIGEON_SMTP_OUT_STARTTLS=required`
-//!   still refuses to send in clear text.
+//! * **No certificate pinning outbound.** The outbound client upgrades with
+//!   STARTTLS when the peer offers it and verifies the chain against the Mozilla
+//!   roots compiled into the binary (plus the MX hostname);
+//!   `PIGEON_SMTP_OUT_TLS=insecure` is the explicit escape hatch for a peer whose
+//!   certificate cannot validate, and it logs a startup warning.
+//!   `PIGEON_SMTP_OUT_STARTTLS=required` still refuses to send in clear text,
+//!   and a peer that advertises STARTTLS and then refuses it is never a
+//!   plaintext fallback.
 //! * **No SPF/DKIM/DMARC verification inbound.** The verdicts are recorded as
 //!   `none` and logged; the DKIM verifier is wired in when domain key storage
 //!   lands (see `docs/ROADMAP.md`).

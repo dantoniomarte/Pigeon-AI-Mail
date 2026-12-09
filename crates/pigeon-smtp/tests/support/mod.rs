@@ -313,6 +313,7 @@ pub struct ReceivedMessage {
 pub struct FakeMx {
     pub address: SocketAddr,
     pub received: Arc<Mutex<Vec<ReceivedMessage>>>,
+    commands: Arc<Mutex<Vec<String>>>,
     handle: tokio::task::JoinHandle<()>,
 }
 
@@ -359,7 +360,9 @@ impl FakeMx {
             .expect("bind fake mx");
         let address = listener.local_addr().expect("fake mx address");
         let received = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&received);
+        let seen = Arc::clone(&commands);
         // A mutex rather than an atomic counter: the decrement is a
         // read-modify-write (`fetch_update` is newer than this crate's MSRV), and
         // one short critical section per connection costs nothing.
@@ -370,6 +373,7 @@ impl FakeMx {
                     return;
                 };
                 let sink = Arc::clone(&sink);
+                let seen = Arc::clone(&seen);
                 let rcpt_reply = rcpt_reply.clone();
                 let pending = Arc::clone(&pending_failures);
                 tokio::spawn(async move {
@@ -383,15 +387,22 @@ impl FakeMx {
                             false
                         }
                     };
-                    handle_fake_session(stream, sink, offer_starttls, rcpt_reply, defer_this).await;
+                    handle_fake_session(stream, sink, seen, offer_starttls, rcpt_reply, defer_this)
+                        .await;
                 });
             }
         });
         Self {
             address,
             received,
+            commands,
             handle,
         }
+    }
+
+    /// Every command line the fake MX read, in arrival order.
+    pub fn commands(&self) -> Vec<String> {
+        self.commands.lock().expect("lock").clone()
     }
 
     /// Everything the fake MX has received so far, joined.
@@ -437,9 +448,252 @@ impl Drop for FakeMx {
     }
 }
 
+/// A fake MX that offers STARTTLS and upgrades the session with a **self-signed**
+/// certificate, so a test can tell whether the client verified the chain.
+///
+/// A verifying client aborts before it sends `MAIL FROM`; the `insecure` client
+/// completes the transaction. Either way the server records every command line,
+/// which is how the tests assert that no envelope crossed an unverified channel.
+pub struct TlsFakeMx {
+    pub address: SocketAddr,
+    pub received: Arc<Mutex<Vec<ReceivedMessage>>>,
+    commands: Arc<Mutex<Vec<String>>>,
+    handle: tokio::task::JoinHandle<()>,
+}
+
+impl TlsFakeMx {
+    /// Start a fake MX whose STARTTLS handshake presents a self-signed cert for
+    /// `localhost` (no CA can vouch for it, and it does not match `127.0.0.1`).
+    pub async fn start() -> Self {
+        let certificate = rcgen::generate_simple_self_signed(vec!["localhost".to_string()])
+            .expect("self-signed cert");
+        let key =
+            rustls::pki_types::PrivateKeyDer::Pkcs8(certificate.key_pair.serialize_der().into());
+        let tls = rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(vec![certificate.cert.der().clone()], key)
+            .expect("server TLS config");
+        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(tls));
+
+        let listener = TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind fake mx");
+        let address = listener.local_addr().expect("fake mx address");
+        let received = Arc::new(Mutex::new(Vec::new()));
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&received);
+        let seen = Arc::clone(&commands);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _peer)) = listener.accept().await else {
+                    return;
+                };
+                let sink = Arc::clone(&sink);
+                let seen = Arc::clone(&seen);
+                let acceptor = acceptor.clone();
+                tokio::spawn(async move {
+                    handle_fake_tls_session(stream, sink, seen, acceptor).await;
+                });
+            }
+        });
+        Self {
+            address,
+            received,
+            commands,
+            handle,
+        }
+    }
+
+    /// Every command line the fake MX read, in arrival order.
+    pub fn commands(&self) -> Vec<String> {
+        self.commands.lock().expect("lock").clone()
+    }
+
+    /// The message data of every accepted transaction, joined.
+    pub fn delivered(&self) -> String {
+        self.received
+            .lock()
+            .expect("lock")
+            .iter()
+            .map(|message| message.payload.as_str())
+            .collect::<Vec<_>>()
+            .join("\n---\n")
+    }
+
+    /// Number of messages accepted.
+    pub fn count(&self) -> usize {
+        self.received.lock().expect("lock").len()
+    }
+}
+
+impl Drop for TlsFakeMx {
+    fn drop(&mut self) {
+        self.handle.abort();
+    }
+}
+
+/// Read one CRLF-terminated line, keeping any bytes past it in `buffer`.
+///
+/// The handler cannot use `BufReader` and then hand the socket to the TLS
+/// acceptor: the upgrade needs the plain `TcpStream` back, so the buffering is
+/// explicit and survives the upgrade unchanged.
+async fn read_wire_line<S: tokio::io::AsyncRead + Unpin>(
+    stream: &mut S,
+    buffer: &mut Vec<u8>,
+) -> Option<String> {
+    loop {
+        if let Some(position) = buffer.iter().position(|byte| *byte == b'\n') {
+            let line = String::from_utf8_lossy(&buffer[..position]).into_owned();
+            buffer.drain(..=position);
+            return Some(line.trim_end_matches('\r').to_string());
+        }
+        let mut chunk = [0u8; 1024];
+        match stream.read(&mut chunk).await {
+            Ok(0) | Err(_) => return None,
+            Ok(read) => buffer.extend_from_slice(&chunk[..read]),
+        }
+    }
+}
+
+/// Answer the greeting, upgrade on `STARTTLS`, then run one transaction over
+/// TLS. Returns without recording a message when the handshake fails (the
+/// verifying client's expected outcome).
+async fn handle_fake_tls_session(
+    mut stream: TcpStream,
+    sink: Arc<Mutex<Vec<ReceivedMessage>>>,
+    commands: Arc<Mutex<Vec<String>>>,
+    acceptor: tokio_rustls::TlsAcceptor,
+) {
+    let mut buffer = Vec::new();
+    if stream
+        .write_all(b"220 fake-mx.test ESMTP\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(ehlo) = read_wire_line(&mut stream, &mut buffer).await else {
+        return;
+    };
+    commands.lock().expect("lock").push(ehlo.clone());
+    if !ehlo.to_ascii_uppercase().starts_with("EHLO") {
+        return;
+    }
+    if stream
+        .write_all(
+            b"250-fake-mx.test greets you\r\n250-SIZE 104857600\r\n250-STARTTLS\r\n250 8BITMIME\r\n",
+        )
+        .await
+        .is_err()
+    {
+        return;
+    }
+    let Some(starttls) = read_wire_line(&mut stream, &mut buffer).await else {
+        return;
+    };
+    commands.lock().expect("lock").push(starttls.clone());
+    if !starttls.eq_ignore_ascii_case("STARTTLS") {
+        return;
+    }
+    if stream
+        .write_all(b"220 2.0.0 Ready to start TLS\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+    // The client waits for the 220 before it speaks TLS, so nothing may be
+    // pipelined ahead of the handshake. If it is, the session is not the one
+    // this fake models.
+    if !buffer.is_empty() {
+        return;
+    }
+    let Ok(mut tls) = acceptor.accept(stream).await else {
+        // Certificate verification failed on the client (or the handshake did):
+        // nothing was spoken over this channel, which is what the test asserts.
+        return;
+    };
+    let Some(ehlo) = read_wire_line(&mut tls, &mut buffer).await else {
+        return;
+    };
+    commands.lock().expect("lock").push(ehlo.clone());
+    if !ehlo.to_ascii_uppercase().starts_with("EHLO") {
+        return;
+    }
+    if tls
+        .write_all(b"250-fake-mx.test greets you\r\n250-SIZE 104857600\r\n250 8BITMIME\r\n")
+        .await
+        .is_err()
+    {
+        return;
+    }
+
+    let mut mail_from = String::new();
+    let mut recipients: Vec<String> = Vec::new();
+    loop {
+        let Some(command) = read_wire_line(&mut tls, &mut buffer).await else {
+            return;
+        };
+        commands.lock().expect("lock").push(command.clone());
+        let verb = command
+            .split_once(' ')
+            .map(|(verb, _)| verb)
+            .unwrap_or(command.as_str())
+            .to_ascii_uppercase();
+        let response = match verb.as_str() {
+            "MAIL" => {
+                mail_from = command
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                    .unwrap_or_default();
+                "250 2.0.0 Ok\r\n".to_string()
+            }
+            "RCPT" => {
+                let recipient = command
+                    .split_once(':')
+                    .map(|(_, rest)| rest.trim().trim_matches(['<', '>']).to_string())
+                    .unwrap_or_default();
+                recipients.push(recipient);
+                "250 2.0.0 Ok\r\n".to_string()
+            }
+            "DATA" => {
+                if tls.write_all(b"354 go ahead\r\n").await.is_err() {
+                    return;
+                }
+                let mut payload = String::new();
+                loop {
+                    let Some(data_line) = read_wire_line(&mut tls, &mut buffer).await else {
+                        return;
+                    };
+                    if data_line == "." {
+                        break;
+                    }
+                    payload.push_str(&data_line);
+                    payload.push_str("\r\n");
+                }
+                sink.lock().expect("lock").push(ReceivedMessage {
+                    mail_from: mail_from.clone(),
+                    recipients: recipients.clone(),
+                    payload,
+                });
+                "250 2.0.0 Ok: queued as fake\r\n".to_string()
+            }
+            "QUIT" => {
+                let _ = tls.write_all(b"221 2.0.0 Bye\r\n").await;
+                return;
+            }
+            _ => "500 5.5.2 unrecognized\r\n".to_string(),
+        };
+        if tls.write_all(response.as_bytes()).await.is_err() {
+            return;
+        }
+    }
+}
+
 async fn handle_fake_session(
     stream: TcpStream,
     sink: Arc<Mutex<Vec<ReceivedMessage>>>,
+    commands: Arc<Mutex<Vec<String>>>,
     offer_starttls: bool,
     rcpt_reply: Option<String>,
     defer_data: bool,
@@ -464,6 +718,7 @@ async fn handle_fake_session(
             Ok(_) => {}
         }
         let command = line.trim_end().to_string();
+        commands.lock().expect("lock").push(command.clone());
         let verb = command
             .split_once(' ')
             .map(|(verb, _)| verb)

@@ -32,6 +32,7 @@ pub const KNOWN_ENV_SUFFIXES: &[&str] = &[
     "DB_PATH",
     "MASTER_KEY_FILE",
     "SMTP_OUT_STARTTLS",
+    "SMTP_OUT_TLS",
     "WEBMAIL",
     "SESSION_COOKIE_SECURE",
     "E2E_PLAINTEXT_DOMAINS",
@@ -85,6 +86,52 @@ impl fmt::Display for StartTlsMode {
     }
 }
 
+/// How the outbound SMTP client authenticates the peer behind `STARTTLS`.
+///
+/// `verify` (the default) checks the certificate chain against the Mozilla roots
+/// compiled into the binary and the hostname of the MX that was dialled.
+/// `insecure` keeps the historical accept-any behaviour behind an explicit,
+/// logged switch — it exists for a peer whose certificate cannot validate (an
+/// isolated test MX), never as a way to make production delivery "work": an
+/// on-path attacker can then read and rewrite every message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OutboundTlsVerification {
+    /// Verify the peer chain and hostname (default).
+    Verify,
+    /// Accept any certificate.
+    Insecure,
+}
+
+impl OutboundTlsVerification {
+    /// Canonical lowercase representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            OutboundTlsVerification::Verify => "verify",
+            OutboundTlsVerification::Insecure => "insecure",
+        }
+    }
+
+    /// Parse `verify` | `insecure` (trimmed, ASCII-case-insensitive).
+    ///
+    /// Anything else is an error: a typo must never silently pick the weaker
+    /// mode, and choosing `insecure` has to be spelled out.
+    pub fn parse(input: &str) -> Result<Self> {
+        match input.trim().to_ascii_lowercase().as_str() {
+            "verify" => Ok(OutboundTlsVerification::Verify),
+            "insecure" => Ok(OutboundTlsVerification::Insecure),
+            _ => Err(CoreError::Config(format!(
+                "{ENV_PREFIX}SMTP_OUT_TLS must be one of verify|insecure, got {input:?}"
+            ))),
+        }
+    }
+}
+
+impl fmt::Display for OutboundTlsVerification {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
 /// Effective server configuration.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
@@ -98,6 +145,10 @@ pub struct Config {
     pub master_key_file: PathBuf,
     /// Outbound TLS policy (`PIGEON_SMTP_OUT_STARTTLS`).
     pub smtp_out_starttls: StartTlsMode,
+    /// Outbound peer-certificate policy (`PIGEON_SMTP_OUT_TLS`, default
+    /// `verify`): the client checks the MX certificate chain and hostname.
+    /// `insecure` restores the accept-any behaviour and logs a startup warning.
+    pub smtp_out_tls: OutboundTlsVerification,
     /// Apply the published DMARC policy on inbound mail
     /// (`PIGEON_DMARC_ENFORCE`, default `false`; the deprecated
     /// `PIGEON_SMTP_AUTH_ENFORCE` still works): `p=reject` refuses
@@ -158,6 +209,7 @@ impl Default for Config {
             db_path: PathBuf::from("/var/lib/pigeon/pigeon.db"),
             master_key_file: PathBuf::from("/etc/pigeon/master.key"),
             smtp_out_starttls: StartTlsMode::Required,
+            smtp_out_tls: OutboundTlsVerification::Verify,
             smtp_auth_enforce: false,
             smtp_tls_cert: None,
             smtp_tls_key: None,
@@ -216,6 +268,9 @@ impl Config {
         }
         if let Some(v) = get("SMTP_OUT_STARTTLS")? {
             cfg.smtp_out_starttls = StartTlsMode::parse(&v)?;
+        }
+        if let Some(v) = get("SMTP_OUT_TLS")? {
+            cfg.smtp_out_tls = OutboundTlsVerification::parse(&v)?;
         }
         // The new name (issue #129): PIGEON_DMARC_ENFORCE
         if let Some(v) = get("DMARC_ENFORCE")? {
@@ -350,6 +405,7 @@ mod tests {
         assert_eq!(cfg.db_path, PathBuf::from("/var/lib/pigeon/pigeon.db"));
         assert_eq!(cfg.master_key_file, PathBuf::from("/etc/pigeon/master.key"));
         assert_eq!(cfg.smtp_out_starttls, StartTlsMode::Required);
+        assert_eq!(cfg.smtp_out_tls, OutboundTlsVerification::Verify);
         assert!(!cfg.webmail);
         assert!(
             !cfg.session_cookie_secure,
@@ -370,6 +426,7 @@ mod tests {
             ("PIGEON_DB_PATH", "/tmp/pigeon.db"),
             ("PIGEON_MASTER_KEY_FILE", "/tmp/master.key"),
             ("PIGEON_SMTP_OUT_STARTTLS", "opportunistic"),
+            ("PIGEON_SMTP_OUT_TLS", "insecure"),
             ("PIGEON_WEBMAIL", "on"),
             ("PIGEON_LOG", "debug"),
         ])
@@ -379,6 +436,7 @@ mod tests {
         assert_eq!(cfg.db_path, PathBuf::from("/tmp/pigeon.db"));
         assert_eq!(cfg.master_key_file, PathBuf::from("/tmp/master.key"));
         assert_eq!(cfg.smtp_out_starttls, StartTlsMode::Opportunistic);
+        assert_eq!(cfg.smtp_out_tls, OutboundTlsVerification::Insecure);
         assert!(cfg.webmail);
         assert_eq!(cfg.log_filter, "debug");
     }
@@ -392,6 +450,7 @@ mod tests {
             ("PIGEON_HTTP_ADDR", ":8123"),
             ("PIGEON_SMTP_IN_ADDR", ":2525"),
             ("PIGEON_SMTP_OUT_STARTTLS", "required"),
+            ("PIGEON_SMTP_OUT_TLS", "verify"),
             ("PIGEON_WEBMAIL", "on"),
             ("PIGEON_E2E_PLAINTEXT_DOMAINS", "legacy.example"),
             ("PIGEON_LOG", "info"),
@@ -501,6 +560,40 @@ mod tests {
             );
         }
         let err = from_pairs(&[("PIGEON_SMTP_OUT_STARTTLS", "sometimes")]).unwrap_err();
+        assert!(matches!(err, CoreError::Config(_)));
+    }
+
+    #[test]
+    fn outbound_tls_parse_accepts_only_verify_and_insecure() {
+        assert_eq!(
+            OutboundTlsVerification::parse("verify").unwrap(),
+            OutboundTlsVerification::Verify
+        );
+        assert_eq!(
+            OutboundTlsVerification::parse("insecure").unwrap(),
+            OutboundTlsVerification::Insecure
+        );
+        assert_eq!(
+            OutboundTlsVerification::parse("  INSECURE ").unwrap(),
+            OutboundTlsVerification::Insecure
+        );
+        for mode in [
+            OutboundTlsVerification::Verify,
+            OutboundTlsVerification::Insecure,
+        ] {
+            assert_eq!(OutboundTlsVerification::parse(mode.as_str()).unwrap(), mode);
+        }
+
+        // Fail closed: a typo must never select the weaker verifier.
+        for input in ["", "off", "none", "insecure!", "verified"] {
+            let err = OutboundTlsVerification::parse(input).unwrap_err();
+            assert!(matches!(err, CoreError::Config(_)), "{input:?} -> {err}");
+            assert!(
+                err.to_string().contains(&format!("{input:?}")),
+                "error must echo the raw input {input:?}: {err}"
+            );
+        }
+        let err = from_pairs(&[("PIGEON_SMTP_OUT_TLS", "insecurely")]).unwrap_err();
         assert!(matches!(err, CoreError::Config(_)));
     }
 

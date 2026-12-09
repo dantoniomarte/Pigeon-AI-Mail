@@ -18,6 +18,9 @@ hickory-resolver.workspace = true
 rustls-pemfile.workspace = true
 hex.workspace = true
 rustls.workspace = true
+# Mozilla trust anchors for the outbound STARTTLS verifier (the image ships no
+# CA bundle, and `SSL_CERT_FILE` is not consulted).
+webpki-roots.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-rustls.workspace = true
