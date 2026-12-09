@@ -1,5 +1,9 @@
 # Pigeon Mail — production docker-compose example
-# Place behind a TLS reverse proxy (Caddy/nginx) for HTTPS access
+# Place behind a TLS reverse proxy (Caddy/nginx) for HTTPS access. The API and
+# webmail are plain HTTP and network_mode is host, so the listener binds
+# 127.0.0.1:8000 only: the local proxy can reach it, the network cannot. Do not
+# widen it to 0.0.0.0 — that exposes the API, webmail and session cookies in
+# cleartext on every host address, bypassing the proxy.
 services:
   pigeon:
     image: pigeon-mail:v0.1.2
@@ -12,7 +16,7 @@ services:
     environment:
       PIGEON_MASTER_KEY_FILE: /etc/pigeon/master.key
       PIGEON_DB_PATH: /var/lib/pigeon/pigeon.db
-      PIGEON_HTTP_ADDR: "0.0.0.0:8000"
+      PIGEON_HTTP_ADDR: "127.0.0.1:8000"
       PIGEON_SMTP_IN_ADDR: ":25"
       PIGEON_SMTP_OUT_STARTTLS: "required"
       PIGEON_SMTP_HOSTNAME: "mail.example.com"

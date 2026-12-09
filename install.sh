@@ -506,7 +506,7 @@ fi
 # ---------------------------------------------------------------------------
 
 install_webmail() {
-    local archive extract_dir url code
+    local archive extract_dir url code checksum_url checksum
     # --webmail-dir <path>: install a local bundle (private repos, air-gapped)
     if [[ -n "$WEBMAIL_LOCAL_DIR" ]]; then
         [[ -d "$WEBMAIL_LOCAL_DIR" ]] || die "--webmail-dir not found: $WEBMAIL_LOCAL_DIR"
@@ -535,6 +535,21 @@ install_webmail() {
         info "no webmail bundle available (private repo or no release yet); use --webmail-dir <path> for a local bundle"
         return 1
     fi
+
+    # Verify the bundle before unpacking, exactly like the binary above: the
+    # webmail IS the login page, so an unverified bundle from a compromised
+    # mirror is an account-takeover vector. A missing sidecar is a hard failure
+    # (fail closed) — re-run with --no-webmail to install without it.
+    checksum_url="${RELEASE_BASE_URL}/pigeon-webmail.tar.gz.sha256"
+    checksum="$(mktemp)"
+    register_temp "$checksum"
+    if ! curl -fsSL --retry 2 --connect-timeout 10 -o "$checksum" "$checksum_url"; then
+        die "webmail checksum file not available (${checksum_url}) — refusing to install an unverified webmail bundle"
+    fi
+    if ! (cd "$(dirname "$archive")" && sha256sum -c <(awk -v a="$(basename "$archive")" 'NR==1 {print $1 "  " a}' "$checksum") >/dev/null 2>&1); then
+        die "webmail checksum verification failed for ${url} — refusing to install"
+    fi
+    info "webmail checksum verified"
 
     tar -xzf "$archive" -C "$extract_dir"
     # Wipe the previous bundle first: hashed asset filenames change between

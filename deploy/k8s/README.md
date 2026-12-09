@@ -70,7 +70,7 @@ shred -u master.key
 # 4. config + storage + workloads
 kubectl apply -f configmap.yaml
 kubectl apply -f deployment-smtp.yaml     # PVC + the stateful tier
-kubectl apply -f service-smtp.yaml        # NodePort + optional LoadBalancer
+kubectl apply -f service-smtp.yaml        # ClusterIP (hostPort publishes :25)
 # split posture only, once the binary supports it:
 # kubectl apply -f deployment-api.yaml -f service-api.yaml -f ingress.yaml
 
@@ -97,8 +97,11 @@ curl -fsS http://localhost:8000/readyz
 - **Master key is a file**, mounted at `/etc/pigeon/master.key` from the
   `pigeon-masterkey` Secret. Never an env var, never a ConfigMap.
 - **`/var/lib/pigeon` must not be tmpfs** — SQLite durability (ADR 0002).
-- **Port 25** — see `service-smtp.yaml`: hostPort, hostNetwork, or a
-  LoadBalancer with `externalTrafficPolicy: Local`. Only one MTA per IP:25.
+- **Port 25** — the Deployment publishes it (`hostPort: 25`, or
+  `hostNetwork: true`). `service-smtp.yaml` is a ClusterIP for in-cluster
+  callers and deliberately opens no NodePort; NodePort and LoadBalancer with
+  `externalTrafficPolicy: Local` are commented alternatives there. There is no
+  587/submission mapping — no listener serves it yet. Only one MTA per IP:25.
 - **Probes** — `/healthz` liveness, `/readyz` readiness (store reachable, key
   present). There is no container `HEALTHCHECK`: the image is distroless.
 

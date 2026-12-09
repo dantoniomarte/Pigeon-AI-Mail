@@ -13,13 +13,16 @@
 #   B. A LoadBalancer that forwards :25 -> node <NodePort>, with
 #      `externalTrafficPolicy: Local` so the SMTP client IP survives (SPF,
 #      reputation and rate-limit decisions depend on it). Then widen the
-#      Service with `port: 25` as well, or keep only 30025 and let the LB
-#      translate.
+#      Service with `port: 25` as well, or keep only the NodePort and let the
+#      LB translate (both are commented alternatives at the bottom).
 #   C. hostNetwork: true on the pod — gives the pod the node's :25 with no
 #      Service involved; combine with a dedicated node that runs no other MTA.
 #
 # Putting :25 on a shared node is not possible: one MTA per IP:port. See
 # docs/DEPLOY.md ("DNS records") for the MX/port-25 warning.
+#
+# The Service ships as ClusterIP: with hostPort above, :25 already arrives on
+# the node, so a NodePort would open a second, unfirewalled path for no gain.
 apiVersion: v1
 kind: Service
 metadata:
@@ -30,24 +33,40 @@ metadata:
     app.kubernetes.io/component: smtp
     app.kubernetes.io/part-of: pigeon
 spec:
-  type: NodePort
+  type: ClusterIP
   selector:
     app.kubernetes.io/name: pigeon-mail
     app.kubernetes.io/component: smtp
   ports:
-    # In-cluster port stays 25 so other pods can address it as :25.
+    # In-cluster port stays 25 so other pods can address it as :25. It is
+    # cluster-internal only; the node's :25 is the pod's hostPort.
+    # No 587/submission port: no listener serves it yet (see the header).
     - name: smtp
       port: 25
       targetPort: 25
       protocol: TCP
-      # 30025 instead of 25: nodePorts must fall in the node-port range.
-      nodePort: 30025
-    - name: submission
-      port: 587
-      targetPort: 587
-      protocol: TCP
-      nodePort: 30587
 ---
+# Alternative (A') — NodePort instead of hostPort, when an external LB on each
+# node forwards :25 to a node port. nodePorts must fall inside the cluster's
+# node-port range (default 30000-32767), so :25 is translated.
+#
+# apiVersion: v1
+# kind: Service
+# metadata:
+#   name: pigeon-smtp
+#   namespace: pigeon
+# spec:
+#   type: NodePort
+#   selector:
+#     app.kubernetes.io/name: pigeon-mail
+#     app.kubernetes.io/component: smtp
+#   ports:
+#     - name: smtp
+#       port: 25
+#       targetPort: 25
+#       protocol: TCP
+#       nodePort: 30025
+#
 # Alternative (B) — swap the Service above for this when a cloud LB owns :25.
 # externalTrafficPolicy: Local keeps the real client IP for SPF/DNSBL checks.
 #
