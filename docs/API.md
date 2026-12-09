@@ -154,7 +154,7 @@ Two views (oneOf):
 
 ### `GET /v1/messages/{id}/export` — the original RFC822 document of one message as a `message/rfc822` attachment (`200`, `Content-Disposition: attachment; filename="pigeon-<id>.eml"`). `{id}` accepts the `msg_` mailbox id or the `eml_` sent id; requires scope `decrypt` (decrypted content) on top of the route's `read`; unknown/foreign id → `404`.
 
-### `GET /v1/messages/export?folder=<inbox|sent|spam|trash>` — the whole folder as one mbox archive (mboxrd, `application/mbox`, `Content-Disposition: attachment; filename="pigeon-<folder>-<date>.mbox"`). Requires scope `decrypt`; rows without a lifecycle content key are skipped (observable by archive absence). Unknown folder → `422 validation`.
+### `GET /v1/messages/export?folder=<inbox|sent|spam|trash>` — the whole folder as one mbox archive (mboxrd, `application/mbox`, `Content-Disposition: attachment; filename="pigeon-<folder>-<date>.mbox"`). Requires scope `decrypt`; rows without a lifecycle content key are skipped (observable by archive absence). Unknown folder → `422 validation`. At most **two folder exports stream at once per account**; a further concurrent request answers `429 rate-limited` until one finishes, so one client cannot pin producer threads and contend the single SQLite connection (Gitea #128).
 
 ### `GET /v1/messages/{id}/attachments/{aid}` — attachment bytes; sealed by default, decrypted with scope `decrypt` (`?sealed=false`). `{id}` may be the `msg_` id of any owned message or the `eml_` id of an owned sent email, matching what the handler resolves.
 
@@ -469,6 +469,8 @@ Same operations over the Model Context Protocol — same key, same scopes, same 
 ```
 
 Tools (35 in total): `send_email`, `list_messages`, `get_message`, `export_message`, `export_folder`, `create_template`, `manage_webhooks`; the organization group (`org_create`, `org_members`, `org_invite`, `org_create_member`); catch-all (`catchall_set`, `catchall_list`, `catchall_delete`, `catchall_pause`, `catchall_resume`); sender aliases (`alias_list`, `alias_create`, `alias_assign`, `alias_delete`); drafts, folders, domains, suppressions and API keys; plus `account_settings` and `set_trash_retention` so an agent can read and change the trash retention (`days: 0` keeps trashed mail forever) without going through the HTTP API.
+
+`export_folder` refuses an archive over **512 MiB** (the single-response cap) as soon as the running size crosses it, pointing the agent at the HTTP streaming export instead of buffering and decrypting the whole folder first (Gitea #95).
 
 The MCP actor is the deployment's bootstrap account, so `send_email`'s `from` follows the same rule as the HTTP send (own address, an assigned alias, or any unclaimed local part on a domain whose catch-all the account holds an assignment on; `from-not-allowed` otherwise), and `catchall_pause`/`catchall_resume` only ever touch the actor's own row.
 

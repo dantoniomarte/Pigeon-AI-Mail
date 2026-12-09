@@ -1,10 +1,12 @@
 //! Shared application state and API tuning knobs.
 
+use std::collections::HashMap;
 use std::path::Path;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use pigeon_crypto::MasterKey;
 use store::SqliteStorage;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::AuthState;
 use crate::db::ApiDb;
@@ -147,6 +149,80 @@ pub fn parse_instance_names(raw: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Folder export streams allowed per account (`GET /v1/messages/export`).
+///
+/// Two, not one: a client may legitimately back up one folder while it starts
+/// another, and two producers cannot monopolise the single SQLite connection.
+/// A third concurrent export is refused with `429` (Gitea #128).
+pub const EXPORTS_PER_ACCOUNT: usize = 2;
+
+/// Per-account cap on concurrent folder exports (Gitea #128).
+///
+/// The export producer is a detached thread that periodically takes the single
+/// SQLite connection, so an unbounded number of streams lets one account pin
+/// threads and serialise API and worker traffic. A semaphore per account bounds
+/// that; an entry disappears when its last permit returns, so an account that
+/// stops exporting leaves no state behind.
+#[derive(Debug, Default)]
+pub struct ExportLimiter {
+    slots: Mutex<HashMap<i64, Arc<Semaphore>>>,
+}
+
+impl ExportLimiter {
+    /// Build an empty limiter; each account's semaphore is created lazily.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Reserve one export slot for `account_id`, or `None` when the account is
+    /// already streaming [`EXPORTS_PER_ACCOUNT`] archives.
+    ///
+    /// Non-blocking on purpose: the request answers `429` immediately instead
+    /// of waiting behind a client that never drains its response.
+    pub fn try_acquire(self: &Arc<Self>, account_id: i64) -> Option<ExportPermit> {
+        let mut slots = self.slots.lock().expect("export slot map poisoned");
+        let semaphore = Arc::clone(
+            slots
+                .entry(account_id)
+                .or_insert_with(|| Arc::new(Semaphore::new(EXPORTS_PER_ACCOUNT))),
+        );
+        let permit = Arc::clone(&semaphore).try_acquire_owned().ok()?;
+        drop(slots);
+        Some(ExportPermit {
+            limiter: Arc::clone(self),
+            account_id,
+            semaphore,
+            permit: Some(permit),
+        })
+    }
+}
+
+/// One held export slot. Dropping it returns the permit and, when it was the
+/// last one for the account, prunes the map entry.
+#[derive(Debug)]
+pub struct ExportPermit {
+    limiter: Arc<ExportLimiter>,
+    account_id: i64,
+    semaphore: Arc<Semaphore>,
+    permit: Option<OwnedSemaphorePermit>,
+}
+
+impl Drop for ExportPermit {
+    fn drop(&mut self) {
+        // Return the permit before asking the map whether the entry is empty:
+        // an acquire holds the map lock while it takes a permit, so it can
+        // never slip into an entry this drop then removes.
+        drop(self.permit.take());
+        let mut slots = self.limiter.slots.lock().expect("export slot map poisoned");
+        let current = slots
+            .get(&self.account_id)
+            .is_some_and(|entry| Arc::ptr_eq(entry, &self.semaphore));
+        if current && self.semaphore.available_permits() == EXPORTS_PER_ACCOUNT {
+            slots.remove(&self.account_id);
+        }
+    }
+}
+
 /// Everything a handler needs, cheap to clone.
 ///
 /// `store` and `master_key` are the two pieces the send pipeline depends on;
@@ -166,6 +242,8 @@ pub struct AppState {
     pub auth: Arc<AuthState>,
     /// Per-account token buckets.
     pub limiter: Arc<RateLimiter>,
+    /// Per-account cap on concurrent folder exports (Gitea #128).
+    pub export_limiter: Arc<ExportLimiter>,
     /// Per-source-address buckets for the unauthenticated WKD endpoints.
     ///
     /// Separate from [`Self::limiter`] because the key differs (an address, not an
@@ -199,6 +277,7 @@ impl AppState {
                 config.rate_limit_rps,
                 config.rate_limit_burst,
             )),
+            export_limiter: Arc::new(ExportLimiter::new()),
             wkd_limiter: Arc::new(RateLimiter::for_wkd()),
             config: Arc::new(config),
             key_fetcher: Arc::new(HttpsFetcher::default()),
@@ -269,6 +348,32 @@ mod tests {
         state.db.ping().expect("api connection works");
         assert!(state.master_key_loaded());
         assert_eq!(state.store.reserve_message_id().expect("store works"), 1);
+    }
+
+    #[test]
+    fn export_limiter_prunes_an_account_when_its_slots_are_released() {
+        let limiter = Arc::new(ExportLimiter::new());
+        let first = limiter.try_acquire(7).expect("first slot");
+        let second = limiter.try_acquire(7).expect("second slot");
+        assert!(
+            limiter.try_acquire(7).is_none(),
+            "a third stream is over the per-account cap"
+        );
+        assert_eq!(limiter.slots.lock().expect("slots").len(), 1);
+
+        // A partial release keeps the entry: the account is still exporting.
+        drop(first);
+        assert_eq!(limiter.slots.lock().expect("slots").len(), 1);
+        let replacement = limiter.try_acquire(7).expect("released slot");
+        drop(second);
+        drop(replacement);
+
+        // The last release prunes the entry, so an idle account leaves no map
+        // memory behind (Gitea #128).
+        assert!(
+            limiter.slots.lock().expect("slots").is_empty(),
+            "the entry must be pruned when every permit is back"
+        );
     }
 }
 

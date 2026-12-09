@@ -2647,6 +2647,57 @@ async fn export_folder_walks_past_the_first_page() {
     assert_eq!(from_lines, 120, "every row archived exactly once");
 }
 
+/// Gitea #128: folder exports are bounded per account. Two may stream at once;
+/// a third and a fourth answer `429` instead of spawning two more producer
+/// threads that contend the single SQLite connection. A finished stream frees
+/// its slot for the next export.
+#[tokio::test]
+async fn concurrent_folder_exports_are_capped_per_account() {
+    let app = TestApp::new();
+    seed_inbound_document(
+        &app,
+        app.account_id,
+        "capped export",
+        "Subject: capped export\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+    );
+
+    let export = || {
+        app.router.clone().oneshot(build(
+            Method::GET,
+            "/v1/messages/export?folder=inbox",
+            Some(&app.full_key),
+            None,
+            &[],
+        ))
+    };
+    // The handler answers as soon as the stream starts; holding the body
+    // without reading it is the slow reader that keeps a slot occupied.
+    let first = export().await.expect("first export");
+    let second = export().await.expect("second export");
+    assert_eq!(first.status(), StatusCode::OK);
+    assert_eq!(second.status(), StatusCode::OK);
+
+    let third = app
+        .get("/v1/messages/export?folder=inbox", Some(&app.full_key))
+        .await;
+    third.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+    let fourth = app
+        .get("/v1/messages/export?folder=inbox", Some(&app.full_key))
+        .await;
+    fourth.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+
+    // Draining one stream releases exactly one slot: the next export gets 200.
+    let archive = to_bytes(first.into_body(), 8 * 1024 * 1024)
+        .await
+        .expect("read first archive");
+    assert!(!archive.is_empty(), "the export still carries the message");
+
+    let next = app
+        .get("/v1/messages/export?folder=inbox", Some(&app.full_key))
+        .await;
+    assert_eq!(next.status, StatusCode::OK, "{:?}", next.body);
+}
+
 /// The sidebar badges are the server's to answer: every folder reports its size
 /// *and* how much of it is still unread, so a client showing "Sent" cannot make
 /// the inbox badge claim the sent page's size.

@@ -19,6 +19,15 @@ use crate::McpState;
 /// Largest page `draft_list` returns in one call.
 const MAX_DRAFT_PAGE: i64 = 100;
 
+/// Largest archive `export_folder` returns in one MCP tool response. Larger
+/// folders belong on the HTTP streaming export, which does not materialise the
+/// whole archive in memory.
+const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
+
+/// The decrypt step `export_folder_with` runs for each stored document: the
+/// content key, the sealed body and its AAD in, the opened document out.
+type OpenBody<'a> = &'a mut dyn FnMut(&[u8; 32], &[u8], &[u8]) -> Result<Vec<u8>, String>;
+
 /// `draft_save` — create a draft, or update the one named by `draft_id`.
 pub fn draft_save(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
     let actor = aux::actor(state)?;
@@ -192,8 +201,40 @@ pub fn export_message(args: &serde_json::Value, state: &McpState) -> Result<Stri
     .to_string())
 }
 
+/// The refusal for an archive that outgrows the single-response cap.
+fn archive_too_large(folder: MessageFolder, bytes: usize, cap: usize) -> String {
+    let cap_text = if cap >= 1024 * 1024 {
+        format!("{} MiB", cap / (1024 * 1024))
+    } else {
+        format!("{cap} bytes")
+    };
+    format!(
+        "folder {} backup is {bytes} bytes, over the {cap_text} single-response cap; use the HTTP streaming export (GET /v1/messages/export?folder={}) instead",
+        folder.as_str(),
+        folder.as_str()
+    )
+}
+
 /// `export_folder` — back up a whole folder as one mbox archive.
 pub fn export_folder(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
+    export_folder_with(args, state, MAX_ARCHIVE_BYTES, &mut |key, sealed, aad| {
+        pigeon_crypto::open_content(key, sealed, aad)
+            .map_err(|error| format!("could not open a message body: {error}"))
+    })
+}
+
+/// [`export_folder`] with the response cap and decrypt step injected.
+///
+/// The integration test drives this loop with a small cap and a counting
+/// decrypt closure; production always goes through [`export_folder`] with the
+/// 512 MiB cap.
+#[doc(hidden)]
+pub fn export_folder_with(
+    args: &serde_json::Value,
+    state: &McpState,
+    max_archive_bytes: usize,
+    open_body: OpenBody<'_>,
+) -> Result<String, String> {
     let actor = aux::actor(state)?;
     let raw_folder = aux::required_str(args, "folder")?;
     let folder = MessageFolder::parse(raw_folder).ok_or_else(|| {
@@ -235,8 +276,7 @@ pub fn export_folder(args: &serde_json::Value, state: &McpState) -> Result<Strin
                     continue;
                 }
             };
-            let document = pigeon_crypto::open_content(&key, &stored.sealed_body, aad.as_bytes())
-                .map_err(|error| format!("could not open a message body: {error}"))?;
+            let document = open_body(&key, &stored.sealed_body, aad.as_bytes())?;
             // Byte-faithful: escape at the byte level so 8-bit bodies
             // round-trip; the archive travels base64-encoded.
             archive.extend_from_slice(
@@ -248,6 +288,13 @@ pub fn export_folder(args: &serde_json::Value, state: &McpState) -> Result<Strin
             }
             archive.push(b'\n');
             count += 1;
+            // Enforce the cap on the running size. The archive is materialised
+            // in this process (and then base64-encoded), so waiting until every
+            // message was decrypted would already have spent the memory the
+            // guard exists to protect (Gitea #95).
+            if archive.len() > max_archive_bytes {
+                return Err(archive_too_large(folder, archive.len(), max_archive_bytes));
+            }
         }
         offset += 100;
     }
@@ -256,19 +303,6 @@ pub fn export_folder(args: &serde_json::Value, state: &McpState) -> Result<Strin
         "message.export",
         &format!("folder={folder} count={count} skipped={skipped}"),
     );
-    // Single-response guard: a folder whose archive would exceed this cap is
-    // refused with an actionable hint instead of shipping an OOM-sized tool
-    // response. The HTTP streaming export handles those sizes.
-    const MAX_ARCHIVE_BYTES: usize = 512 * 1024 * 1024;
-    if archive.len() > MAX_ARCHIVE_BYTES {
-        return Err(format!(
-            "folder {} backup is {} bytes, over the {} MiB single-response cap; use the HTTP streaming export (GET /v1/messages/export?folder={}) instead",
-            folder.as_str(),
-            archive.len(),
-            MAX_ARCHIVE_BYTES / (1024 * 1024),
-            folder.as_str()
-        ));
-    }
     Ok(serde_json::json!({
         "folder": folder.as_str(),
         "format": "mbox",

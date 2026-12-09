@@ -21,6 +21,7 @@ use axum::Json;
 use base64::Engine;
 use pigeon_core::{ApiKeyScope, MessageFolder};
 use store::{MessageRow, Storage};
+use tokio_stream::StreamExt as _;
 
 use crate::auth::ApiKeyContext;
 use crate::db::StoredMessage;
@@ -763,12 +764,31 @@ pub async fn export_message(
     }
 }
 
+/// The `429` for an account already streaming its allowed folder exports.
+///
+/// It is a capacity answer, not a time window: the slot returns when the
+/// client's current archive ends, so no `Retry-After` would be honest.
+fn export_slots_exhausted() -> Problem {
+    Problem::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        ProblemType::RateLimited,
+        format!(
+            "at most {} folder exports may stream at once per account; retry when one finishes",
+            crate::state::EXPORTS_PER_ACCOUNT
+        ),
+    )
+}
+
 /// `GET /v1/messages/export?folder=<f>` — the whole folder as one mbox
 /// archive (mboxrd). Pages through the folder listing and decrypts every
 /// stored document with the `decrypt` scope; rows that cannot be opened — a
 /// missing lifecycle row or content key, which a crashed ingest can leave
 /// behind — are skipped (observable by archive absence) instead of failing
 /// the whole backup.
+///
+/// At most [`crate::state::EXPORTS_PER_ACCOUNT`] streams run per account; a
+/// further concurrent request answers `429` instead of starting another
+/// producer thread (Gitea #128).
 pub async fn export_folder(
     State(state): State<AppState>,
     Extension(context): Extension<ApiKeyContext>,
@@ -786,6 +806,12 @@ pub async fn export_folder(
     let folder = match parse_folder(params.get("folder").map(String::as_str).unwrap_or("inbox")) {
         Ok(folder) => folder,
         Err(problem) => return problem.into_response(),
+    };
+    // The permit is held by the response body (below), not by the producer, so
+    // it covers the whole stream and returns when the client finishes or
+    // disconnects. A request over the cap never starts a thread at all.
+    let Some(export_permit) = state.export_limiter.try_acquire(context.account_id) else {
+        return export_slots_exhausted().into_response();
     };
 
     // Bounded channel = real backpressure: the producer blocks (blocking_send
@@ -900,8 +926,15 @@ pub async fn export_folder(
             HeaderValue::from_str(&disposition).expect("ascii header"),
         ),
     ];
-    let streamed =
-        axum::body::Body::from_stream(tokio_stream::wrappers::ReceiverStream::new(body_rx));
+    let streamed = axum::body::Body::from_stream(
+        tokio_stream::wrappers::ReceiverStream::new(body_rx).map(move |page| {
+            // Holding the permit here ties the account's slot to the response
+            // body: it is released when the stream ends or the client drops it,
+            // never when the detached producer happens to finish (Gitea #128).
+            let _held = &export_permit;
+            page
+        }),
+    );
     (StatusCode::OK, headers, streamed).into_response()
 }
 #[cfg(test)]

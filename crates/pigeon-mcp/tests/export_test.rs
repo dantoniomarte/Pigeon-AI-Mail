@@ -345,3 +345,41 @@ async fn an_agent_sends_a_saved_draft_through_the_real_pipeline() {
         "the draft must be kept after sending: {drafts}"
     );
 }
+
+/// Gitea #95: the 512 MiB response cap is enforced while the archive is built,
+/// not after every message was already decrypted into memory. With a small cap
+/// the loop must stop as soon as the running size crosses it, so the decrypt
+/// seam sees fewer calls than the folder has messages.
+#[tokio::test]
+async fn export_folder_aborts_before_decrypting_past_the_size_cap() {
+    let (_dir, state, _store, api_db) = state();
+    for index in 0..6 {
+        seed_message(
+            &state,
+            &api_db,
+            &format!("cap {index}"),
+            "Subject: cap\r\nContent-Type: text/plain\r\n\r\nbody\r\n",
+        );
+    }
+
+    let mut decrypted = 0usize;
+    let mut open_body = |key: &[u8; 32], sealed: &[u8], aad: &[u8]| {
+        decrypted += 1;
+        pigeon_crypto::open_content(key, sealed, aad)
+            .map_err(|error| format!("could not open a message body: {error}"))
+    };
+    let error = pigeon_mcp::mail::export_folder_with(
+        &json!({ "folder": "inbox" }),
+        &state,
+        // One byte: the first archived message already exceeds it.
+        1,
+        &mut open_body,
+    )
+    .expect_err("an over-cap archive must be refused");
+
+    assert!(error.contains("cap"), "the refusal names the cap: {error}");
+    assert!(
+        decrypted < 6,
+        "the loop must abort at the cap, not decrypt every message first: {decrypted}/6 opened"
+    );
+}
