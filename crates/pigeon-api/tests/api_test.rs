@@ -14,7 +14,7 @@ use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use pigeon_api::auth::{MAX_LOGIN_FAILURES, MAX_LOGIN_FAILURES_PER_ADDRESS};
 use pigeon_api::dns::{DnsError, TxtFuture, TxtResolver};
-use pigeon_api::wkd::KeyFetcher;
+use pigeon_api::wkd::{HttpsFetcher, KeyFetcher};
 use pigeon_api::{ids, ApiConfig, AppState};
 use pigeon_core::types::CatchallAction;
 use pigeon_core::{ApiKeyScope, Direction, EmailAddress, IpCidr, MessageFolder};
@@ -246,6 +246,49 @@ impl KeyFetcher for KeyDirectory {
             }
         }
         Ok(Some(self.key_for(&address).0.into_bytes()))
+    }
+}
+
+/// Points WKD discovery at a loopback port while keeping the production
+/// [`HttpsFetcher`] in the path.
+///
+/// The only thing replaced is DNS: a test cannot own a recipient domain, and a
+/// discovery URL always uses port 443, which a test cannot bind. Everything the
+/// guard protects — resolution, the public-address filter, TLS, HTTP — is the
+/// real implementation (Gitea #129).
+#[derive(Debug)]
+struct LoopbackDirectory {
+    inner: HttpsFetcher,
+    port: u16,
+    /// Every inner result, so a test can prove the verdict was `NotPublished`
+    /// (`Ok(None)`) rather than a transport failure (`Err`), which is what an
+    /// attempted connection produces.
+    outcomes: Mutex<Vec<Result<Option<Vec<u8>>, String>>>,
+}
+
+impl LoopbackDirectory {
+    fn new(port: u16) -> Self {
+        Self {
+            inner: HttpsFetcher::with_deadline(std::time::Duration::from_millis(250)),
+            port,
+            outcomes: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn outcomes(&self) -> Vec<Result<Option<Vec<u8>>, String>> {
+        self.outcomes.lock().expect("lock").clone()
+    }
+}
+
+impl KeyFetcher for LoopbackDirectory {
+    fn fetch(&self, url: &str) -> Result<Option<Vec<u8>>, String> {
+        let rest = url.strip_prefix("https://").unwrap_or(url);
+        let path = rest.find('/').map(|index| &rest[index..]).unwrap_or("/");
+        let outcome = self
+            .inner
+            .fetch(&format!("https://127.0.0.1:{}{path}", self.port));
+        self.outcomes.lock().expect("lock").push(outcome.clone());
+        outcome
     }
 }
 
@@ -6301,6 +6344,75 @@ async fn a_local_recipient_keeps_the_message_tls_only() {
         .await;
     assert_eq!(response.status, StatusCode::ACCEPTED, "{:?}", response.body);
     assert_eq!(response.body["e2e"], "tls_only");
+}
+
+/// Gitea #129: WKD discovery is not an SSRF oracle. A recipient domain that
+/// resolves only to a private address is never contacted, so `POST /v1/emails`
+/// answers the same whether the private host is listening or refusing, and every
+/// fetch reports `NotPublished` (`Ok(None)`) instead of a transport failure
+/// (`Err`), which is what an attempted connection produces.
+#[tokio::test]
+async fn wkd_discovery_never_contacts_a_private_recipient_domain() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+    listener.set_nonblocking(true).expect("nonblocking");
+    let listening_port = listener.local_addr().expect("addr").port();
+    // "Refused": a loopback port with nothing bound to it.
+    let refused_port = {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind");
+        probe.local_addr().expect("addr").port()
+    };
+
+    let body = json!({
+        "from": "Dana <owner@example.com>",
+        "to": ["carol@private.example"],
+        "subject": "Private directory",
+        "text": "body",
+    });
+
+    let listening_directory = Arc::new(LoopbackDirectory::new(listening_port));
+    let refused_directory = Arc::new(LoopbackDirectory::new(refused_port));
+
+    let listening_app = TestApp::with_state(ApiConfig::default(), listening_directory.clone());
+    let listening = listening_app
+        .post("/v1/emails", Some(&listening_app.full_key), body.clone())
+        .await;
+
+    let refused_app = TestApp::with_state(ApiConfig::default(), refused_directory.clone());
+    let refused = refused_app
+        .post("/v1/emails", Some(&refused_app.full_key), body)
+        .await;
+
+    assert_eq!(
+        listening.status,
+        StatusCode::ACCEPTED,
+        "{:?}",
+        listening.body
+    );
+    assert_eq!(refused.status, StatusCode::ACCEPTED, "{:?}", refused.body);
+    assert_eq!(
+        listening.body["e2e"], "tls_only",
+        "a private directory publishes nothing this server may use: {:?}",
+        listening.body
+    );
+    assert_eq!(
+        listening.body["e2e"], refused.body["e2e"],
+        "the response must not reveal whether the private host is listening"
+    );
+    // `Ok(None)` is the fetcher's "not published" verdict; with the old
+    // unfiltered connect it would be `Err` (after a TCP/TLS attempt), so this is
+    // also the proof that no connection was tried.
+    for directory in [&listening_directory, &refused_directory] {
+        let outcomes = directory.outcomes();
+        assert_eq!(
+            outcomes.len(),
+            3,
+            "one attempt per discovery URL: {outcomes:?}"
+        );
+        assert!(
+            outcomes.iter().all(|outcome| *outcome == Ok(None)),
+            "a private address must be NotPublished without a transport attempt: {outcomes:?}"
+        );
+    }
 }
 
 #[tokio::test]

@@ -60,7 +60,10 @@
 //! (one Pigeon instance talking to another) without a CA-signed certificate for
 //! `127.0.0.1`. The production implementation [`HttpsFetcher`] refuses any URL
 //! that is not `https` — a key directory that can be answered in the clear is a
-//! key directory an on-path attacker controls.
+//! key directory an on-path attacker controls — and connects only to the public
+//! addresses of its single resolution (the webhook engine's SSRF rule): a
+//! recipient domain must not turn a send into a port scan of the server's
+//! network.
 
 use std::io::{ErrorKind, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
@@ -573,7 +576,8 @@ fn cert_mentions(cert: &Cert, address: &str) -> bool {
     })
 }
 
-/// Production [`KeyFetcher`]: HTTPS with real certificate verification.
+/// Production [`KeyFetcher`]: HTTPS with real certificate verification, and only
+/// to publicly routable resolved addresses (Gitea #129).
 #[derive(Debug, Clone)]
 pub struct HttpsFetcher {
     deadline: Duration,
@@ -599,7 +603,21 @@ impl KeyFetcher for HttpsFetcher {
         let target = HttpsTarget::parse(url)?;
         // One budget for the whole request: resolve, connect, handshake and read.
         let deadline = Instant::now() + self.deadline;
-        https_get(&target.host, target.port, &target.path, deadline).and_then(parse_response)
+        // Resolve exactly once, here, and keep only the addresses discovery may
+        // use. The filter has to run at the one place a socket is opened: a
+        // recipient domain is attacker-controlled, and connecting to its private
+        // addresses would make a `send`-scope key a port-scan oracle (Gitea #129).
+        let resolved = resolve(&target.host, target.port)?;
+        let Some(addresses) = permitted_addresses(resolved) else {
+            // Nothing public survived: there is no directory this server may ask,
+            // so the verdict is "not published" and **no socket is opened**.
+            tracing::debug!(
+                host = %target.host,
+                "WKD: the directory resolves only to non-public addresses; not contacting it"
+            );
+            return Ok(None);
+        };
+        https_get(&target.host, &addresses, &target.path, deadline).and_then(parse_response)
     }
 }
 
@@ -659,16 +677,27 @@ fn remaining(deadline: Instant) -> Result<Duration, String> {
     Ok(deadline - now)
 }
 
-fn connect(host: &str, port: u16, deadline: Instant) -> Result<TcpStream, String> {
-    let addresses = resolve(host, port)?;
-    connect_any(&addresses, deadline)
+/// The addresses a discovery request may connect to.
+///
+/// Same predicate as the webhook engine ([`crate::webhooks::is_public_ip`], the
+/// address half of [`crate::webhooks::permitted_addresses`]): loopback, RFC 1918
+/// private space, link-local, CGNAT, unique-local and IPv4-mapped forms of them
+/// are all refused before a socket exists. `None` means nothing survived, which
+/// the caller reports as "not published" instead of attempting a connection.
+fn permitted_addresses(resolved: Vec<SocketAddr>) -> Option<Vec<SocketAddr>> {
+    let permitted: Vec<SocketAddr> = resolved
+        .into_iter()
+        .filter(|address| crate::webhooks::is_public_ip(address.ip()))
+        .collect();
+    (!permitted.is_empty()).then_some(permitted)
 }
 
 /// Resolve `host:port` into every address it names.
 ///
-/// Split out of `connect` so a caller can inspect the addresses **before** any
-/// socket is opened: the webhook engine filters them (SSRF guard) and connects to
-/// exactly the list it filtered, never to a re-resolution of the same name.
+/// Split out of the transport so a caller can inspect the addresses **before**
+/// any socket is opened: WKD discovery and the webhook engine filter them (SSRF
+/// guard) and connect to exactly the list they filtered, never to a
+/// re-resolution of the same name.
 pub fn resolve(host: &str, port: u16) -> Result<Vec<SocketAddr>, String> {
     let addresses = (host, port)
         .to_socket_addrs()
@@ -750,8 +779,16 @@ fn request_bytes(host: &str, path: &str) -> String {
     )
 }
 
-fn https_get(host: &str, port: u16, path: &str, deadline: Instant) -> Result<String, String> {
-    let socket = connect(host, port, deadline)?;
+fn https_get(
+    host: &str,
+    addresses: &[SocketAddr],
+    path: &str,
+    deadline: Instant,
+) -> Result<String, String> {
+    // `addresses` is the filter's output: connecting to this exact list, never to
+    // a fresh resolution of `host`, is what makes the single check binding (DNS
+    // rebinding would otherwise win between the filter and the connect).
+    let socket = connect_any(addresses, deadline)?;
     tls_request(
         host,
         socket,
@@ -1098,6 +1135,70 @@ mod tests {
                 port: 8443,
                 path: "/hu/abc".to_string()
             }
+        );
+    }
+
+    /// Gitea #129: discovery must not connect to a private address. A recipient
+    /// domain that resolves only to loopback is "not published" — whether
+    /// something is listening there or the port is refused. Both cases return
+    /// `Ok(None)` (NotPublished); the unfiltered path returned `Err` after
+    /// actually connecting, which is the port-scan oracle.
+    #[test]
+    fn a_private_target_is_not_contacted() {
+        // "Listening": a loopback listener the fetcher must never reach.
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let listening_port = listener.local_addr().expect("addr").port();
+
+        // "Refused": a loopback port with nothing bound to it.
+        let refused_port = {
+            let probe = TcpListener::bind("127.0.0.1:0").expect("bind");
+            probe.local_addr().expect("addr").port()
+        };
+
+        let fetcher = HttpsFetcher::with_deadline(Duration::from_millis(250));
+        let url = |port: u16| {
+            format!("https://127.0.0.1:{port}/.well-known/pigeon-pgp?email=carol%40private.example")
+        };
+        let listening = fetcher.fetch(&url(listening_port));
+        let refused = fetcher.fetch(&url(refused_port));
+
+        assert_eq!(
+            listening,
+            Ok(None),
+            "a non-public address is 'not published', not a transport error"
+        );
+        assert_eq!(
+            listening, refused,
+            "the verdict must not distinguish a listening private host from a refused one"
+        );
+    }
+
+    /// T2: the filter keeps globally routable addresses (so a public directory
+    /// still fetches) and drops every non-public one; an all-private answer is
+    /// `None`, which becomes the `NotPublished` verdict.
+    #[test]
+    fn only_public_addresses_survive_the_filter() {
+        let public_v4: SocketAddr = "93.184.216.34:443".parse().expect("addr");
+        let public_v6: SocketAddr = "[2606:2800:220:1:248:1893:25c8:1946]:443"
+            .parse()
+            .expect("addr");
+        let loopback: SocketAddr = "127.0.0.1:443".parse().expect("addr");
+        let private: SocketAddr = "10.1.2.3:443".parse().expect("addr");
+        let link_local: SocketAddr = "[fe80::1]:443".parse().expect("addr");
+
+        assert_eq!(
+            permitted_addresses(vec![loopback, public_v4, private, public_v6, link_local]),
+            Some(vec![public_v4, public_v6]),
+            "a mixed answer keeps exactly the public addresses, in order"
+        );
+        assert_eq!(permitted_addresses(vec![public_v4]), Some(vec![public_v4]));
+        assert_eq!(
+            permitted_addresses(vec![loopback, private, link_local]),
+            None,
+            "nothing public means: connect nowhere"
         );
     }
 
