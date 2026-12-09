@@ -1330,8 +1330,17 @@ export function displayName(from: string): string {
  * active handler. Nothing in plain HTML email editing needs them — the reader
  * already renders message bodies in a sandboxed frame, and the compose editor
  * edits HTML.
+ *
+ * `meta`, `link`, `base` and `form` are navigation and form machinery, not
+ * mail content (Gitea #119): a `<meta http-equiv="refresh">` after body
+ * content stays in `<body>` and IS honoured by browsers, so a single mail
+ * navigated the sandboxed reader to the sender's URL before the "Load images"
+ * gate could run (read receipt without consent, then a phishing page inside
+ * the reader chrome). `link` fetches a remote stylesheet, `base` rewrites
+ * every relative link, and `form` collects credentials.
  */
-const DROPPED_ELEMENTS = 'script, iframe, object, embed, svg, math, template, noscript, noembed, xmp, plaintext';
+const DROPPED_ELEMENTS =
+  'script, iframe, object, embed, svg, math, template, noscript, noembed, xmp, plaintext, meta, link, base, form';
 
 /**
  * How many parse → walk → serialize rounds a fragment may take before the

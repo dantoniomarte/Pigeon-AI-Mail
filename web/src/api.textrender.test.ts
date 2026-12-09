@@ -603,3 +603,21 @@ describe('email corpus render pins (S3)', () => {
     expect(doc).toContain('word-break:break-all');
   });
 });
+
+describe('frame navigation gate (Gitea #119)', () => {
+  it('drops a sender meta refresh from the built document', () => {
+    // The sanitizer runs on the body, so the ONLY `http-equiv` left in the
+    // document must be the frame's own CSP meta.
+    const doc = buildEmailFrame(
+      '<p>Hi</p><meta http-equiv="refresh" content="0; url=https://attacker.example/opened?mid=1">',
+      false,
+    );
+    const body = doc.slice(doc.indexOf('<body>'));
+    expect(body).not.toContain('http-equiv');
+    expect(body).not.toContain('<meta');
+    expect(body).not.toContain('attacker.example');
+    expect(body).toContain('<p>Hi</p>');
+    expect(doc.match(/http-equiv/g)).toHaveLength(1);
+    expect(doc).toContain('Content-Security-Policy');
+  });
+});

@@ -1059,9 +1059,16 @@ export default function App(): JSX.Element {
     (message: MessageDetail, mode: 'reply' | 'reply-all' | 'forward') => {
       const sender = emailAddress(message.from_addr);
       const subject = message.subject ?? '';
+      // Gitea #118: the compose box assigns its seed with `innerHTML` after a
+      // sanitizer that keeps `style`, `<style>`, `img`, `a` and `form`, so raw
+      // markup here became live HTML in the trusted app origin — outside the
+      // sandboxed reader frame and the "Load images" gate. `body_text` is
+      // stored verbatim from the sender, so it is escaped like every other
+      // plain-text seed (`continueDraft` does the same for a text-only draft);
+      // the envelope fields are sender-controlled too.
       const quoted =
         mode === 'forward'
-          ? `\n\n---------- ${t('mail.forward')} ----------\n${t('mail.from')}: ${message.from_addr}\n${t('compose.subject')}: ${subject}\n\n${message.body_text ?? ''}`
+          ? `\n\n---------- ${t('mail.forward')} ----------\n${t('mail.from')}: ${textToHtml(message.from_addr)}\n${t('compose.subject')}: ${textToHtml(subject)}\n\n${textToHtml(message.body_text ?? '')}`
           : '';
       // Reply-all targets everyone the sender addressed: header recipients
       // when the server captured them, falling back to the (envelope) `to`

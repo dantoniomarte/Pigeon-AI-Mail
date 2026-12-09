@@ -1,4 +1,4 @@
-import { fireEvent, render, screen, within } from '@testing-library/react';
+import { act, fireEvent, render, screen, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { describe, expect, it, vi } from 'vitest';
 
@@ -125,6 +125,20 @@ function mailViewProps(): Parameters<typeof MailView>[0] {
     onForward: vi.fn(),
     onRetry: vi.fn(),
   };
+}
+
+/**
+ * The reader frame's window — the only provenance the height/scroll channel
+ * accepts (Gitea #120). A dispatched `MessageEvent` with no `source` is
+ * indistinguishable from a message another window sent.
+ */
+function readerFrameWindow(): Window {
+  const frame = screen.getByTitle('Message body') as HTMLIFrameElement;
+  const source = frame.contentWindow;
+  if (source === null) {
+    throw new Error('the reader frame has no content window');
+  }
+  return source;
 }
 
 describe('html message rendering', () => {
@@ -607,7 +621,10 @@ describe('restore round-trip through the component (JD-B-004)', () => {
     // The frame reports its reading fraction at the END of the document
     // (exactly what a reader scrolled to the bottom produces).
     window.dispatchEvent(
-      new MessageEvent('message', { data: { type: 'pigeon-frame-scroll', value: 1 } }),
+      new MessageEvent('message', {
+        data: { type: 'pigeon-frame-scroll', value: 1 },
+        source: readerFrameWindow(),
+      }),
     );
 
     // Flip the theme: the app rebuilds the frame with the handshake that
@@ -624,7 +641,10 @@ describe('restore round-trip through the component (JD-B-004)', () => {
     props.message = messageFixture({ body_html: '<p>first</p>' });
     const { rerender } = render(<MailView {...props} />);
     window.dispatchEvent(
-      new MessageEvent('message', { data: { type: 'pigeon-frame-scroll', value: 0.75 } }),
+      new MessageEvent('message', {
+        data: { type: 'pigeon-frame-scroll', value: 0.75 },
+        source: readerFrameWindow(),
+      }),
     );
     // Opening another message clears the remembered fraction...
     rerender(
@@ -995,5 +1015,40 @@ describe('stylesheet audit fixes (S5)', () => {
     expect(phones).toMatch(
       /\.reader__bar-actions \.reader__bar-delete span,\s*\n\s*\.reader__bar-actions \.reader__bar-label \{\s*\n\s*display: inline;/,
     );
+  });
+});
+
+describe('reader frame message provenance (Gitea #120)', () => {
+  it('sizes the frame from its own document and ignores every other window', () => {
+    const props = mailViewProps();
+    props.message = messageFixture({ body_html: '<p>hi</p>' });
+    render(<MailView {...props} />);
+    const frame = screen.getByTitle('Message body') as HTMLIFrameElement;
+    expect(frame.style.height).toBe('');
+
+    // Any other window — a popup the sandboxed mail opened, another tab, or
+    // this page itself — cannot drive the reader layout.
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'pigeon-frame-height', value: 900 },
+          source: window,
+        }),
+      );
+    });
+    expect(frame.style.height).toBe('');
+
+    // The frame's own document can: that is the height handshake.
+    const source = frame.contentWindow;
+    expect(source).not.toBeNull();
+    act(() => {
+      window.dispatchEvent(
+        new MessageEvent('message', {
+          data: { type: 'pigeon-frame-height', value: 900 },
+          source,
+        }),
+      );
+    });
+    expect(frame.style.height).toBe('900px');
   });
 });

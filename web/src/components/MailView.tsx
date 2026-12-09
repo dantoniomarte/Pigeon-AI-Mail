@@ -269,6 +269,10 @@ export default function MailView({
   // ALSO fix the prod CSP (server-side) to allow inline scripts in srcdoc
   // frames; here, degrade gracefully: no height message -> frame keeps the
   // CSS clamp height (still usable, as #86 documented).
+  // The one frame whose document may drive the layout handshake (Gitea #120).
+  // Only one reader frame is mounted at a time (sent or received body), so a
+  // single ref covers both.
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
   const frameScrollRef = useRef<number | null>(null);
   // Optimistic read-state overrides from the reader toggle: the parent
   // refresh is async, so the label flips immediately and the override clears
@@ -279,6 +283,17 @@ export default function MailView({
   }, [message?.id]);
   useEffect(() => {
     const onMessage = (event: MessageEvent) => {
+      // Gitea #120: accept the handshake only from the reader frame's own
+      // document. `event.source` is set by the browser to the window that
+      // posted, so it identifies the frame exactly; its origin is opaque (the
+      // sandbox drops `allow-same-origin`) and therefore only ever "null",
+      // which makes source identity the precise check. Without it any window
+      // holding a reference to this one — a popup the sandboxed mail opened,
+      // or another tab — could jitter the reader height.
+      const source = frameRef.current?.contentWindow ?? null;
+      if (source === null || event.source !== source) {
+        return;
+      }
       const data = event.data as { type?: string; value?: number } | null;
       if (
         data !== null &&
@@ -806,6 +821,7 @@ export default function MailView({
                 </p>
               ) : null}
               <iframe
+                ref={frameRef}
                 className="reader__frame"
                 title={t('mail.messageBody')}
                 sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts"
@@ -837,6 +853,7 @@ export default function MailView({
                   untrusted input, and the CSP inside the frame is the second
                   layer behind the sandbox. */}
               <iframe
+                ref={frameRef}
                 className="reader__frame"
                 title={t('mail.messageBody')}
                 sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts"
