@@ -134,13 +134,24 @@ pub fn evaluate(
     // DKIM: verify every DKIM-Signature header against the message.
     let dkim_result = verify_dkim(dns, parsed);
 
-    // DMARC: evaluate alignment and policy for the From: domain.
-    let from_domain = parsed
-        .addresses("From")
-        .first()
-        .map(|addr| addr.domain().to_string())
-        .unwrap_or_default();
-    let dmarc_result = dmarc::evaluate(dns, &spf_result, &dkim_result, &from_domain);
+    // DMARC: evaluate alignment and policy for the author domain.
+    //
+    // RFC 7489 §6.6.1 defines DMARC through the single domain of the `From:`
+    // field. The old code took `addresses("From").first()`, so a message with
+    // `From: attacker` (passing its own SPF policy) plus a second
+    // `From: victim` was judged against the attacker and recorded
+    // `dmarc=pass` — a spoofing bypass (issue #113). More than one address is
+    // therefore not evaluated at all: `permerror`, never `pass`.
+    let from_addresses = parsed.addresses("From");
+    let dmarc_result = if from_addresses.len() > 1 {
+        dmarc::author_domain_ambiguous()
+    } else {
+        let from_domain = from_addresses
+            .first()
+            .map(|addr| addr.domain().to_string())
+            .unwrap_or_default();
+        dmarc::evaluate(dns, &spf_result, &dkim_result, &from_domain)
+    };
 
     Ok(AuthVerdicts {
         spf: spf_result,

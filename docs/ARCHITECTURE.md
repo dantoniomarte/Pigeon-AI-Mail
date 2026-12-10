@@ -89,6 +89,20 @@ SPF/DKIM/DMARC verdicts are also written as an `Authentication-Results:` header
 reply and the `Received:` trace header echo the **sanitized** argument only, so
 a client cannot put control bytes on the wire or into a stored header.
 
+Inbound authentication runs on every message before it is stored. DMARC is
+evaluated only when the `From:` field carries exactly one address: a message
+with several (a second `From:` header or a comma list) is `dmarc=permerror` and
+is never reported as a pass (RFC 7489 §6.6.1). The DMARC record parser matches
+tag names case-insensitively, validates `p`/`sp` against
+`none`/`quarantine`/`reject`, applies `sp` to subdomains of the domain the
+record was published on, and treats an invalid policy as `permerror` with no
+policy — so enforcement never acts on a record it could not parse. SPF covers
+`ip4`, `ip6`, `a`, `mx`, `include`, `exists` (an A query only, per RFC 7208
+§5.7) and `ptr` (domain-checked first, then forward-confirmed, bounded to ten
+reverse names); modifiers other than `redirect` are ignored,
+and macro expansion is not implemented. DKIM verification rejects a signature
+that carries `l=` instead of verifying it over a body prefix.
+
 **Notify (webhooks)**: both funnels — the delivery worker's `record_event` and
 `store_local_copies`'s `email.received` — call `WebhookEmitter::emit`, which is
 a bounded `try_send` on a 1024-slot channel and nothing else. The dispatcher

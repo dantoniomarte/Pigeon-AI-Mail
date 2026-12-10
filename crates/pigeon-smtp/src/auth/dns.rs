@@ -36,6 +36,32 @@ pub trait AuthDnsSource: Send + Sync {
     ) -> LookupFuture<'a, crate::error::Result<Vec<std::net::Ipv6Addr>>>;
     /// MX records of `name` (exchange hostnames, preference order).
     fn mx<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>>;
+    /// Reverse (PTR) names of `ip`, used by the SPF `ptr` mechanism
+    /// (RFC 7208 §5.5). Each name is forward-confirmed by the caller.
+    fn ptr<'a>(
+        &'a self,
+        ip: std::net::IpAddr,
+    ) -> LookupFuture<'a, crate::error::Result<Vec<String>>>;
+
+    /// Whether `name` has a positive **A** answer — the RFC 7208 §5.7
+    /// `exists:` question. `Ok(false)` means "no usable A record" (an empty
+    /// answer, NODATA or NXDOMAIN); `Err` means the lookup itself failed.
+    ///
+    /// Only the implementation holding the typed resolver error can draw that
+    /// line, so one that can must override this (the hickory adapter does, from
+    /// the `ResolveError` kind — never from the message text, issue #163). The
+    /// default is deliberately conservative: an empty answer is a no-match and
+    /// every error propagates, so it can never report a no-match for a
+    /// transient failure.
+    fn a_exists<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<bool>> {
+        Box::pin(async move {
+            match self.a(name).await {
+                Ok(Ok(addresses)) => Ok(Ok(!addresses.is_empty())),
+                Ok(Err(error)) => Ok(Err(error)),
+                Err(error) => Err(error),
+            }
+        })
+    }
 }
 
 /// Production source over `hickory-resolver` (system configuration), built
@@ -150,6 +176,53 @@ impl AuthDnsSource for HickoryAuthDnsSource {
         })
     }
 
+    fn a_exists<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<bool>> {
+        Box::pin(async move {
+            match self.resolver.ipv4_lookup(name).await {
+                // Only an A record is a positive `exists:` answer: a CNAME-only
+                // answer (its target has no A) does not match (R4-001).
+                Ok(lookup) => Ok(Ok(lookup.as_lookup().records().iter().any(|record| {
+                    matches!(record.data(), hickory_resolver::proto::rr::RData::A(_))
+                }))),
+                // NODATA/NXDOMAIN is a no-match for `exists:` (RFC 7208 §5.7),
+                // classified from the error kind: a transient failure whose
+                // text quotes a name containing "NXDOMAIN" is not a missing
+                // record (issue #163).
+                Err(error) if is_no_record_lookup_error(&error) => Ok(Ok(false)),
+                Err(error) => Ok(Err(crate::error::SmtpError::Dns(format!(
+                    "A lookup of {name} failed: {error}"
+                )))),
+            }
+        })
+    }
+
+    fn ptr<'a>(
+        &'a self,
+        ip: std::net::IpAddr,
+    ) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+        Box::pin(async move {
+            match self.resolver.reverse_lookup(ip).await {
+                Ok(lookup) => Ok(Ok(lookup
+                    .iter()
+                    .map(|name| name.to_string().trim_end_matches('.').to_string())
+                    .collect())),
+                // A client IP with no reverse mapping is "no names", not a
+                // lookup failure (RFC 7208 §5.5: the mechanism simply does not
+                // match). Issue #121 F5: hickory has no typed NoRecordsFound
+                // variant, so the message is the available signal.
+                Err(error)
+                    if error.to_string().contains("no record")
+                        || error.to_string().contains("NXDOMAIN") =>
+                {
+                    Ok(Ok(Vec::new()))
+                }
+                Err(error) => Ok(Err(crate::error::SmtpError::Dns(format!(
+                    "PTR lookup of {ip} failed: {error}"
+                )))),
+            }
+        })
+    }
+
     fn mx<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
         Box::pin(async move {
             match self.resolver.mx_lookup(name).await {
@@ -174,5 +247,63 @@ impl AuthDnsSource for HickoryAuthDnsSource {
                 )))),
             }
         })
+    }
+}
+
+/// True when hickory reports "this name has no such record" — NODATA or
+/// NXDOMAIN — rather than a transient resolver failure (issue #163).
+///
+/// hickory 0.25 reports both answers as `ProtoErrorKind::NoRecordsFound`
+/// (response code `NoError` for NODATA, `NXDomain` for a missing name), and
+/// `ResolveError` exposes that kind through these predicates. The rendered
+/// message is never inspected: a resolver failure quoting the queried name —
+/// e.g. `exists:NXDOMAIN.example.com` timing out — would otherwise be misread
+/// as a missing record, silently turning an outage into an SPF fail.
+fn is_no_record_lookup_error(error: &hickory_resolver::ResolveError) -> bool {
+    error.is_no_records_found() || error.is_nx_domain()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_no_record_lookup_error;
+    use hickory_resolver::proto::op::{Query, ResponseCode};
+    use hickory_resolver::proto::rr::{Name, RecordType};
+    use hickory_resolver::proto::{ProtoError, ProtoErrorKind};
+    use hickory_resolver::{ResolveError, ResolveErrorKind};
+
+    /// A hickory `NoRecordsFound` error for `name`, built the way the resolver
+    /// reports a NODATA (`NoError`) or NXDOMAIN answer.
+    fn no_records(name: &str, response_code: ResponseCode) -> ResolveError {
+        let query = Query::query(Name::from_ascii(name).expect("dns name"), RecordType::A);
+        let proto =
+            ProtoError::nx_error(Box::new(query), None, None, None, response_code, true, None);
+        ResolveError::from(ResolveErrorKind::Proto(proto))
+    }
+
+    /// Issue #163 (b): a genuine no-records/NXDOMAIN answer is a no-match.
+    #[test]
+    fn no_records_answers_are_classified_from_the_error_kind() {
+        assert!(is_no_record_lookup_error(&no_records(
+            "probe.example.net.",
+            ResponseCode::NXDomain
+        )));
+        assert!(is_no_record_lookup_error(&no_records(
+            "probe.example.net.",
+            ResponseCode::NoError
+        )));
+    }
+
+    /// Issue #163 (a): the classification ignores the message. A transient
+    /// failure whose text quotes a name containing "NXDOMAIN" is not a missing
+    /// record, and a typed timeout is a failure too.
+    #[test]
+    fn transient_errors_are_not_no_records_even_when_the_text_says_nxdomain() {
+        let textual = ResolveError::from("A lookup of NXDOMAIN.example.com failed: timed out");
+        assert!(!is_no_record_lookup_error(&textual));
+
+        let timeout = ResolveError::from(ResolveErrorKind::Proto(ProtoError::from(
+            ProtoErrorKind::Timeout,
+        )));
+        assert!(!is_no_record_lookup_error(&timeout));
     }
 }

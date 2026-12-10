@@ -4,7 +4,7 @@
 #[cfg(test)]
 mod tests_inner {
     use std::collections::HashMap;
-    use std::net::{Ipv4Addr, Ipv6Addr};
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
     use std::sync::{Arc, Mutex};
 
     use crate::auth::dmarc::{self, DmarcResult, DmarcVerdict};
@@ -19,6 +19,7 @@ mod tests_inner {
         a: HashMap<String, Vec<Ipv4Addr>>,
         aaaa: HashMap<String, Vec<Ipv6Addr>>,
         mx: HashMap<String, Vec<String>>,
+        ptr: HashMap<String, Vec<String>>,
     }
 
     impl FakeDns {
@@ -28,6 +29,7 @@ mod tests_inner {
                 a: HashMap::new(),
                 aaaa: HashMap::new(),
                 mx: HashMap::new(),
+                ptr: HashMap::new(),
             }
         }
 
@@ -51,6 +53,16 @@ mod tests_inner {
             self.a.insert(
                 name.to_string(),
                 addrs.iter().map(|s| s.parse().expect("ipv4")).collect(),
+            );
+            self
+        }
+
+        /// Reverse (PTR) names for one client IP, with the trailing dot a real
+        /// resolver returns.
+        fn with_ptr(mut self, ip: &str, names: &[&str]) -> Self {
+            self.ptr.insert(
+                ip.to_string(),
+                names.iter().map(|s| s.to_string()).collect(),
             );
             self
         }
@@ -81,6 +93,11 @@ mod tests_inner {
         fn mx<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
             let key = name.trim_end_matches('.').to_string();
             let records = self.mx.get(&key).cloned().unwrap_or_default();
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+
+        fn ptr<'a>(&'a self, ip: IpAddr) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            let records = self.ptr.get(&ip.to_string()).cloned().unwrap_or_default();
             Box::pin(async move { Ok(Ok(records)) })
         }
     }
@@ -525,6 +542,13 @@ mod tests_inner {
                 )))
             })
         }
+        fn ptr<'a>(&'a self, _ip: IpAddr) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move {
+                Ok(Err(crate::error::SmtpError::Dns(
+                    "simulated DNS outage".to_string(),
+                )))
+            })
+        }
     }
 
     /// F4: a DNS failure during the initial TXT lookup produces
@@ -598,6 +622,12 @@ mod tests_inner {
             fn mx<'a>(
                 &'a self,
                 _name: &'a str,
+            ) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+                Box::pin(async move { Ok(Ok(vec![])) })
+            }
+            fn ptr<'a>(
+                &'a self,
+                _ip: IpAddr,
             ) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
                 Box::pin(async move { Ok(Ok(vec![])) })
             }
@@ -741,6 +771,12 @@ mod tests_inner {
                     )))
                 })
             }
+            fn ptr<'a>(
+                &'a self,
+                _ip: IpAddr,
+            ) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+                Box::pin(async move { Ok(Ok(vec![])) })
+            }
         }
         let result = block(spf::check_async(
             &TxtOkMxFail,
@@ -780,5 +816,620 @@ mod tests_inner {
         // With the shared budget, the total exceeds 10 → PermError.
         // (With the old Clone budget, this would have been Fail or SoftFail.)
         assert_eq!(result.verdict, SpfVerdict::PermError);
+    }
+
+    /// TXT answers one SPF record, every A lookup fails: proves the `exists:`
+    /// mechanism maps a DNS failure to temperror (RFC 7208 §5.4) instead of a
+    /// silent no-match that `-all` would turn into fail.
+    struct ExistsAFails;
+
+    impl AuthDnsSource for ExistsAFails {
+        fn txt<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            let records = if name.contains("example.com") {
+                vec!["v=spf1 exists:probe.example.net -all".to_string()]
+            } else {
+                vec![]
+            };
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+        fn a<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> LookupFuture<'a, crate::error::Result<Vec<Ipv4Addr>>> {
+            Box::pin(async move {
+                Ok(Err(crate::error::SmtpError::Dns(
+                    "A lookup failed".to_string(),
+                )))
+            })
+        }
+        fn aaaa<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> LookupFuture<'a, crate::error::Result<Vec<Ipv6Addr>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+        fn mx<'a>(&'a self, _name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+        fn ptr<'a>(&'a self, _ip: IpAddr) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+    }
+
+    // --- Issue #113: From: multiplicity (RFC 7489 §6.6.1) ---
+
+    /// Build a parsed inbound message carrying one `From:` header per value.
+    fn parsed_with_from(values: &[&str]) -> crate::server::ParsedMessage {
+        crate::server::ParsedMessage {
+            headers: values
+                .iter()
+                .map(|value| ("From".to_string(), value.to_string()))
+                .collect(),
+            body: Vec::new(),
+        }
+    }
+
+    /// Issue #113 (audit F3): DMARC is defined for exactly one From domain
+    /// (RFC 7489 §6.6.1). The old code took `addresses("From").first()`, so
+    /// `From: attacker` (whose own SPF record passes) followed by a second
+    /// `From: victim` was judged against the attacker's domain and recorded
+    /// `dmarc=pass` for a spoofed message. Such a message must never be a
+    /// pass, and it must not reach the enforcement comparison with a policy.
+    #[test]
+    fn dmarc_two_from_headers_never_evaluate_to_pass() {
+        let dns = FakeDns::new()
+            .with_txt("attacker.example", &["v=spf1 ip4:192.0.2.1 -all"])
+            .with_txt("_dmarc.attacker.example", &["v=DMARC1; p=none"]);
+        let parsed = parsed_with_from(&["noreply@attacker.example", "victim@bigbank.example"]);
+        let verdicts = crate::auth::evaluate(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "attacker.example",
+            &parsed,
+        )
+        .expect("auth evaluation");
+        // The attacker's own SPF record passes — that is exactly the bypass.
+        assert_eq!(verdicts.spf.verdict, SpfVerdict::Pass);
+        assert_eq!(verdicts.dmarc.verdict, DmarcVerdict::PermError);
+        // No policy: a permerror must never be enforced as reject/quarantine.
+        assert_eq!(verdicts.dmarc.policy, "none");
+    }
+
+    /// Issue #113: one `From:` header carrying two addresses is the same
+    /// ambiguity — a comma list must not be judged against its first entry.
+    #[test]
+    fn dmarc_one_from_header_with_two_addresses_is_not_a_pass() {
+        let dns = FakeDns::new()
+            .with_txt("attacker.example", &["v=spf1 ip4:192.0.2.1 -all"])
+            .with_txt("_dmarc.attacker.example", &["v=DMARC1; p=none"]);
+        let parsed = parsed_with_from(&["noreply@attacker.example, victim@bigbank.example"]);
+        let verdicts = crate::auth::evaluate(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "attacker.example",
+            &parsed,
+        )
+        .expect("auth evaluation");
+        assert_eq!(verdicts.dmarc.verdict, DmarcVerdict::PermError);
+    }
+
+    /// Issue #113 (no over-trigger, production has enforcement on): a display
+    /// name containing a comma is ONE address, so a legitimate message is
+    /// still evaluated normally against its domain's policy.
+    #[test]
+    fn dmarc_display_name_comma_is_a_single_from_address() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ip4:192.0.2.1 -all"])
+            .with_txt("_dmarc.example.com", &["v=DMARC1; p=reject"]);
+        let parsed = parsed_with_from(&["\"Doe, John\" <john@example.com>"]);
+        let verdicts =
+            crate::auth::evaluate(&dns, "192.0.2.1".parse().unwrap(), "example.com", &parsed)
+                .expect("auth evaluation");
+        assert_eq!(verdicts.dmarc.verdict, DmarcVerdict::Pass);
+        assert_eq!(verdicts.dmarc.from_domain, "example.com");
+        assert_eq!(verdicts.dmarc.policy, "reject");
+    }
+
+    // --- Issue #114: DMARC record parsing (RFC 7489 §6.3) ---
+
+    /// Issue #114 (audit F4a): tag names are case-insensitive, so `P=REJECT`
+    /// is a valid `p=reject` record. The old case-sensitive prefix strip
+    /// downgraded it to `none` — a domain that asked for reject was not
+    /// enforced. The stored policy must also be normalized to the lowercase
+    /// value the enforcement comparison expects.
+    #[test]
+    fn dmarc_policy_tag_name_is_case_insensitive() {
+        let dns = FakeDns::new().with_txt("_dmarc.example.com", &["v=DMARC1; P=REJECT"]);
+        let spf = SpfResult {
+            verdict: SpfVerdict::Fail,
+            domain: "other.com".to_string(),
+        };
+        let dkim = DkimSummary::None;
+        let result = block(dmarc::evaluate_async(&dns, &spf, &dkim, "example.com"));
+        assert_eq!(result.verdict, DmarcVerdict::Fail);
+        assert_eq!(result.policy, "reject");
+    }
+
+    /// Issue #114 (audit F4b): `sp` is the subdomain policy (RFC 7489 §6.3).
+    /// The old parser ignored it, so `p=reject; sp=none` on the
+    /// organizational record over-applied reject to `mail.example.com`.
+    #[test]
+    fn dmarc_subdomain_policy_comes_from_sp_on_the_org_record() {
+        let dns = FakeDns::new().with_txt("_dmarc.example.com", &["v=DMARC1; p=reject; sp=none"]);
+        let spf = SpfResult {
+            verdict: SpfVerdict::Fail,
+            domain: "other.com".to_string(),
+        };
+        let dkim = DkimSummary::None;
+        let result = block(dmarc::evaluate_async(&dns, &spf, &dkim, "mail.example.com"));
+        assert_eq!(result.verdict, DmarcVerdict::Fail);
+        assert_eq!(result.policy, "none", "sp=none must not inherit p=reject");
+    }
+
+    /// Issue #114 (triangulation): `sp` covers *subdomains of the domain the
+    /// record was published on* — a record at `_dmarc.mail.example.com`
+    /// governs `mail.example.com` through its `p` tag, not through `sp`.
+    #[test]
+    fn dmarc_record_on_the_subdomain_itself_uses_p_not_sp() {
+        let dns = FakeDns::new().with_txt(
+            "_dmarc.mail.example.com",
+            &["v=DMARC1; p=quarantine; sp=none"],
+        );
+        let spf = SpfResult {
+            verdict: SpfVerdict::Fail,
+            domain: "other.com".to_string(),
+        };
+        let dkim = DkimSummary::None;
+        let result = block(dmarc::evaluate_async(&dns, &spf, &dkim, "mail.example.com"));
+        assert_eq!(result.policy, "quarantine");
+    }
+
+    /// Issue #114 (audit F4c): a record whose `p` value is outside
+    /// {none, quarantine, reject} is invalid (RFC 7489 §6.3), so no policy
+    /// applies. The old parser stored `"garbage"` as the policy, which leaked
+    /// into the event detail and the enforcement comparison.
+    #[test]
+    fn dmarc_invalid_policy_value_is_permerror_with_no_policy() {
+        let dns = FakeDns::new().with_txt("_dmarc.example.com", &["v=DMARC1; p=garbage"]);
+        let spf = SpfResult {
+            verdict: SpfVerdict::Fail,
+            domain: "other.com".to_string(),
+        };
+        let dkim = DkimSummary::None;
+        let result = block(dmarc::evaluate_async(&dns, &spf, &dkim, "example.com"));
+        assert_eq!(result.verdict, DmarcVerdict::PermError);
+        assert_eq!(result.policy, "none");
+    }
+
+    // --- Issue #117: exists: and ptr: (RFC 7208 §5.7, §5.5) ---
+
+    /// Issue #117: `exists:` is a standard mechanism. The old dispatch fell
+    /// through to "unknown mechanism" and returned permerror — which is not an
+    /// SPF pass, so a legitimate sender that publishes it fails DMARC under
+    /// enforcement.
+    #[test]
+    fn spf_exists_mechanism_matches_a_published_a_record() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 exists:probe.example.net -all"])
+            .with_a("probe.example.net", &["198.51.100.1"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Pass);
+    }
+
+    /// Issue #117: a name with no A record is a no-match (the `-all`
+    /// qualifier then decides), not permerror (RFC 7208 §5.7).
+    #[test]
+    fn spf_exists_mechanism_without_a_record_does_not_match() {
+        let dns = FakeDns::new().with_txt("example.com", &["v=spf1 exists:probe.example.net -all"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+    }
+
+    /// Issue #117: a DNS failure during the `exists:` lookup is temperror
+    /// (RFC 7208 §5.4), not a silent no-match that `-all` turns into fail.
+    #[test]
+    fn spf_exists_mechanism_dns_failure_is_temperror() {
+        let result = block(spf::check_async(
+            &ExistsAFails,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::TempError);
+    }
+
+    /// Issue #117: `ptr:` is published by large senders. A reverse name that
+    /// forward-confirms to the client IP and lies inside the mechanism's
+    /// domain matches (RFC 7208 §5.5).
+    #[test]
+    fn spf_ptr_mechanism_matches_a_forward_confirmed_name() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ptr:example.net -all"])
+            .with_ptr("192.0.2.5", &["mail.example.net."])
+            .with_a("mail.example.net", &["192.0.2.5"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Pass);
+    }
+
+    /// Issue #117: `ptr` without a domain-spec uses the domain being checked
+    /// (RFC 7208 §5.5).
+    #[test]
+    fn spf_ptr_mechanism_without_a_domain_spec_uses_the_current_domain() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ptr -all"])
+            .with_ptr("192.0.2.5", &["mail.example.com."])
+            .with_a("mail.example.com", &["192.0.2.5"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Pass);
+    }
+
+    /// Issue #117: a validated name outside the mechanism's domain never
+    /// matches — otherwise any attacker with reverse DNS control could
+    /// authorize itself for `ptr:example.net`.
+    #[test]
+    fn spf_ptr_mechanism_rejects_a_name_outside_the_target_domain() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ptr:example.net -all"])
+            .with_ptr("192.0.2.5", &["mail.attacker.example."])
+            .with_a("mail.attacker.example", &["192.0.2.5"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+    }
+
+    /// Issue #117: reverse DNS is attacker-controlled, so a name that does not
+    /// forward-confirm to the client IP is discarded (RFC 7208 §5.5).
+    #[test]
+    fn spf_ptr_mechanism_discards_a_name_that_does_not_forward_confirm() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ptr:example.net -all"])
+            .with_ptr("192.0.2.5", &["mail.example.net."])
+            .with_a("mail.example.net", &["203.0.113.9"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+    }
+
+    /// Issue #117: at most 10 PTR names are evaluated (RFC 7208 §5.5); the
+    /// 11th is never tried, even though it would match.
+    #[test]
+    fn spf_ptr_mechanism_is_bounded_to_ten_names() {
+        let names: Vec<String> = (0..11).map(|i| format!("host{i}.example.net.")).collect();
+        let mut dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ptr:example.net -all"])
+            .with_ptr(
+                "192.0.2.5",
+                &names.iter().map(String::as_str).collect::<Vec<_>>(),
+            );
+        for i in 0..10 {
+            dns.a.insert(
+                format!("host{i}.example.net"),
+                vec!["203.0.113.1".parse().unwrap()],
+            );
+        }
+        dns.a.insert(
+            "host10.example.net".to_string(),
+            vec!["192.0.2.5".parse().unwrap()],
+        );
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+    }
+
+    /// Issue #117: `exp=` is a *modifier* (RFC 7208 §6.2), not a mechanism —
+    /// unknown modifiers are ignored, so a record publishing one is not
+    /// permerror. Only a truly unknown mechanism is. (`exp=` comes first so the
+    /// old catch-all is reached before the matching `ip4:` term.)
+    #[test]
+    fn spf_exp_modifier_is_ignored_not_permerror() {
+        let dns = FakeDns::new().with_txt(
+            "example.com",
+            &["v=spf1 exp=explain.example.net ip4:192.0.2.1 -all"],
+        );
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Pass);
+    }
+
+    /// Issue #117: the fix must not turn every unknown term into a pass — an
+    /// unknown mechanism still returns permerror (RFC 7208 §6.2).
+    #[test]
+    fn spf_unknown_mechanism_is_still_permerror() {
+        let dns = FakeDns::new().with_txt("example.com", &["v=spf1 frobnicate:example.net -all"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::PermError);
+    }
+
+    // --- Gitea #162: SPF exists:/ptr: hardening ---
+
+    /// Fake DNS that records the A/AAAA lookups it receives, so a test can
+    /// prove a mechanism issues *no* query of a given kind (issue #162).
+    #[derive(Default)]
+    struct RecordingDns {
+        txt: Vec<String>,
+        a: HashMap<String, Vec<Ipv4Addr>>,
+        aaaa: HashMap<String, Vec<Ipv6Addr>>,
+        ptr: HashMap<String, Vec<String>>,
+        a_calls: Mutex<Vec<String>>,
+        aaaa_calls: Mutex<Vec<String>>,
+    }
+
+    impl RecordingDns {
+        fn new(txt: &str) -> Self {
+            Self {
+                txt: vec![txt.to_string()],
+                ..Self::default()
+            }
+        }
+
+        fn with_a(mut self, name: &str, ip: &str) -> Self {
+            self.a
+                .insert(name.to_string(), vec![ip.parse().expect("ipv4")]);
+            self
+        }
+
+        fn with_aaaa(mut self, name: &str, ip: &str) -> Self {
+            self.aaaa
+                .insert(name.to_string(), vec![ip.parse().expect("ipv6")]);
+            self
+        }
+
+        fn with_ptr(mut self, ip: &str, names: &[&str]) -> Self {
+            self.ptr.insert(
+                ip.to_string(),
+                names.iter().map(|name| name.to_string()).collect(),
+            );
+            self
+        }
+
+        fn a_calls(&self) -> Vec<String> {
+            self.a_calls.lock().expect("lock").clone()
+        }
+
+        fn aaaa_calls(&self) -> Vec<String> {
+            self.aaaa_calls.lock().expect("lock").clone()
+        }
+    }
+
+    impl AuthDnsSource for RecordingDns {
+        fn txt<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            let records = if name.contains("example.com") {
+                self.txt.clone()
+            } else {
+                Vec::new()
+            };
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+
+        fn a<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<Ipv4Addr>>> {
+            let key = name.trim_end_matches('.').to_string();
+            self.a_calls.lock().expect("lock").push(key.clone());
+            let records = self.a.get(&key).cloned().unwrap_or_default();
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+
+        fn aaaa<'a>(
+            &'a self,
+            name: &'a str,
+        ) -> LookupFuture<'a, crate::error::Result<Vec<Ipv6Addr>>> {
+            let key = name.trim_end_matches('.').to_string();
+            self.aaaa_calls.lock().expect("lock").push(key.clone());
+            let records = self.aaaa.get(&key).cloned().unwrap_or_default();
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+
+        fn mx<'a>(&'a self, _name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(Vec::new())) })
+        }
+
+        fn ptr<'a>(&'a self, ip: IpAddr) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            let records = self.ptr.get(&ip.to_string()).cloned().unwrap_or_default();
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+    }
+
+    /// A source that answers the typed `exists:` question with "no such
+    /// record" — what the hickory adapter reports for a NODATA/NXDOMAIN answer
+    /// once it has classified the error *kind* (issue #163).
+    struct AReportsNoRecord;
+
+    impl AuthDnsSource for AReportsNoRecord {
+        fn txt<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            let records = if name.contains("example.com") {
+                vec!["v=spf1 exists:probe.example.net -all".to_string()]
+            } else {
+                vec![]
+            };
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+        fn a<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<Ipv4Addr>>> {
+            let message = format!("A lookup of {name} failed: no record found for A query");
+            Box::pin(async move { Ok(Err(crate::error::SmtpError::Dns(message))) })
+        }
+        fn a_exists<'a>(&'a self, _name: &'a str) -> LookupFuture<'a, crate::error::Result<bool>> {
+            Box::pin(async move { Ok(Ok(false)) })
+        }
+        fn aaaa<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> LookupFuture<'a, crate::error::Result<Vec<Ipv6Addr>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+        fn mx<'a>(&'a self, _name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+        fn ptr<'a>(&'a self, _ip: IpAddr) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+    }
+
+    /// Issue #162 S1: RFC 7208 §5.7 defines `exists:` as an **A** query only.
+    /// A name that publishes just AAAA must not match: the old A-fallback-to-
+    /// AAAA turned this into an SPF pass (a false pass under DMARC
+    /// enforcement).
+    #[test]
+    fn spf_exists_mechanism_ignores_an_aaaa_only_name() {
+        let dns = FakeDns::new().with_txt("example.com", &["v=spf1 exists:probe.example.net -all"]);
+        let mut dns = dns;
+        dns.aaaa.insert(
+            "probe.example.net".to_string(),
+            vec!["2001:db8::1".parse().unwrap()],
+        );
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+    }
+
+    /// Issue #162 S1: no AAAA fallback is *issued* either — the exists lookup
+    /// must cost exactly one A query.
+    #[test]
+    fn spf_exists_mechanism_queries_a_only() {
+        let dns = RecordingDns::new("v=spf1 exists:probe.example.net -all")
+            .with_aaaa("probe.example.net", "2001:db8::1");
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+        assert_eq!(dns.a_calls(), vec!["probe.example.net".to_string()]);
+        assert!(
+            dns.aaaa_calls().is_empty(),
+            "exists: must not issue an AAAA query, got {:?}",
+            dns.aaaa_calls()
+        );
+    }
+
+    /// Issue #162 S1: NODATA/NXDOMAIN is a no-match (RFC 7208 §5.7), not a
+    /// transient resolver failure — the old code mapped it to temperror.
+    #[test]
+    fn spf_exists_mechanism_treats_a_missing_record_as_no_match() {
+        let result = block(spf::check_async(
+            &AReportsNoRecord,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+    }
+
+    // --- Gitea #163: no-record classification must be typed, not textual ---
+
+    /// A resolver failure whose message mentions the queried name, and that
+    /// name contains "NXDOMAIN". Text sniffing classified this as a no-match
+    /// (silently turning a DNS outage into an SPF fail, i.e. a DMARC fail under
+    /// enforcement); the error kind is a plain failure, so it must stay
+    /// `TempError`.
+    struct TransientErrorMentionsNxdomain;
+
+    impl AuthDnsSource for TransientErrorMentionsNxdomain {
+        fn txt<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            let records = if name.contains("example.com") {
+                vec!["v=spf1 exists:NXDOMAIN.example.com -all".to_string()]
+            } else {
+                vec![]
+            };
+            Box::pin(async move { Ok(Ok(records)) })
+        }
+        fn a<'a>(&'a self, name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<Ipv4Addr>>> {
+            let message = format!("A lookup of {name} failed: timed out");
+            Box::pin(async move { Ok(Err(crate::error::SmtpError::Dns(message))) })
+        }
+        fn aaaa<'a>(
+            &'a self,
+            _name: &'a str,
+        ) -> LookupFuture<'a, crate::error::Result<Vec<Ipv6Addr>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+        fn mx<'a>(&'a self, _name: &'a str) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+        fn ptr<'a>(&'a self, _ip: IpAddr) -> LookupFuture<'a, crate::error::Result<Vec<String>>> {
+            Box::pin(async move { Ok(Ok(vec![])) })
+        }
+    }
+
+    /// Issue #163: a transient failure whose text quotes a name containing
+    /// "NXDOMAIN" is a `TempError` — never a no-match derived from the message.
+    #[test]
+    fn spf_exists_transient_error_mentioning_nxdomain_stays_temperror() {
+        let result = block(spf::check_async(
+            &TransientErrorMentionsNxdomain,
+            "192.0.2.1".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::TempError);
+    }
+
+    /// Issue #162 S2: `ptr:` with a present-but-empty <domain-spec> is a
+    /// malformed mechanism (permerror). The old code substituted the current
+    /// domain, so the term silently behaved like a bare `ptr`.
+    #[test]
+    fn spf_ptr_empty_domain_spec_is_permerror() {
+        let dns = FakeDns::new()
+            .with_txt("example.com", &["v=spf1 ptr: -all"])
+            .with_ptr("192.0.2.5", &["mail.example.com."])
+            .with_a("mail.example.com", &["192.0.2.5"]);
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::PermError);
+    }
+
+    /// Issue #162 S3: a reverse name outside the mechanism's domain can never
+    /// match, so it must not trigger a forward-confirmation lookup — the old
+    /// order spent all ten lookups on names that were then discarded.
+    #[test]
+    fn spf_ptr_outside_target_names_trigger_no_forward_lookups() {
+        let dns = RecordingDns::new("v=spf1 ptr:example.net -all")
+            .with_ptr("192.0.2.5", &["mail.attacker.example.", "other.example."])
+            .with_a("mail.attacker.example", "192.0.2.5")
+            .with_a("other.example", "192.0.2.5");
+        let result = block(spf::check_async(
+            &dns,
+            "192.0.2.5".parse().unwrap(),
+            "example.com",
+        ));
+        assert_eq!(result.verdict, SpfVerdict::Fail);
+        assert!(
+            dns.a_calls().is_empty(),
+            "names outside the target must not be forward-confirmed, got {:?}",
+            dns.a_calls()
+        );
     }
 }

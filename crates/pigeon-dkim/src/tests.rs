@@ -348,6 +348,28 @@ fn bad_base64_is_a_parse_error() {
     );
 }
 
+/// Issue #97: a signature carrying `l=` (body length limit) is rejected
+/// explicitly (RFC 6376 §3.7) — this verifier always hashes the whole body, so
+/// it must not accept a signature that asked for a body prefix. The value used
+/// here equals the full body length, i.e. the one `l=` shape that would
+/// otherwise verify: without the explicit check the tag would be ignored (never
+/// read) and the signature would fail only by accident.
+#[test]
+fn signature_with_a_body_length_tag_is_rejected() {
+    let key = key();
+    let dkim = sign(key, body());
+    let with_length = format!("{dkim}; l={}", body().len());
+    assert_eq!(tag(&with_length, "l"), body().len().to_string());
+
+    let err = verify_message(&with_length, &signed_headers(), body(), published(key))
+        .expect_err("an l= signature must be rejected, not verified");
+    assert!(
+        matches!(err, DkimError::Parse(_)),
+        "an l= tag is a structural rejection: {err:?}"
+    );
+    assert!(err.to_string().contains("l="), "unexpected error: {err}");
+}
+
 #[test]
 fn dns_record_without_a_key_tag_is_rejected() {
     let dkim = sign(key(), body());

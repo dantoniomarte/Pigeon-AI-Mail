@@ -13,9 +13,12 @@
 //!
 //! # Not implemented in v0.1
 //!
-//! * `l=` (body length limit): a signature that carries it fails the body-hash
-//!   check instead of being verified over a body prefix — we fail closed
-//!   rather than silently accept a truncated body.
+//! * `l=` (body length limit): a signature that carries it is rejected with
+//!   [`DkimError::Parse`]. This verifier signs and verifies whole bodies only,
+//!   so it cannot honour a body prefix; the tag is rejected explicitly rather
+//!   than ignored, because an `l=` equal to the body length would otherwise
+//!   verify as if the tag were absent — and a prefix signature is not the same
+//!   statement as a whole-body signature.
 //! * `t=` / `x=` (signature timestamp and expiry) are neither parsed nor
 //!   enforced; replay/expiry policy belongs to the caller.
 //! * `i=` (agent or user identifier) is not cross-checked against `d=`.
@@ -66,6 +69,18 @@ pub fn verify_message(
     dns_txt_lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<VerifyResult> {
     let tags = parse_tags(dkim_header_value)?;
+
+    // RFC 6376 §3.7: `l=` asks the verifier to hash only the first `l` octets
+    // of the body. This verifier always hashes the whole body, so the tag is a
+    // structural rejection (issue #97): ignoring it would let an `l=` equal to
+    // the body length verify as if it had never been sent.
+    if tags.contains_key("l") {
+        return Err(DkimError::Parse(
+            "the signature carries an unsupported `l=` (body length limit) tag; \
+             this verifier covers whole bodies only"
+                .into(),
+        ));
+    }
 
     let version = required(&tags, "v")?;
     if version != "1" {

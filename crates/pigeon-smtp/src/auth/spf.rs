@@ -1,10 +1,16 @@
 //! SPF evaluation (RFC 7208) — the common subset of mechanisms.
 //!
-//! Supported: `ip4:`, `ip6:`, `a`, `mx`, `include:`, `redirect=`, `all` (and
-//! the `+`/`-`/`~`/`?` qualifiers). Not supported (rare, v0.3): `exists:`,
-//! `ptr:`, `exp:`, macro expansion. The DNS lookup limit (10 per record,
-//! RFC 7208 §4.6.4) is enforced on `include:`, `redirect=` and the
-//! `a`/`mx` dereferences (issue #121 F3).
+//! Supported: `ip4:`, `ip6:`, `a`, `mx`, `include:`, `exists:` (RFC 7208
+//! §5.7, an A query only — no AAAA fallback, no-record classified from the
+//! resolver error kind rather than its text), `ptr:` (§5.5, bounded to 10
+//! names, domain-checked before any forward confirmation), `redirect=`,
+//! `all`, and the `+`/`-`/`~`/`?` qualifiers. Modifiers other than
+//! `redirect=` (`exp=` among them) are ignored per RFC 7208 §6.2, so only a
+//! truly unknown *mechanism* is `permerror` (issue #117). Macro expansion is
+//! not implemented: a `<domain-spec>` carrying a macro (`%{i}`, …) cannot be
+//! resolved and is `permerror`, never a silent no-match. The DNS lookup limit
+//! (10 per record, RFC 7208 §4.6.4) is enforced on `include:`, `redirect=`,
+//! `exists:`, `ptr:` and the `a`/`mx` dereferences (issue #121 F3).
 //!
 //! `redirect=` is a modifier, not a mechanism: RFC 7208 §6.1 evaluates it
 //! only when no mechanism matched (F5, issue #111).
@@ -69,6 +75,9 @@ const DNS_LOOKUP_LIMIT: usize = 10;
 
 /// The RFC 7208 §5.6.4 MX host limit for the `mx` mechanism.
 const MX_HOST_LIMIT: usize = 10;
+
+/// The RFC 7208 §5.5 limit on reverse names evaluated by `ptr:`.
+const PTR_NAME_LIMIT: usize = 10;
 
 /// Per-evaluation DNS lookup budget (issue #121 F3: the old depth counter
 /// only counted include/redirect; now every DNS access counts).
@@ -230,6 +239,43 @@ fn evaluate_record<'a>(
                     Ok(matched) => matched,
                     Err(_) => return SpfVerdict::TempError,
                 }
+            } else if let Some(spec) = mechanism.strip_prefix("exists:") {
+                // RFC 7208 §5.7: the mechanism matches when the name has a
+                // positive answer. The old dispatch treated it as unknown and
+                // returned permerror, which is not an SPF pass and therefore a
+                // false DMARC failure under enforcement (issue #117).
+                if !budget.charge() {
+                    return SpfVerdict::PermError;
+                }
+                let Some(target) = literal_domain_spec(spec) else {
+                    return SpfVerdict::PermError;
+                };
+                match name_exists(dns, target).await {
+                    Ok(matched) => matched,
+                    Err(_) => return SpfVerdict::TempError,
+                }
+            } else if mechanism == "ptr" || mechanism.starts_with("ptr:") {
+                // RFC 7208 §5.5: the client IP's reverse names, each
+                // forward-confirmed, bounded to PTR_NAME_LIMIT names.
+                if !budget.charge() {
+                    return SpfVerdict::PermError;
+                }
+                // RFC 7208 §5.5: `ptr` takes an optional `:<domain-spec>`.
+                // Only the bare form falls back to the current domain; a
+                // present-but-empty spec (`ptr:`) is malformed — permerror
+                // (issue #162 S2: it used to behave as a bare `ptr`).
+                let spec = match mechanism.strip_prefix("ptr:") {
+                    Some("") => return SpfVerdict::PermError,
+                    Some(spec) => spec,
+                    None => domain,
+                };
+                let Some(target) = literal_domain_spec(spec) else {
+                    return SpfVerdict::PermError;
+                };
+                match match_ptr(dns, ip, target).await {
+                    Ok(matched) => matched,
+                    Err(_) => return SpfVerdict::TempError,
+                }
             } else if let Some(include_domain) = mechanism.strip_prefix("include:") {
                 // Issue #121 F6: include: propagates permerror from
                 // multiple-records (the old catch-all treated it as
@@ -242,7 +288,14 @@ fn evaluate_record<'a>(
                     Err(verdict) => return verdict,
                 }
             } else {
-                // Unknown mechanism: RFC 7208 §6.2 says permerror.
+                // RFC 7208 §6.2: an unknown *modifier* (`name=value`, e.g.
+                // `exp=`) is ignored; an unknown *mechanism* is permerror.
+                // Treating `exp=` as a mechanism made many legitimate records
+                // permerror — and therefore a false DMARC failure (issue
+                // #117).
+                if mechanism.contains('=') {
+                    continue;
+                }
                 return SpfVerdict::PermError;
             };
 
@@ -372,6 +425,80 @@ async fn match_mx(
         }
     }
     Ok(false)
+}
+
+/// A `<domain-spec>` this evaluator can use. Macro expansion is not
+/// implemented (see the module doc), so a spec carrying a `%` macro cannot be
+/// resolved: `None` makes the mechanism `permerror` (RFC 7208 §7), never a
+/// silent no-match that a `-all` would turn into a false fail.
+fn literal_domain_spec(spec: &str) -> Option<&str> {
+    let spec = spec.trim();
+    if spec.is_empty() || spec.contains('%') {
+        None
+    } else {
+        Some(spec)
+    }
+}
+
+/// `exists` mechanism (RFC 7208 §5.7): the name has a positive **A** answer.
+///
+/// RFC 7208 §5.7 specifies an A query only, so there is no AAAA fallback: an
+/// AAAA-only name does not match (issue #162 S1 — falling back turned this into
+/// a false SPF pass, which is a false DMARC pass under enforcement). Whether an
+/// answer is "no such record" (NODATA/NXDOMAIN, a no-match) or a transient
+/// failure (`TempError`) is decided by the DNS seam from the typed resolver
+/// error, never by matching the message text (issue #163).
+async fn name_exists(dns: &dyn AuthDnsSource, name: &str) -> Result<bool, crate::error::SmtpError> {
+    match dns.a_exists(name).await {
+        Ok(Ok(exists)) => Ok(exists),
+        Ok(Err(error)) => Err(error),
+        Err(error) => Err(error),
+    }
+}
+
+/// `ptr` mechanism (RFC 7208 §5.5): the client IP's reverse names match when
+/// the name is `target` or a subdomain of it **and** forward-confirms back to
+/// the client IP. The domain check runs first (issue #162 S3) so unrelated
+/// names cost no lookup; reverse DNS is attacker-controlled, so a name that
+/// does not point back at the client IP is discarded. At most PTR_NAME_LIMIT
+/// names are considered.
+async fn match_ptr(
+    dns: &dyn AuthDnsSource,
+    ip: IpAddr,
+    target: &str,
+) -> Result<bool, crate::error::SmtpError> {
+    let names = match dns.ptr(ip).await {
+        Ok(Ok(names)) => names,
+        Ok(Err(error)) => return Err(error),
+        Err(error) => return Err(error),
+    };
+    for name in names.iter().take(PTR_NAME_LIMIT) {
+        // Issue #162 S3: the label check is free and a name outside the
+        // mechanism's domain can never match, so it must not cost a lookup —
+        // a PTR set full of unrelated names now issues zero queries.
+        if !is_same_or_subdomain(name, target) {
+            continue;
+        }
+        // Reverse DNS is attacker-controlled: a name only counts when its own
+        // A/AAAA record points back at the client IP (RFC 7208 §5.5).
+        match match_a(dns, ip, name).await {
+            Ok(true) => return Ok(true),
+            Ok(false) => continue,
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(false)
+}
+
+/// `name` is `parent` or a subdomain of it: the `ptr:` match rule (RFC 7208
+/// §5.5), with DNS trailing dots ignored.
+fn is_same_or_subdomain(name: &str, parent: &str) -> bool {
+    let name = name.trim_end_matches('.');
+    let parent = parent.trim_end_matches('.');
+    name.eq_ignore_ascii_case(parent)
+        || name
+            .to_ascii_lowercase()
+            .ends_with(&format!(".{}", parent.to_ascii_lowercase()))
 }
 
 /// `include:` mechanism: recursive check of `include_domain`.
