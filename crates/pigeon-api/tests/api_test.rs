@@ -525,6 +525,70 @@ async fn idempotency_keys_in_the_local_delivery_namespace_are_refused() {
 }
 
 #[tokio::test]
+async fn attachment_parameters_cannot_inject_mime_headers() {
+    let app = TestApp::new();
+
+    for filename in [
+        "report.pdf\"; x-warning=\"pwned",
+        "report.pdf;x.pdf",
+        "report<.pdf",
+        "report>.pdf",
+        "report\u{7f}.pdf",
+        "report\\there.pdf",
+    ] {
+        let mut body = valid_send();
+        body["attachments"] = json!([{"filename": filename, "content": "aGVsbG8="}]);
+        let refused = app.post("/v1/emails", Some(&app.full_key), body).await;
+        refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+        let errors = refused.body["errors"].as_array().expect("errors array");
+        assert!(
+            errors.iter().any(|error| {
+                error["field"] == "attachments[0].filename" && error["code"] == "invalid"
+            }),
+            "{filename:?} must be refused with a field error: {:?}",
+            refused.body
+        );
+    }
+
+    for content_id in [
+        "cid\"><script>alert(1)</script>",
+        "cid<script>",
+        "cid;param",
+    ] {
+        let mut body = valid_send();
+        body["attachments"] = json!([{
+            "filename": "receipt.pdf",
+            "content": "aGVsbG8=",
+            "content_id": content_id
+        }]);
+        let refused = app.post("/v1/emails", Some(&app.full_key), body).await;
+        refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+        let errors = refused.body["errors"].as_array().expect("errors array");
+        assert!(
+            errors.iter().any(|error| {
+                error["field"] == "attachments[0].content_id" && error["code"] == "invalid"
+            }),
+            "{content_id:?} must be refused with a field error: {:?}",
+            refused.body
+        );
+    }
+
+    // Every refusal happens before a row exists: nothing was queued.
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+
+    // The names the documentation advertises still send.
+    let mut body = valid_send();
+    body["attachments"] = json!([{
+        "filename": "receipt.pdf",
+        "content": "aGVsbG8=",
+        "content_id": "receipt"
+    }]);
+    let accepted = app.post("/v1/emails", Some(&app.full_key), body).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+}
+
+#[tokio::test]
 async fn a_replayed_idempotency_key_returns_the_original_id() {
     let app = TestApp::new();
     let mut body = valid_send();
@@ -4869,8 +4933,13 @@ async fn a_claim_is_verified_only_when_its_txt_record_is_published() {
         missing.body["errors"][0]["message"]
             .as_str()
             .expect("message")
-            .contains(&token),
-        "the problem repeats the value to publish: {}",
+            .contains("_pigeon-org.acme.com"),
+        "the problem names the host to publish the record on: {}",
+        missing.body
+    );
+    assert!(
+        !missing.body.to_string().contains(&token),
+        "the verification token exists only in the creation response: {}",
         missing.body
     );
     assert_eq!(
@@ -4888,6 +4957,11 @@ async fn a_claim_is_verified_only_when_its_txt_record_is_published() {
     );
     let wrong = app.post(&verify_path, Some(&app.full_key), json!({})).await;
     wrong.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    assert!(
+        !wrong.body.to_string().contains(&token),
+        "a wrong record must not leak the expected token: {}",
+        wrong.body
+    );
 
     // The published record verifies the claim, and a second check is idempotent.
     zone.publish(

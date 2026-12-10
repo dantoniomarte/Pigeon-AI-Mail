@@ -54,7 +54,7 @@ Queues a message for delivery. Returns **202** (not 201, and not Resend's 200 �
 | `subject` | Required unless `template_id`. ≤ 998 chars. |
 | `html` / `text` | At least one of both (or a template). |
 | `headers` | Custom headers. **Server-set denylist**: `From, To, Cc, Bcc, Reply-To, Return-Path, Received, Message-ID, Date, Content-Type, Content-Transfer-Encoding, DKIM-Signature, Authentication-Results`. Names/values containing CR/LF → `422`. Unknown fields in the body → `422` (schemas are closed). |
-| `attachments` | ≤ 10 per message, ≤ 25 MB decoded total (base64 request body ≤ 35 MB → `413` beyond); `content` is base64; `content_id` makes it inline (`cid:receipt`). |
+| `attachments` | ≤ 10 per message, ≤ 25 MB decoded total (base64 request body ≤ 35 MB → `413` beyond); `content` is base64; `filename` is 1–255 printable ASCII characters without `"`, `<`, `>`, `;` or `\`; `content_id` follows the same rule and makes the part inline (`cid:receipt`). |
 | `tags` | ≤ 10, each `[a-z0-9-]{1,40}`. |
 | `template_id` + `variables` | Render a stored template; `{{variables}}` substituted in subject/html/text. |
 | `scheduled_at` | Future ISO 8601; message stays `scheduled` until then. |
@@ -350,7 +350,7 @@ The token is 32 OS-random bytes as unpadded base64url, generated **once** at cla
 
 **Verification semantics:**
 
-- **No record, or a different value** → `422 validation` with `errors[0].code = "unverified"`; the claim stays `verified: false` and the message repeats the exact value to publish.
+- **No record, or a different value** → `422 validation` with `errors[0].code = "unverified"`; the claim stays `verified: false`. The message names the `_pigeon-org.<domain>` host but never repeats the token: the value to publish exists only in the claim's creation response.
 - **Resolver failure** (DNS unreachable) → `503 unavailable`. "Could not check" never reads as "checked and fine"; the claim is unchanged, and a retry re-checks. The retry is effective immediately: the resolver keeps no negative cache, so a record published after a failed check is found on the next verify (no wait for a TTL to expire).
 - **Already verified** → `200` idempotently, with no DNS lookup.
 - Verification only reads `_pigeon-org.<domain>`; nothing else about the domain (MX, SPF, DKIM) is checked here — those belong to `GET /v1/domains/{id}/dns`.

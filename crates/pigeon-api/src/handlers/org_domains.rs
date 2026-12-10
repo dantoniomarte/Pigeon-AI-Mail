@@ -198,8 +198,8 @@ pub async fn verify_org_domain(
             "name",
             "unverified",
             format!(
-                "no TXT record on {host} carries the claim of this organization. Publish `{expected}` \
-                 as a TXT record there and retry"
+                "no TXT record on {host} carries the verification value of this organization. \
+                 Publish the value returned when the domain was claimed and retry"
             ),
         )])
         .into_response();

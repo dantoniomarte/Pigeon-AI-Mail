@@ -666,20 +666,24 @@ impl SendRequest {
             if attachment.filename.is_empty()
                 || attachment.filename.len() > 255
                 || has_header_break(&attachment.filename)
+                || has_unsafe_mime_param(&attachment.filename)
             {
                 errors.push(FieldError::with_code(
                     format!("{field}.filename"),
                     "invalid",
-                    "filename must be 1-255 characters without CR or LF",
+                    "filename must be 1-255 printable ASCII characters without quotes, angle brackets, semicolons or backslashes",
                 ));
                 continue;
             }
             if let Some(content_id) = attachment.content_id.as_deref() {
-                if content_id.is_empty() || has_header_break(content_id) {
+                if content_id.is_empty()
+                    || has_header_break(content_id)
+                    || has_unsafe_mime_param(content_id)
+                {
                     errors.push(FieldError::with_code(
                         format!("{field}.content_id"),
                         "invalid",
-                        "content_id must be non-empty without CR or LF",
+                        "content_id must be non-empty printable ASCII without quotes, angle brackets, semicolons or backslashes",
                     ));
                     continue;
                 }
@@ -744,6 +748,19 @@ pub fn has_header_break(value: &str) -> bool {
     value
         .bytes()
         .any(|byte| byte == b'\r' || byte == b'\n' || byte == 0)
+}
+
+/// True when a value cannot sit inside a quoted MIME parameter.
+///
+/// `mime.rs` renders `filename` and `content_id` inside quoted parameters:
+/// a quote ends the value, `<`/`>` delimit a `Content-ID`, a semicolon starts a
+/// new parameter and a backslash escapes the following byte. Bytes outside
+/// printable ASCII are refused for the same reason CR/LF are: they have no safe
+/// representation in a header.
+fn has_unsafe_mime_param(value: &str) -> bool {
+    value.bytes().any(|byte| {
+        !(0x20..=0x7e).contains(&byte) || matches!(byte, b'"' | b'<' | b'>' | b';' | b'\\')
+    })
 }
 
 /// Parse `Name <addr@example.com>` or a bare address.
@@ -2108,6 +2125,64 @@ mod tests {
         json["attachments"] = serde_json::json!(too_many);
         let errors = request(json).validate(None).unwrap_err();
         assert!(errors.iter().any(|e| e.field == "attachments"));
+    }
+
+    #[test]
+    fn attachment_filename_and_content_id_cannot_break_mime_parameters() {
+        for filename in [
+            "report.pdf\"; x-warning=\"pwned",
+            "report.pdf;x.pdf",
+            "report<.pdf",
+            "report>.pdf",
+            "report\u{7f}.pdf",
+            "report\\there.pdf",
+        ] {
+            let mut json = valid();
+            json["attachments"] =
+                serde_json::json!([{"filename": filename, "content": "aGVsbG8="}]);
+            let errors = request(json).validate(None).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.field == "attachments[0].filename"
+                        && error.code.as_deref() == Some("invalid")),
+                "{filename:?} must be refused with a field error: {errors:?}"
+            );
+        }
+
+        for content_id in [
+            "cid\"><script>alert(1)</script>",
+            "cid<script>",
+            "cid;param",
+        ] {
+            let mut json = valid();
+            json["attachments"] = serde_json::json!([{
+                "filename": "receipt.pdf",
+                "content": "aGVsbG8=",
+                "content_id": content_id
+            }]);
+            let errors = request(json).validate(None).unwrap_err();
+            assert!(
+                errors
+                    .iter()
+                    .any(|error| error.field == "attachments[0].content_id"
+                        && error.code.as_deref() == Some("invalid")),
+                "{content_id:?} must be refused with a field error: {errors:?}"
+            );
+        }
+
+        // The normal names the documentation advertises keep working.
+        for filename in ["receipt.pdf", "receipt"] {
+            let mut json = valid();
+            json["attachments"] = serde_json::json!([{
+                "filename": filename,
+                "content": "aGVsbG8=",
+                "content_id": "receipt"
+            }]);
+            let send = request(json).validate(None).expect("normal attachment ok");
+            assert_eq!(send.attachments[0].filename, filename);
+            assert_eq!(send.attachments[0].content_id.as_deref(), Some("receipt"));
+        }
     }
 
     #[test]
