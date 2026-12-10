@@ -58,6 +58,14 @@ nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` on every
 webmail response (API routes are excluded), so the proxy only has to add
 `Strict-Transport-Security` and redirect `http://` to `https://`.
 
+The CSP carries `script-src 'self'` with **no** `'unsafe-inline'` (Gitea #133):
+the webmail's two pre-paint bootstraps are served files, `/boot-theme.js` and
+`/boot-motion.js`, which ship inside `web/dist`. Deploy `dist/` whole — copying
+only `index.html` and `assets/` leaves the page with no theme bootstrap and an
+unstyled first paint. `style-src` keeps `'unsafe-inline'` on purpose: the
+reader's sandboxed message frame inherits the policy and needs its inline
+styles. Do not relax or override the header at the proxy.
+
 ### Tell Pigeon which proxy to trust (`PIGEON_TRUSTED_PROXIES`)
 
 Every request reaches Pigeon from the terminator, so the TCP peer address is the

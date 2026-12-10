@@ -1362,9 +1362,10 @@ function sanitizeOnce(html: string): string {
         node.removeAttribute(attribute.name);
         continue;
       }
-      // URL-bearing attributes: javascript:/data: URIs execute in the trusted
-      // app origin now that the production CSP allows inline script — the
-      // frame must never carry them. Schemes are matched AFTER stripping
+      // URL-bearing attributes: a `javascript:`/`data:` URI would run in the
+      // frame if it survived — the sandbox, the frame CSP and the webmail
+      // policy are layers behind this sanitizer, never a substitute for it —
+      // so the frame must never carry them. Schemes are matched AFTER stripping
       // control characters and whitespace (browsers ignore them inside the
       // scheme: java\tscript: runs like javascript:).
       if (

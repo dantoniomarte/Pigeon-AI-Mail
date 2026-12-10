@@ -245,30 +245,20 @@ export default function MailView({
   // The sandboxed frame reports its rendered height; sized to content (bounded)
   // so short mail does not show a tall empty panel or push actions off-screen.
   const [frameHeight, setFrameHeight] = useState<number | null>(null);
-  // F2: production CSP blocks the frame's inline bootstrap (script-src
-  // 'self' on srcdoc), so the height/scroll handshake cannot rely on scripts
-  // inside the frame. Height is measured from the frame element's layout via
-  // ResizeObserver on its documentElement (same-origin-less srcdoc still
-  // allows contentDocument access for about:srcdoc in Firefox/Chromium with
-  // sandbox allow-scripts? No: opaque origin BLOCKS contentDocument). The
-  // parent-side measurement below uses the iframe element box only.
+  // F2: the production policy is `script-src 'self'` with no
+  // `'unsafe-inline'` (Gitea #133), and a `srcdoc` frame INHERITS it, so the
+  // inline height reporter `buildEmailFrame` ships never runs in production.
+  // The parent-side handshake below is what the frame does where the policy
+  // permits it; with no `pigeon-frame-height` message the frame keeps the
+  // `.reader__frame` CSS clamp height, the fallback #86 documented as usable.
+  // Measuring the document from the parent is not an option: the sandbox keeps
+  // the origin opaque (no `allow-same-origin`), which is exactly what blocks
+  // `contentDocument` reads on a frame that renders a stranger's HTML.
   // O1: switching the theme rebuilds the frame document (new srcDoc), which
-  // resets its scroll to the top. Without the script channel the restore is
-  // impossible; instead the frame key includes the scheme so the reader
-  // scroll (parent .reader__scroll) is preserved naturally — the page-level
-  // scroll does not reset when the iframe content re-renders at the same
-  // element. The user's complaint is the INNER frame scroll; with a sized
-  // frame (auto-height dead → fixed 612px) the inner scroll resets. Restoring
-  // the inner position without scripts requires the scroll to live OUTSIDE
-  // the frame: keep the frame heightless (full document height) is not
-  // possible without measurement. So: measure via ResizeObserver on the
-  // frame element (its height animates with our style), and report the
-  // content height through the load event using a same-origin-free trick:
-  // about:srcdoc in Firefox exposes contentDocument.height for sandboxed
-  // frames — Chromium does not. Final approach: keep the bootstrap script but
-  // ALSO fix the prod CSP (server-side) to allow inline scripts in srcdoc
-  // frames; here, degrade gracefully: no height message -> frame keeps the
-  // CSS clamp height (still usable, as #86 documented).
+  // resets its scroll to the top. The restore below replays the last reported
+  // reading fraction, and only once a height has been reported; without the
+  // script channel the reader scroll lives in the parent `.reader__scroll`,
+  // which the srcDoc swap does not touch.
   // The one frame whose document may drive the layout handshake (Gitea #120).
   // Only one reader frame is mounted at a time (sent or received body), so a
   // single ref covers both.

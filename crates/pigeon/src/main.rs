@@ -773,21 +773,34 @@ async fn shutdown_signal() {
 /// `frame-ancestors 'none'` stop clickjacking, `no-referrer` keeps mailbox URLs
 /// out of third-party logs.
 ///
-/// # Why the CSP allows inline script and inline style
+/// # Why `script-src` is `'self'` and nothing more
 ///
-/// Both allowances are deliberate, not leftovers:
+/// The audit found `'unsafe-inline'` here (Gitea #133), which let any injected
+/// inline script run — the last browser-side barrier behind the stored-HTML
+/// injection of #118. The two bootstraps that used to be inline now ship as
+/// files (`/boot-theme.js`, `/boot-motion.js`, copied verbatim from
+/// `web/src/static`), so nothing inline is needed and an injected inline script
+/// is dead on arrival.
 ///
-/// * The **reader** renders message bodies in a sandboxed iframe (`srcdoc`, no
-///   `allow-same-origin`) whose document INHERITS this policy, and that document
-///   ships an inline height-report script plus theme-adapted `<style>` blocks.
-///   Dropping `'unsafe-inline'` would break auto-sizing and dark mode for every
-///   message. The frame's own stricter `default-src 'none'` meta still applies
-///   on top, so this policy is a floor, not the only line of defence.
-/// * `img-src *` is required by the reader's opt-in remote-image feature, which
-///   loads sender images through the inherited policy; the frame's meta policy
-///   (`default-src 'none'`) is what actually blocks them until the user opts in.
-/// * `data:`/`blob:` cover inline images and the client-side mbox/EML downloads.
-const WEBMAIL_CSP: &str = "default-src 'self'; script-src 'self' 'unsafe-inline'; \
+/// A deliberate consequence: the **reader** renders message bodies in a
+/// sandboxed iframe (`srcdoc`, no `allow-same-origin`) whose document INHERITS
+/// this policy, so the frame's inline height reporter no longer runs in
+/// production. The reader falls back to the frame's CSS clamp height (see
+/// `MailView`), and the frame keeps its own stricter `default-src 'none'` meta
+/// on top of this floor.
+///
+/// # Why `style-src` still allows inline style
+///
+/// That allowance is deliberate, not a leftover: the same inherited policy
+/// covers the frame's theme-adapted `<style>` blocks (the sender's sheets plus
+/// the dark override), and dropping it would break dark mode and the mail's own
+/// styling for every message.
+///
+/// `img-src *` is required by the reader's opt-in remote-image feature, which
+/// loads sender images through the inherited policy; the frame's meta policy
+/// (`default-src 'none'`) is what actually blocks them until the user opts in.
+/// `data:`/`blob:` cover inline images and the client-side mbox/EML downloads.
+const WEBMAIL_CSP: &str = "default-src 'self'; script-src 'self'; \
 style-src 'self' 'unsafe-inline'; img-src * data: blob:; connect-src 'self'; \
 font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
 frame-ancestors 'none'";
@@ -969,6 +982,103 @@ mod tests {
                 "no-store"
             );
         });
+    }
+
+    /// Gitea #133: the webmail CSP must never authorize inline script.
+    ///
+    /// The audit found `script-src 'self' 'unsafe-inline'` in production, which
+    /// let any injected inline script run — the browser-side barrier behind
+    /// #118 was missing. The SPA bootstraps now live in served files
+    /// (`/boot-theme.js`, `/boot-motion.js`), so the directive is `'self'` and
+    /// nothing else.
+    ///
+    /// The whole policy is pinned, not just `script-src`: the fix was a single
+    /// directive, so every other directive must come out unchanged. A silent
+    /// edit here (a re-added `'unsafe-inline'`, a dropped `frame-ancestors`) is
+    /// a security change and has to show up as a test change too.
+    #[test]
+    fn webmail_csp_never_allows_inline_script() {
+        let directives: Vec<(&str, &str)> = WEBMAIL_CSP
+            .split(';')
+            .map(str::trim)
+            .filter(|directive| !directive.is_empty())
+            .map(|directive| directive.split_once(' ').unwrap_or((directive, "")))
+            .collect();
+
+        let script_src = directives
+            .iter()
+            .find(|(name, _)| *name == "script-src")
+            .map(|(_, sources)| *sources)
+            .expect("the webmail CSP must declare script-src");
+        assert!(
+            !script_src.contains("'unsafe-inline'"),
+            "script-src must not allow inline script (Gitea #133): {script_src}"
+        );
+        assert!(
+            !script_src.contains("'unsafe-eval'"),
+            "script-src must not allow eval (Gitea #133): {script_src}"
+        );
+
+        assert_eq!(
+            directives,
+            vec![
+                ("default-src", "'self'"),
+                ("script-src", "'self'"),
+                // The reader's sandboxed frame inherits this policy and ships
+                // theme-adapted <style> blocks; inline STYLE stays required.
+                ("style-src", "'self' 'unsafe-inline'"),
+                ("img-src", "* data: blob:"),
+                ("connect-src", "'self'"),
+                ("font-src", "'self'"),
+                ("object-src", "'none'"),
+                ("base-uri", "'none'"),
+                ("form-action", "'self'"),
+                ("frame-ancestors", "'none'"),
+            ],
+            "the webmail policy changed: only script-src was meant to shrink (Gitea #133)"
+        );
+    }
+
+    /// Gitea #133: the entry point must not carry inline script either.
+    ///
+    /// `script-src 'self'` blocks an authored inline block outright, so a
+    /// re-added bootstrap would be dead in production — the page would paint
+    /// the wrong theme, and neither the build nor the type-check would notice.
+    /// The files the entry point loads are copied verbatim into `dist/` by
+    /// Vite, so they have to exist in the directory `web/vite.config.ts`
+    /// publishes.
+    #[test]
+    fn webmail_entry_point_loads_its_bootstraps_from_served_files() {
+        let web = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../web");
+        let html = std::fs::read_to_string(web.join("index.html")).expect("read web/index.html");
+
+        let open_tags: Vec<&str> = html.split("<script").skip(1).collect();
+        assert!(
+            !open_tags.is_empty(),
+            "web/index.html lost its script tags entirely"
+        );
+        for tag in &open_tags {
+            let attributes = tag.split('>').next().unwrap_or_default();
+            assert!(
+                attributes.contains("src="),
+                "inline `<script{attributes}>` in web/index.html: script-src 'self' blocks it, so the bootstrap would silently never run (Gitea #133)"
+            );
+        }
+
+        // `publicDir: 'src/static'` in web/vite.config.ts: Vite copies this
+        // directory into `dist/` as-is and serves it in dev.
+        for file in ["boot-theme.js", "boot-motion.js"] {
+            let path = web.join("src/static").join(file);
+            assert!(
+                path.is_file(),
+                "{} must exist: web/index.html loads it and the bundle serves it",
+                path.display()
+            );
+            assert!(
+                html.contains(file),
+                "web/index.html must load {file} as a served file (Gitea #133)"
+            );
+        }
     }
 
     #[test]
