@@ -638,7 +638,7 @@ impl OutboundSmtpClient {
             return Err(SmtpError::Protocol(format!(
                 "{host} greeted with {} instead of 220: {}",
                 banner.code,
-                banner.text()
+                reply_text(&banner)
             )));
         }
 
@@ -649,7 +649,7 @@ impl OutboundSmtpClient {
             return Err(SmtpError::Protocol(format!(
                 "{host} refused EHLO with {}: {}",
                 ehlo.code,
-                ehlo.text()
+                reply_text(&ehlo)
             )));
         }
 
@@ -662,9 +662,9 @@ impl OutboundSmtpClient {
             // next exchanger is tried.
             if starttls.code != 220 {
                 return Ok(if self.config.starttls == StartTlsMode::Required {
-                    self.starttls_missing(host, starttls.code, &starttls.text())
+                    self.starttls_missing(host, starttls.code, &reply_text(&starttls))
                 } else {
-                    self.starttls_refused(host, starttls.code, &starttls.text())
+                    self.starttls_refused(host, starttls.code, &reply_text(&starttls))
                 });
             }
             let stream = wire.into_stream();
@@ -724,13 +724,13 @@ impl OutboundSmtpClient {
                 format!(
                     "{host} requires authentication before it will take a sender ({} {}): configure {SMTP_OUT_ADDR_ENV} with a relay that accepts unauthenticated submission, or terminate the authentication upstream; deferred as an operator error, no suppression",
                     mail.code,
-                    mail.text()
+                    reply_text(&mail)
                 )
             } else {
                 format!(
                     "the sender was rejected at MAIL FROM ({} {}): a sender-side refusal blames no recipient, so the job defers instead of suppressing them",
                     mail.code,
-                    mail.text()
+                    reply_text(&mail)
                 )
             };
             return Ok(DeliveryResult::new(
@@ -760,7 +760,7 @@ impl OutboundSmtpClient {
                     format!(
                         "{host} requires authentication before it will take recipients ({recipient}: {} {}): operator/configuration error, not a recipient fault — deferred, no suppression",
                         reply.code,
-                        reply.text()
+                        reply_text(&reply)
                     ),
                 ));
             }
@@ -768,7 +768,7 @@ impl OutboundSmtpClient {
                 recipient: recipient.clone(),
                 status: DeliveryStatus::from_code(reply.code),
                 code: reply.code,
-                message: reply.text(),
+                message: reply_text(&reply),
             });
         }
 
@@ -814,7 +814,7 @@ impl OutboundSmtpClient {
                 host,
                 verdicts,
                 data.code,
-                &data.text(),
+                &reply_text(&data),
                 "DATA",
             ));
         }
@@ -828,7 +828,7 @@ impl OutboundSmtpClient {
                 host,
                 verdicts,
                 answer.code,
-                &answer.text(),
+                &reply_text(&answer),
                 "the message after DATA",
             ));
         }
@@ -841,10 +841,13 @@ impl OutboundSmtpClient {
             .filter(|verdict| verdict.status == DeliveryStatus::Bounced)
             .count();
         if bounced == 0 {
-            return Ok(
-                DeliveryResult::new(DeliveryStatus::Sent, host, answer.code, answer.text())
-                    .with_verdicts(verdicts),
-            );
+            return Ok(DeliveryResult::new(
+                DeliveryStatus::Sent,
+                host,
+                answer.code,
+                reply_text(&answer),
+            )
+            .with_verdicts(verdicts));
         }
         let delivered = verdicts.len() - bounced;
         Ok(DeliveryResult {
@@ -1216,7 +1219,23 @@ struct Wire {
     deadline: Instant,
 }
 
-const MAX_REPLY_BYTES: usize = 16 * 1024;
+/// How long one reply line may grow while waiting for its newline.
+const MAX_REPLY_LINE_BYTES: usize = 16 * 1024;
+
+/// Total size of one reply, CRLF included, across every line (Gitea #109).
+///
+/// The per-line cap bounds a **line**, not a reply: a peer streaming `250-`
+/// continuation lines without a terminator grows the line vector until the
+/// attempt budget expires. This is the reply-wide bound that ends it.
+const MAX_REPLY_BYTES: usize = 64 * 1024;
+
+/// Maximum number of lines in one reply (Gitea #109).
+const MAX_REPLY_LINES: usize = 1_000;
+
+/// Reply text is remote-controlled and reaches the event log and webhook
+/// payloads, so at most this many bytes of it are kept, after sanitizing
+/// (Gitea #110).
+const MAX_REPLY_TEXT_BYTES: usize = 512;
 
 impl Wire {
     fn new(stream: Stream, timeout: Duration, deadline: Instant) -> Self {
@@ -1283,8 +1302,20 @@ impl Wire {
     }
 
     /// Read one reply, consuming exactly one CRLF-terminated line at a time.
+    ///
+    /// A reply is bounded twice, because the per-line limit in [`Self::read_line`]
+    /// only bounds a **line**: [`MAX_REPLY_LINES`] and [`MAX_REPLY_BYTES`] bound
+    /// the whole reply, so a peer streaming `250-` continuation lines without ever
+    /// terminating is a protocol error instead of a buffer that grows until the
+    /// attempt budget expires (Gitea #109). Either violation is a `Protocol`
+    /// error, which the queue retries and never turns into a bounce.
+    ///
+    /// Reply **text** is a different matter: it is remote-controlled and reaches
+    /// the event log, so every consumer goes through [`reply_text`], which
+    /// sanitizes and truncates it (Gitea #110).
     async fn read_reply(&mut self) -> Result<Reply> {
         let mut lines: Vec<String> = Vec::new();
+        let mut total_bytes = 0usize;
         loop {
             let line = self.read_line().await?;
             let Some(line) = line else {
@@ -1297,8 +1328,19 @@ impl Wire {
                     "malformed reply line {line:?}"
                 )));
             }
-            lines.push(line.clone());
+            if lines.len() >= MAX_REPLY_LINES {
+                return Err(SmtpError::Protocol(format!(
+                    "peer sent more than {MAX_REPLY_LINES} reply lines"
+                )));
+            }
+            total_bytes = total_bytes.saturating_add(line.len() + 2);
+            if total_bytes > MAX_REPLY_BYTES {
+                return Err(SmtpError::Protocol(format!(
+                    "peer sent a reply above the total size limit of {MAX_REPLY_BYTES} bytes"
+                )));
+            }
             let terminator = line.as_bytes().get(3) == Some(&b' ') || line.len() == 3;
+            lines.push(line);
             if terminator {
                 return assemble_reply(&lines);
             }
@@ -1312,7 +1354,7 @@ impl Wire {
                 self.buffer.drain(..=position);
                 return Ok(Some(line.trim_end_matches('\r').to_string()));
             }
-            if self.buffer.len() > MAX_REPLY_BYTES {
+            if self.buffer.len() > MAX_REPLY_LINE_BYTES {
                 return Err(SmtpError::Protocol(
                     "peer sent a reply line above the size limit".to_string(),
                 ));
@@ -1328,6 +1370,37 @@ impl Wire {
             self.buffer.extend_from_slice(&chunk[..read]);
         }
     }
+}
+
+/// Strip control characters and cap `text` at [`MAX_REPLY_TEXT_BYTES`] bytes.
+///
+/// Remote reply text is written to the `events` table and into webhook payloads,
+/// where an ANSI escape sequence (ESC is a control character) would reach a
+/// terminal or a logging pipeline. The inbound side sanitizes `HELO` the same
+/// way (`server::sanitize_helo`); this is the outbound equivalent (Gitea #110).
+/// The truncation happens on a character boundary, so the result stays valid
+/// UTF-8.
+fn sanitize_reply_text(text: &str) -> String {
+    let mut sanitized = String::with_capacity(text.len().min(MAX_REPLY_TEXT_BYTES));
+    for character in text.chars() {
+        if character.is_control() {
+            continue;
+        }
+        if sanitized.len() + character.len_utf8() > MAX_REPLY_TEXT_BYTES {
+            break;
+        }
+        sanitized.push(character);
+    }
+    sanitized
+}
+
+/// The text of `reply`, sanitized and capped for a delivery message.
+///
+/// [`Reply::text`] joins every line, so the cap has to apply to the **joined**
+/// result: per-line sanitizing alone would still let a multi-line reply put up to
+/// [`MAX_REPLY_BYTES`] of remote text into the event log (Gitea #110).
+fn reply_text(reply: &Reply) -> String {
+    sanitize_reply_text(&reply.text())
 }
 
 /// Validate a complete multi-line reply.
@@ -1580,6 +1653,53 @@ mod tests {
     #[test]
     fn a_reply_without_a_numeric_code_is_a_protocol_error() {
         assert!(assemble_reply(&["hello there".to_string()]).is_err());
+    }
+
+    #[test]
+    fn reply_text_sanitizer_strips_control_characters() {
+        assert_eq!(
+            sanitize_reply_text("\x1b[31mrejected\x07 by policy\x00"),
+            "[31mrejected by policy"
+        );
+    }
+
+    #[test]
+    fn reply_text_sanitizer_keeps_short_text_verbatim() {
+        let text = "2.0.0 Ok: queued as fake";
+        assert_eq!(sanitize_reply_text(text), text);
+    }
+
+    #[test]
+    fn reply_text_sanitizer_truncates_on_a_character_boundary() {
+        let two_byte = sanitize_reply_text(&"é".repeat(MAX_REPLY_TEXT_BYTES));
+        assert_eq!(two_byte.len(), MAX_REPLY_TEXT_BYTES);
+        assert_eq!(two_byte.chars().count(), MAX_REPLY_TEXT_BYTES / 2);
+
+        // A multi-byte character that would straddle the cap is dropped whole.
+        let boundary = format!("{}{}", "a".repeat(MAX_REPLY_TEXT_BYTES - 1), "é");
+        assert_eq!(
+            sanitize_reply_text(&boundary).len(),
+            MAX_REPLY_TEXT_BYTES - 1
+        );
+    }
+
+    #[test]
+    fn reply_text_is_bounded_across_every_line() {
+        // `Reply::text` joins the lines, so the cap has to cover the joined
+        // text: two lines of 512 bytes must still yield one 512-byte message.
+        let reply = Reply::multiline(
+            550,
+            vec![
+                "a".repeat(MAX_REPLY_TEXT_BYTES),
+                "b".repeat(MAX_REPLY_TEXT_BYTES),
+            ],
+        );
+        let text = reply_text(&reply);
+        assert_eq!(text.len(), MAX_REPLY_TEXT_BYTES);
+        assert!(
+            !text.contains('b'),
+            "the cap covers the whole joined reply text: {text:?}"
+        );
     }
 
     #[test]

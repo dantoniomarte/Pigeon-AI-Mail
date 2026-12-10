@@ -326,6 +326,11 @@ pub struct FakeMxScript {
     /// wire (no angle brackets), so a test can refuse one sibling and accept the
     /// other in the same transaction.
     pub rcpt_replies: HashMap<String, String>,
+    /// Reply after the message data; `None` answers `250 2.0.0 Ok: queued as fake`.
+    ///
+    /// The reply text is remote-controlled and lands in `DeliveryResult::message`,
+    /// so this is how a test scripts a hostile one (Gitea #110).
+    pub data_reply: Option<String>,
 }
 
 impl FakeMxScript {
@@ -353,6 +358,17 @@ impl FakeMxScript {
                 .iter()
                 .map(|recipient| ((*recipient).to_string(), reply.to_string()))
                 .collect(),
+            ..Self::default()
+        }
+    }
+
+    /// Accept the message, answering the post-`DATA` command with `reply`.
+    ///
+    /// The reply text is remote-controlled and lands in `DeliveryResult::message`,
+    /// so this is how a test scripts a hostile one (Gitea #110).
+    pub fn accepting_data_with(reply: &str) -> Self {
+        Self {
+            data_reply: Some(reply.to_string()),
             ..Self::default()
         }
     }
@@ -861,7 +877,10 @@ async fn handle_fake_session(
                     recipients: recipients.clone(),
                     payload,
                 });
-                "250 2.0.0 Ok: queued as fake\r\n".to_string()
+                match &script.data_reply {
+                    Some(reply) => format!("{reply}\r\n"),
+                    None => "250 2.0.0 Ok: queued as fake\r\n".to_string(),
+                }
             }
             "QUIT" => {
                 let _ = write_half.write_all(b"221 2.0.0 Bye\r\n").await;

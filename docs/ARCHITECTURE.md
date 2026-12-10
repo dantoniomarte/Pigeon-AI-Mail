@@ -61,6 +61,10 @@ domains are marked terminal on the queue row and a job whose every recipient is
 local settles `sent` without opening a connection. Remote recipients are grouped
 by MX, connected over opportunistic STARTTLS, the MIME handed over, and
 per-domain verdicts recorded so a retry only targets outstanding domains.
+Every reply is bounded in line count and total size before it is buffered, and
+its text is stripped of control characters and truncated before it becomes the
+recorded delivery message (`events`, webhook payloads), so a hostile MX can
+neither grow client memory past the attempt budget nor forge terminal output.
 Within a domain the verdict is per **recipient**: an address whose `RCPT TO` was
 accepted is still delivered when a sibling was refused, and only the addresses
 that received a `5xx` at `RCPT TO` are ever suppressed. A `MAIL FROM` rejection
