@@ -3639,8 +3639,14 @@ fn enrolled_secret(body: &Value) -> Vec<u8> {
 }
 
 fn code_now(secret: &[u8]) -> String {
+    code_at(secret, pigeon_api::time::now_unix().max(0) as u64)
+}
+
+/// The TOTP code for `at` (unix seconds): a test needs the code of a
+/// neighbouring step, not only the current one, to exercise the skew window.
+fn code_at(secret: &[u8], at: u64) -> String {
     let totp = pigeon_crypto::Totp::try_new(secret).expect("totp");
-    totp.generate(pigeon_api::time::now_unix().max(0) as u64)
+    totp.generate(at)
 }
 
 impl TestApp {
@@ -4071,6 +4077,79 @@ async fn totp_enroll_activate_and_login_with_a_code_rejects_replay() {
         StatusCode::OK,
         "{:?}",
         no_second_factor.body
+    );
+}
+
+/// Gitea #124: the anti-replay counter must store the **highest** step the
+/// accepted code could have matched, not the wall-clock step.
+///
+/// A code for step N+1 submitted during step N is accepted through the +1 skew
+/// neighbour. Storing the wall-clock step (N) left the same code usable again at
+/// step N+1, where it matches exactly: one code, two logins. Storing
+/// `step + TOTP_WINDOW` spends every step the code could have matched.
+#[tokio::test]
+async fn a_totp_code_accepted_through_the_skew_step_cannot_be_replayed_in_the_next_step() {
+    let app = TestApp::new();
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+    let enroll = app
+        .post_with_session("/v1/account/2fa/enroll", &cookie, json!({}))
+        .await;
+    assert_eq!(enroll.status, StatusCode::OK, "{:?}", enroll.body);
+    let secret = enrolled_secret(&enroll.body);
+    let activate = app
+        .post_with_session(
+            "/v1/account/2fa/activate",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(activate.status, StatusCode::OK, "{:?}", activate.body);
+
+    // Start far enough inside the step that the first login cannot be served
+    // across the boundary the replay depends on (a request that straddles it
+    // would make the test pass for the wrong reason).
+    let now = pigeon_api::time::now_unix().max(0) as u64;
+    if now % 30 > 25 {
+        tokio::time::sleep(std::time::Duration::from_secs(30 - now % 30 + 2)).await;
+    }
+    let now = pigeon_api::time::now_unix().max(0) as u64;
+    // The NEXT step's code: during this step it only verifies through the +1 skew
+    // neighbour, which is exactly the acceptance the audit describes.
+    let skew_code = code_at(&secret, now + 30);
+    let first = app
+        .login(json!({"email": "owner@example.com", "code": skew_code.clone()}))
+        .await;
+    assert_eq!(
+        first.status,
+        StatusCode::OK,
+        "a code one step ahead is accepted inside the skew window: {:?}",
+        first.body
+    );
+
+    // One step later the very same code matches the *current* step. It is spent:
+    // the counter already holds N+1, so a second presentation is a replay.
+    let now = pigeon_api::time::now_unix().max(0) as u64;
+    tokio::time::sleep(std::time::Duration::from_secs(30 - now % 30 + 2)).await;
+    let replay = app
+        .login(json!({"email": "owner@example.com", "code": skew_code}))
+        .await;
+    replay.assert_problem(StatusCode::UNAUTHORIZED, "unauthorized");
+    assert!(
+        replay.body["detail"]
+            .as_str()
+            .expect("detail")
+            .contains("replay"),
+        "one code must buy exactly one login: {:?}",
+        replay.body
+    );
+    assert!(
+        !replay.headers.contains_key(header::SET_COOKIE),
+        "a replayed code must not issue a session"
     );
 }
 

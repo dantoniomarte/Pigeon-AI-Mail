@@ -21,10 +21,13 @@
 //! # Second factor
 //!
 //! `pigeon_crypto::Totp` verifies a code statelessly (RFC 6238, ±1 step). The
-//! replay obligation is this layer's: the accepted step is persisted with
-//! `Storage::set_totp_last_step`, which rejects any step that is not strictly
-//! greater than the stored one. Recovery codes are single-use for the same
-//! reason — the hash is removed from the list when it matches.
+//! replay obligation is this layer's: the step the accepted code **matched** — the
+//! highest one inside the skew window, resolved by `matched_step` — is persisted
+//! with `Storage::set_totp_last_step`, which rejects any step that is not strictly
+//! greater than the stored one. Storing the wall-clock step instead leaves a code
+//! accepted through the `+1` skew neighbour still matching its own step one window
+//! later, so one code buys two logins (Gitea #124). Recovery codes are single-use
+//! for the same reason — the hash is removed from the list when it matches.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::OnceLock;
@@ -374,6 +377,30 @@ pub fn new_recovery_codes() -> Vec<String> {
         .collect()
 }
 
+/// The RFC 6238 step `code` matches for `now`, inside the ±[`TOTP_WINDOW`] skew
+/// window — the **highest** one when several match.
+///
+/// [`Totp::verify`] answers "accepted or not" and deliberately does not say which
+/// candidate matched. This resolves the counter so the anti-replay row can store
+/// the code's own step (Gitea #124). Every candidate is checked in ascending order
+/// with no early exit, and each check is `Totp::verify` with a zero window at that
+/// exact step, so the constant-time comparison stays in `pigeon_crypto` and the
+/// work — therefore the timing — does not depend on which step matched.
+fn matched_step(totp: &Totp, code: &str, now: u64) -> Option<i64> {
+    let now_step = (now / TOTP_STEP_SECS) as i64;
+    let mut matched = None;
+    for delta in -i64::from(TOTP_WINDOW)..=i64::from(TOTP_WINDOW) {
+        let Some(step) = now_step.checked_add(delta).filter(|step| *step >= 0) else {
+            continue;
+        };
+        let at = (step as u64) * TOTP_STEP_SECS;
+        if totp.verify(code, at, 0) {
+            matched = Some(step);
+        }
+    }
+    matched
+}
+
 /// Verify a TOTP or recovery code against an account's enrollment.
 ///
 /// Returns `Ok(true)` only when the code was accepted **and consumed**: the TOTP
@@ -390,13 +417,16 @@ pub fn consume_second_factor(
             .map_err(internal)?;
         let totp = Totp::try_new(&secret).map_err(internal)?;
         let now = time::now_unix().max(0) as u64;
-        if !totp.verify(code, now, TOTP_WINDOW) {
+        // Record the step the code **matched**, never the wall-clock step (Gitea
+        // #124). A code for step N submitted during step N-1 is accepted through
+        // the `+1` skew neighbour; storing the wall-clock step (N-1) left it
+        // matching its own step one window later, so one code bought two logins.
+        // Storing the matched step spends every step the code could have matched
+        // (`set_totp_last_step` takes only a strictly greater step), so the second
+        // presentation is always a replay.
+        let Some(step) = matched_step(&totp, code, now) else {
             return Ok(false);
-        }
-        // Record *this* step: the code is spent for the whole window, including
-        // the neighbour steps it might have matched, so a second presentation is
-        // always a replay.
-        let step = (now / TOTP_STEP_SECS) as i64;
+        };
         return state
             .store
             .set_totp_last_step(account_id, step)
