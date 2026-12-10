@@ -50,7 +50,7 @@ Queues a message for delivery. Returns **202** (not 201, and not Resend's 200 �
 | Field | Rules |
 |---|---|
 | `from` | Required. A managed address of the caller's account (its own address, a sender alias assigned to it, or — when the account holds a catch-all assignment — any **unclaimed** local part on that catch-all domain) — anything else is `403 from-not-allowed`. |
-| `to`/`cc`/`bcc` | **Total recipients across the three ≤ 50.** Bcc is envelope-only and **never appears in the generated MIME** nor in any response. |
+| `to`/`cc`/`bcc` | **Total recipients across the three ≤ 50.** Bcc is envelope-only and **never appears in the generated MIME** nor in any response. A recipient on the account's suppression list refuses the **whole** request with `422 validation` (`errors[].code: suppressed`): nothing is stored or queued and the address is never silently stripped (see [Suppressions](#suppressions)). |
 | `subject` | Required unless `template_id`. ≤ 998 chars. |
 | `html` / `text` | At least one of both (or a template). |
 | `headers` | Custom headers. **Server-set denylist**: `From, To, Cc, Bcc, Reply-To, Return-Path, Received, Message-ID, Date, Content-Type, Content-Transfer-Encoding, DKIM-Signature, Authentication-Results`. Names/values containing CR/LF → `422`. Unknown fields in the body → `422` (schemas are closed). |
@@ -115,7 +115,7 @@ One invalid item never blocks the rest.
   "mx": { "host": "mx1.example.org", "tls": "TLSv1.3" }, "e2e": "sealed" }
 ```
 
-Lifecycle: `queued → scheduled → sending → sent | deferred {next_attempt_at, attempts} | bounced {code, reason, hard} | failed {reason} | cancelled`. Hard bounces auto-add the recipient to suppressions (removable via `/v1/suppressions`).
+Lifecycle: `queued → scheduled → sending → sent | deferred {next_attempt_at, attempts} | bounced {code, reason, hard} | failed {reason} | cancelled`. Hard bounces auto-add the recipient to suppressions (removable via `/v1/suppressions`). A recipient suppressed before delivery is skipped with an `email.suppressed` event; a message whose every outstanding recipient is suppressed settles as `failed` without an SMTP attempt.
 
 `?raw=true` returns `{id, mime}` — the exact generated MIME. **Only for sandbox-origin messages**: a sandbox key requesting a non-sandbox message gets `403`.
 
@@ -406,6 +406,13 @@ Domain matching is case-insensitive and the rule is keyed by domain alone, so a 
 ## Suppressions
 
 `GET /v1/suppressions` (page) · `POST /v1/suppressions` {addresses≤100, reason: manual|bounce|complaint} · `DELETE /v1/suppressions/{address}`. Hard bounces add automatically; removal is an explicit operator action.
+
+The list is enforced on both sides of the queue:
+
+- **Send time.** `POST /v1/emails` — and every caller that shares its pipeline: batch, template test-sends, draft send and the MCP `send_email` tool — refuses the **whole request** with `422 validation` when any `to`/`cc`/`bcc` recipient is on the account's list. The problem detail and `errors[]` name the suppressed address (`code: suppressed`). The recipient is never silently stripped and nothing is stored or queued. Mixed recipient lists are refused too: drop the suppressed address and resend explicitly.
+- **Delivery time.** The worker re-reads the list before attempting a queued message, because a suppression can land after the send was accepted. A suppressed recipient is skipped without an SMTP transaction and with no new suppression row, and the message timeline records `email.suppressed`. The other recipients of the same message still go out; when every outstanding recipient is suppressed, the job settles as `failed` without opening a connection.
+
+Matching is on the normalized address (local-part case folded, domain lowercased), the same identity the list deduplicates on, and it is scoped to the sending account.
 
 ## WKD — publishing your users' keys
 

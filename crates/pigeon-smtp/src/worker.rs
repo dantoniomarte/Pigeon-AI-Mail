@@ -15,6 +15,12 @@
 //! | `Bounced` (hard) | `queue_complete` + suppression | `email.bounced` |
 //! | local failure | `queue_complete` | `email.failed` |
 //!
+//! Before any attempt, recipients on the sending account's suppression list are
+//! skipped with an `email.suppressed` event: the list can grow after the message
+//! was queued, so the send path's refusal is not enough (`docs/API.md`
+//! "Suppressions"). A job whose every outstanding recipient is suppressed
+//! completes as `failed` without opening a connection.
+//!
 //! # The claim lease provably outlives one attempt
 //!
 //! The lease ([`DEFAULT_LEASE_SECS`], 300 s) only protects a live worker if no
@@ -133,6 +139,7 @@ use std::time::Duration;
 
 use pigeon_api::db::ApiDb;
 use pigeon_api::dkim::open_private_key;
+use pigeon_api::handlers::suppressions::suppressed_recipients;
 use pigeon_api::webhooks::{NoWebhooks, WebhookEmitter, WebhookEvent};
 use pigeon_core::EmailAddress;
 use pigeon_crypto::MasterKey;
@@ -438,7 +445,7 @@ impl QueueWorker {
         // Retry safety: an earlier attempt may already have delivered to some of
         // these domains. Delivering to them again is duplicate mail, so they are
         // filtered out before the client ever opens a connection.
-        let outstanding: Vec<EmailAddress> = prepared
+        let mut outstanding: Vec<EmailAddress> = prepared
             .recipients
             .iter()
             .filter(|recipient| {
@@ -462,6 +469,49 @@ impl QueueWorker {
             )
             .await;
             return self.complete(&job, "already delivered").await;
+        }
+
+        // S2: the suppression list can grow after a message was queued, so the
+        // send path's early gate is not enough. Re-read it here, before any local
+        // copy or SMTP transaction; a suppressed recipient is skipped (never
+        // retried) and leaves an event, but never a new suppression row. Unlike
+        // `accept`, only the offending mailbox is dropped: the caller already
+        // chose to queue this message, and the remaining recipients still go out.
+        let suppressed = match self.suppressed(prepared.account_id, &outstanding).await {
+            Ok(suppressed) => suppressed,
+            Err(reason) => {
+                // Cannot prove the recipients are allowed. Sending would defeat
+                // the compliance control, so defer instead of guessing.
+                tracing::error!(
+                    message_id = job.message_id,
+                    %reason,
+                    "could not read the suppression list"
+                );
+                self.record_event(job.message_id, "email.deferred", &reason)
+                    .await;
+                return self.fail(&job, &reason).await;
+            }
+        };
+        if !suppressed.is_empty() {
+            let suppressed_set: BTreeSet<String> = suppressed.iter().cloned().collect();
+            for address in &suppressed {
+                self.record_event(
+                    job.message_id,
+                    "email.suppressed",
+                    &format!("{address} is on the suppression list; skipped before delivery"),
+                )
+                .await;
+            }
+            outstanding.retain(|recipient| !suppressed_set.contains(&recipient.normalized()));
+            if outstanding.is_empty() {
+                tracing::info!(
+                    message_id = job.message_id,
+                    suppressed = suppressed.len(),
+                    "every recipient is suppressed: settling without a connection"
+                );
+                self.settle_status(&prepared, "failed").await;
+                return self.complete(&job, "suppressed").await;
+            }
         }
 
         // Issue #100: recipients hosted by this deployment are stored directly
@@ -799,6 +849,25 @@ impl QueueWorker {
         }
     }
 
+    /// The recipients this account has suppressed at delivery time.
+    ///
+    /// Runs on the blocking pool because `ApiDb` is a blocking `rusqlite`
+    /// handle. A lookup failure is returned to the caller, which defers the job:
+    /// delivering without being able to read the list would defeat the
+    /// compliance control.
+    async fn suppressed(
+        &self,
+        account_id: i64,
+        recipients: &[EmailAddress],
+    ) -> std::result::Result<Vec<String>, String> {
+        let db = Arc::clone(&self.db);
+        let recipients = recipients.to_vec();
+        tokio::task::spawn_blocking(move || suppressed_recipients(&db, account_id, &recipients))
+            .await
+            .map_err(|error| format!("suppression lookup task failed: {error}"))?
+            .map_err(|error| error.to_string())
+    }
+
     /// Add hard-bounced recipients to the account's suppression list.
     ///
     /// Suppression is scoped to the sending account (the message owner), not to
@@ -839,6 +908,12 @@ impl QueueWorker {
             })
     }
 
+    /// Re-arm the job for a later attempt (`queue_fail` + backoff).
+    ///
+    /// This is the **deferred/retry** path used by transient DNS/MX and
+    /// suppression-lookup failures, not the terminal local-failure settlement
+    /// (`complete` after `email.failed`). `queue_fail` dead-letters only once
+    /// `max_attempts` is spent.
     async fn fail(&self, job: &ClaimedJob, reason: &str) -> Result<()> {
         let backoff = backoff_secs(job.attempts);
         tracing::info!(

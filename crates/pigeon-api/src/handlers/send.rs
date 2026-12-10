@@ -53,6 +53,7 @@ use store::{NewMessage, Storage};
 
 use crate::auth::ApiKeyContext;
 use crate::db::{EmailRow, NewEmail, SendReservation};
+use crate::handlers::suppressions::suppressed_recipients;
 use crate::handlers::{
     blocking, bool_param, enum_param, int_param, opt_param, Params, ProblemJson,
 };
@@ -297,6 +298,34 @@ pub async fn cancel_email(
     }
 }
 
+/// `422` naming every suppressed recipient of a refused send.
+///
+/// One field error per address keeps the machine-readable half simple
+/// (`errors[].code == "suppressed"`); the detail names them too, so a client that
+/// only logs the problem still sees which mailbox stopped the request.
+fn suppressed_recipient_problem(addresses: &[String]) -> Problem {
+    let errors = addresses
+        .iter()
+        .map(|address| {
+            FieldError::with_code(
+                "recipients",
+                "suppressed",
+                format!("{address} is on the account's suppression list"),
+            )
+        })
+        .collect();
+    Problem::new(
+        StatusCode::UNPROCESSABLE_ENTITY,
+        ProblemType::Validation,
+        format!(
+            "suppressed recipient(s): {}; the request was refused and nothing was queued. \
+             Remove a suppression with DELETE /v1/suppressions/{{address}} before sending",
+            addresses.join(", ")
+        ),
+    )
+    .with_errors(errors)
+}
+
 /// Refuse a `from` the caller may not use.
 ///
 /// Allowed:
@@ -383,6 +412,25 @@ pub(crate) fn accept(
 
     let template = render_template(state, context.account_id, &request)?;
     let send = request.validate(template.as_ref()).map_err(validation)?;
+
+    // Compliance control: a recipient on the account's suppression list refuses
+    // the whole request before anything is reserved, stored or queued. The list
+    // is deliberately not a filter — silently stripping the address would tell
+    // the caller the mail went out when it never did (`docs/API.md`
+    // "Suppressions"). The delivery worker re-checks, so this is the early gate,
+    // not the only one.
+    let recipients: Vec<EmailAddress> = send
+        .to
+        .iter()
+        .chain(send.cc.iter())
+        .chain(send.bcc.iter())
+        .cloned()
+        .collect();
+    let suppressed =
+        suppressed_recipients(&state.db, context.account_id, &recipients).map_err(Problem::from)?;
+    if !suppressed.is_empty() {
+        return Err(suppressed_recipient_problem(&suppressed));
+    }
 
     // Identity before work: a caller may only send as its own account or as an
     // alias an administrator assigned to it. The check runs before the id

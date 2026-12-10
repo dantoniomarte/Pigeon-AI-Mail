@@ -1,10 +1,12 @@
 //! Suppressions: the recipients this account must never mail again.
 //!
-//! The table is a *list of addresses plus why*, not a mail-sending feature: v0.1
-//! stores and pages it, the delivery pipeline will consult it, and hard bounces
-//! will add rows automatically. Manual adds are capped at 100 per call and
-//! deduplicated case-insensitively (an address differing only in local-part case
-//! is the same mailbox).
+//! The table is a *list of addresses plus why*, not a mail-sending feature: hard
+//! bounces add rows automatically, the send path refuses a request naming a
+//! suppressed recipient (`422`, nothing is stored or queued), and the delivery
+//! worker re-checks before every attempt so a suppression added after a message
+//! was queued still stops its `RCPT TO` (`email.suppressed`, no SMTP attempt).
+//! Manual adds are capped at 100 per call and deduplicated case-insensitively
+//! (an address differing only in local-part case is the same mailbox).
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::StatusCode;
@@ -14,7 +16,7 @@ use pigeon_core::EmailAddress;
 use store::Storage;
 
 use crate::auth::ApiKeyContext;
-use crate::db::SuppressionRow;
+use crate::db::{ApiDb, SuppressionRow};
 use crate::handlers::{blocking, int_param, Params, ProblemJson};
 use crate::models::{PageMeta, SuppressionCreate, SuppressionPage, SuppressionView};
 use crate::problem::{not_found, validation, FieldError, Problem};
@@ -24,6 +26,57 @@ use crate::state::AppState;
 const MAX_ADDRESSES: usize = 100;
 /// Reasons the contract defines.
 const REASONS: [&str; 3] = ["manual", "bounce", "complaint"];
+
+/// Page size for the shared suppression lookup.
+///
+/// `ApiDb` exposes the account's list as a page, not as a single-address lookup;
+/// a send names at most a few dozen recipients, so the scan stops as soon as
+/// every distinct recipient matched (or the last page was read) instead of
+/// loading a long list into memory.
+const LOOKUP_PAGE: i64 = 500;
+
+/// The `recipients` this account has suppressed, as normalized addresses.
+///
+/// This is the enforcement primitive shared by `accept` (which refuses the whole
+/// send) and the delivery worker (which skips the recipient before `RCPT TO`).
+/// Matching is on the normalized form, exactly like the
+/// `(account_id, address_norm)` uniqueness the table itself uses, so
+/// `Victim@Example.org` cannot dodge a `victim@example.org` row. The list is
+/// scoped to the account: one account's bounce never silences another's mail.
+pub fn suppressed_recipients(
+    db: &ApiDb,
+    account_id: i64,
+    recipients: &[EmailAddress],
+) -> store::Result<Vec<String>> {
+    let mut wanted: std::collections::BTreeSet<String> =
+        recipients.iter().map(EmailAddress::normalized).collect();
+    if wanted.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut suppressed = Vec::new();
+    let mut offset = 0;
+    loop {
+        let (rows, total) = db.suppression_page(account_id, LOOKUP_PAGE, offset)?;
+        for row in &rows {
+            let Ok(address) = EmailAddress::parse(row.address.trim()) else {
+                // Rows are validated on insert; a corrupt row cannot match a
+                // recipient, and treating it as a wildcard would block mail.
+                continue;
+            };
+            let normalized = address.normalized();
+            if wanted.remove(&normalized) {
+                suppressed.push(normalized);
+                if wanted.is_empty() {
+                    return Ok(suppressed);
+                }
+            }
+        }
+        offset += rows.len() as i64;
+        if rows.is_empty() || offset >= total {
+            return Ok(suppressed);
+        }
+    }
+}
 
 /// `GET /v1/suppressions` — page of suppressed recipients.
 pub async fn list_suppressions(

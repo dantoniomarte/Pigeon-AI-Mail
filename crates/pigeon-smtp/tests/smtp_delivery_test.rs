@@ -272,6 +272,232 @@ async fn a_hard_bounce_suppresses_the_recipient_and_stops_retrying() {
     assert_eq!(email.status, "bounced");
 }
 
+/// The send path cannot know about a suppression added after the message was
+/// queued, so the worker re-checks before delivery: the recipient is skipped with
+/// an `email.suppressed` event, no SMTP transaction is opened and the worker does
+/// not write a suppression of its own.
+#[tokio::test]
+async fn a_recipient_suppressed_after_enqueue_is_skipped_without_an_smtp_attempt() {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["a@example.org"],
+        "already suppressed",
+        "body",
+    );
+    // Added *after* the send was accepted: only the delivery-time check sees it.
+    let recipient = pigeon_core::EmailAddress::parse("a@example.org").expect("address");
+    env.db
+        .insert_suppressions(account_id, &[recipient], "complaint", Some("manual"))
+        .expect("suppress");
+
+    let fake = FakeMx::start(false).await;
+    let worker = worker(
+        &env,
+        client_for(&fake, StartTlsMode::Opportunistic),
+        "test-suppressed",
+    );
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+
+    assert_eq!(
+        fake.count(),
+        0,
+        "a suppressed recipient must never open an SMTP transaction"
+    );
+
+    let events = env.store.list_events(message_id).expect("events");
+    let suppressed: Vec<_> = events
+        .iter()
+        .filter(|(kind, _, _)| kind == "email.suppressed")
+        .collect();
+    assert_eq!(
+        suppressed.len(),
+        1,
+        "exactly one suppression event: {events:?}"
+    );
+    assert!(
+        suppressed[0].1.contains("a@example.org"),
+        "the event names the skipped recipient: {}",
+        suppressed[0].1
+    );
+    assert!(
+        !events.iter().any(|(kind, _, _)| kind == "email.bounced"),
+        "a suppressed recipient was never attempted, so it cannot bounce: {events:?}"
+    );
+
+    // No suppression write: the pre-existing row keeps its reason and source.
+    let (rows, total) = env
+        .db
+        .suppression_page(account_id, 10, 0)
+        .expect("suppressions");
+    assert_eq!(
+        total, 1,
+        "the worker must not add a suppression of its own: {rows:?}"
+    );
+    assert_eq!(rows[0].reason, "complaint");
+    assert_eq!(rows[0].source.as_deref(), Some("manual"));
+
+    assert_eq!(
+        env.queue_rows_for(message_id),
+        0,
+        "the skipped job is settled"
+    );
+    let email = env
+        .db
+        .email_by_public_id(account_id, &public_id)
+        .expect("email row")
+        .expect("email row present");
+    assert_eq!(
+        email.status, "failed",
+        "nothing was delivered, so the lifecycle must not claim `sent`"
+    );
+}
+
+/// Suppression is per recipient, not per message: the sibling on another domain
+/// is still delivered, and only the suppressed mailbox is skipped.
+#[tokio::test]
+async fn a_mixed_recipient_list_delivers_the_unsuppressed_siblings() {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, _public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["a@example.org", "carol@example.net"],
+        "one is suppressed",
+        "body",
+    );
+    let recipient = pigeon_core::EmailAddress::parse("a@example.org").expect("address");
+    env.db
+        .insert_suppressions(account_id, &[recipient], "complaint", Some("manual"))
+        .expect("suppress");
+
+    let fake = FakeMx::start(false).await;
+    let worker = worker(
+        &env,
+        client_for(&fake, StartTlsMode::Opportunistic),
+        "test-mixed-suppressed",
+    );
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+
+    assert_eq!(
+        fake.count(),
+        1,
+        "only the unsuppressed recipient is attempted"
+    );
+    assert_eq!(
+        fake.recipient_sets(),
+        vec![vec!["carol@example.net".to_string()]],
+        "the suppressed recipient never reaches RCPT TO"
+    );
+    let events = env.store.list_events(message_id).expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(kind, _, _)| kind == "email.suppressed")
+            .count(),
+        1,
+        "{events:?}"
+    );
+    assert!(
+        events.iter().any(|(kind, _, _)| kind == "email.sent"),
+        "the delivered sibling still settles the job as sent: {events:?}"
+    );
+}
+
+/// A transient failure to read the suppression list must not lose the message:
+/// the attempt stops (compliance gate), but the queue row is re-armed with
+/// backoff exactly like a DNS/MX failure, so a later attempt still delivers.
+#[tokio::test]
+async fn a_suppression_lookup_failure_defers_and_the_retry_delivers() {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["carol@example.org"],
+        "lookup failure",
+        "body",
+    );
+    let fake = FakeMx::start(false).await;
+    let worker = worker(
+        &env,
+        client_for(&fake, StartTlsMode::Opportunistic),
+        "test-suppression-lookup-failure",
+    );
+
+    // Make the lookup itself fail: the table is the only input it reads.
+    let conn = rusqlite::Connection::open(&env.db_path).expect("open db");
+    conn.execute_batch("DROP TABLE api_suppressions")
+        .expect("drop the suppression table");
+
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+    assert_eq!(
+        fake.count(),
+        0,
+        "nothing may be sent when the suppression list cannot be read"
+    );
+    assert_eq!(
+        env.queue_rows_for(message_id),
+        1,
+        "the job is re-armed for a retry, never completed"
+    );
+    let attempts: i64 = conn
+        .query_row(
+            "SELECT attempts FROM queue WHERE message_id = ?1",
+            [message_id],
+            |row| row.get(0),
+        )
+        .expect("the retry row still exists");
+    assert!(attempts >= 1, "the failed attempt is counted: {attempts}");
+    let events = env.store.list_events(message_id).expect("events");
+    assert!(
+        events.iter().any(|(kind, _, _)| kind == "email.deferred"),
+        "the transient failure is recorded as deferred: {events:?}"
+    );
+    assert!(
+        !events.iter().any(|(kind, _, _)| kind == "email.failed"),
+        "a transient lookup failure must not fail the message: {events:?}"
+    );
+    let email = env
+        .db
+        .email_by_public_id(account_id, &public_id)
+        .expect("email row")
+        .expect("email row present");
+    assert_eq!(
+        email.status, "queued",
+        "the lifecycle is not settled failed"
+    );
+
+    // Restore the lookup and make the backoff due: the same job now delivers.
+    conn.execute_batch(
+        "CREATE TABLE api_suppressions (
+            id           INTEGER PRIMARY KEY,
+            account_id   INTEGER NOT NULL,
+            address      TEXT NOT NULL,
+            address_norm TEXT NOT NULL,
+            reason       TEXT NOT NULL,
+            source       TEXT NULL,
+            created_at   TEXT NOT NULL DEFAULT (datetime('now')),
+            UNIQUE (account_id, address_norm)
+        );",
+    )
+    .expect("restore the suppression table");
+    drop(conn);
+    env.make_queue_due(message_id);
+
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+    assert_eq!(fake.count(), 1, "the retry delivers once the lookup works");
+    assert_eq!(env.queue_rows_for(message_id), 0);
+    let email = env
+        .db
+        .email_by_public_id(account_id, &public_id)
+        .expect("email row")
+        .expect("email row present");
+    assert_eq!(email.status, "sent");
+}
+
 #[tokio::test]
 async fn a_deferred_delivery_is_requeued_with_backoff() {
     let env = TestEnv::new();

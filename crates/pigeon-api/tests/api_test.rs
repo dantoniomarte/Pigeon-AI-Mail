@@ -1543,6 +1543,86 @@ async fn suppressions_page_add_and_remove() {
     missing.assert_problem(StatusCode::NOT_FOUND, "not-found");
 }
 
+/// A suppressed recipient refuses the **whole** send: the list is a compliance
+/// control, not a filter, so the request is `422` and nothing is stored or
+/// queued. Silently stripping the recipient would tell the caller the mail went
+/// out when it never did.
+#[tokio::test]
+async fn a_suppressed_recipient_refuses_the_whole_send_before_anything_is_queued() {
+    let app = TestApp::new();
+    let added = app
+        .post(
+            "/v1/suppressions",
+            Some(&app.full_key),
+            json!({"addresses": ["victim@example.org"], "reason": "complaint"}),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+
+    // The list matches on the normalized address, so case cannot dodge it.
+    let refused = app
+        .post(
+            "/v1/emails",
+            Some(&app.full_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["Victim@Example.ORG"],
+                "subject": "still there?",
+                "text": "hello",
+            }),
+        )
+        .await;
+    refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    let errors = refused.body["errors"].as_array().expect("field errors");
+    assert!(
+        errors.iter().any(|error| error["message"]
+            .as_str()
+            .is_some_and(|message| message.contains("victim@example.org"))),
+        "the refusal names the suppressed address: {:?}",
+        refused.body
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM api_messages"), 0);
+
+    // Mixed recipients are the same request, not a partial send: one suppressed
+    // address refuses the message, and the deliverable sibling is not queued
+    // alone. The caller decides whether to drop it and resend explicitly.
+    let mixed = app
+        .post(
+            "/v1/emails",
+            Some(&app.full_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["carol@example.org"],
+                "cc": ["victim@example.org"],
+                "subject": "mixed",
+                "text": "hello",
+            }),
+        )
+        .await;
+    mixed.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+
+    // The refusal is scoped to the suppressed address: another recipient still
+    // goes through.
+    let accepted = app
+        .post(
+            "/v1/emails",
+            Some(&app.full_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["carol@example.org"],
+                "subject": "allowed",
+                "text": "hello",
+            }),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 1);
+}
+
 // ---------------------------------------------------------------------------
 // Receive surface and probes
 // ---------------------------------------------------------------------------
