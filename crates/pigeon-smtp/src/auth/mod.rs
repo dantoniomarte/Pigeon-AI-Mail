@@ -68,14 +68,23 @@ impl Default for AuthVerdicts {
 impl AuthVerdicts {
     /// The `Authentication-Results` header value (RFC 8601, simplified).
     pub fn authentication_results(&self, hostname: &str) -> String {
-        let spf_part = format!(
-            "spf={} smtp.mailfrom={}",
-            self.spf.as_str(),
-            self.spf.domain
-        );
+        // RFC 8601 §2.7.2: the null reverse-path is rendered as `<>`, never as
+        // an empty (and therefore malformed) property value.
+        let mailfrom = if self.spf.domain.is_empty() {
+            "<>"
+        } else {
+            self.spf.domain.as_str()
+        };
+        let spf_part = format!("spf={} smtp.mailfrom={mailfrom}", self.spf.as_str());
         let dkim_part = match &self.dkim {
             DkimSummary::None => "dkim=none".to_string(),
-            DkimSummary::Pass(domains) => format!("dkim=pass header.d={}", domains.join(" ")),
+            // RFC 8601 §2.7.2: each signature's domain is its own method
+            // instance; `header.d=a b` would leave `b` as a stray token.
+            DkimSummary::Pass(domains) => domains
+                .iter()
+                .map(|domain| format!("dkim=pass header.d={domain}"))
+                .collect::<Vec<_>>()
+                .join("; "),
             DkimSummary::Fail(_) => "dkim=fail".to_string(),
             DkimSummary::TempError(_) => "dkim=temperror".to_string(),
         };
@@ -111,7 +120,16 @@ pub fn evaluate(
     parsed: &crate::server::ParsedMessage,
 ) -> Result<AuthVerdicts> {
     // SPF: check the envelope sender's domain against the connecting IP.
-    let spf_result = spf::check(dns, peer_ip, mail_from_domain);
+    // RFC 7208 §2.1: a null reverse-path has no domain to authorize, so the
+    // result is `none` — the empty name is never looked up.
+    let spf_result = if mail_from_domain.is_empty() {
+        spf::SpfResult {
+            verdict: spf::SpfVerdict::None,
+            domain: String::new(),
+        }
+    } else {
+        spf::check(dns, peer_ip, mail_from_domain)
+    };
 
     // DKIM: verify every DKIM-Signature header against the message.
     let dkim_result = verify_dkim(dns, parsed);
@@ -237,4 +255,23 @@ fn parse_dkim_tags(value: &str) -> std::collections::BTreeMap<String, String> {
         }
     }
     tags
+}
+
+#[cfg(test)]
+mod fmt_tests {
+    use super::*;
+
+    #[test]
+    fn authentication_results_keeps_each_dkim_domain_a_separate_method() {
+        let verdicts = AuthVerdicts {
+            dkim: DkimSummary::Pass(vec!["a.example".to_string(), "b.example".to_string()]),
+            ..AuthVerdicts::default()
+        };
+        assert_eq!(
+            verdicts.authentication_results("mail.example.org"),
+            "mail.example.org; spf=none smtp.mailfrom=<>; \
+             dkim=pass header.d=a.example; dkim=pass header.d=b.example; \
+             dmarc=none header.from="
+        );
+    }
 }

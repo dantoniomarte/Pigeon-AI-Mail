@@ -76,9 +76,14 @@ failure answers `451` so the sender retries, and a catch-all `discard` rule or
 an all-paused `route` still answers `250` so the sender cannot enumerate
 mailboxes) → `DATA` → parse MIME → evaluate SPF/DKIM/DMARC → seal the body at
 rest → store through `store_local_copies` → `email.received` event, which the
-same funnel hands to the webhook dispatcher (see below). The HELO/EHLO reply and
-the `Received:` trace header echo the **sanitized** argument only, so a client
-cannot put control bytes on the wire or into a stored header.
+same funnel hands to the webhook dispatcher (see below). `MAIL FROM:<>` — the
+null reverse-path a bounce/DSN uses (RFC 5321 §4.5.5) — is accepted and
+delivered to the hosted `To:` owner like any other message; its SPF result is
+`none` (RFC 7208 §2.1) and no `From:` header is synthesized for it. The
+SPF/DKIM/DMARC verdicts are also written as an `Authentication-Results:` header
+(RFC 8601) on top of the sealed document, next to `Received:`. The HELO/EHLO
+reply and the `Received:` trace header echo the **sanitized** argument only, so
+a client cannot put control bytes on the wire or into a stored header.
 
 **Notify (webhooks)**: both funnels — the delivery worker's `record_event` and
 `store_local_copies`'s `email.received` — call `WebhookEmitter::emit`, which is

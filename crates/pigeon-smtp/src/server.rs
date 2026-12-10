@@ -297,7 +297,9 @@ pub(crate) struct Session {
     helo: Option<String>,
     /// True after `EHLO` (capabilities advertised), false after `HELO`.
     esmtp: bool,
-    mail_from: Option<EmailAddress>,
+    /// `None` until `MAIL FROM:`; `Some(ReversePath::Null)` is the accepted
+    /// empty path `<>` (a bounce, RFC 5321 §4.5.5), so `DATA` stays legal.
+    mail_from: Option<ReversePath>,
     recipients: Vec<EmailAddress>,
     commands: u32,
     /// True after a successful STARTTLS handshake: a second STARTTLS is
@@ -438,7 +440,10 @@ impl Session {
                 ));
             }
         }
-        self.mail_from = Some(parsed.sender);
+        self.mail_from = Some(match parsed.sender {
+            Some(sender) => ReversePath::Mailbox(sender),
+            None => ReversePath::Null,
+        });
         Action::Reply(Reply::new(250, "2.1.0 Ok"))
     }
 
@@ -500,14 +505,45 @@ impl Session {
 struct Envelope {
     peer: SocketAddr,
     helo: String,
-    mail_from: EmailAddress,
+    mail_from: ReversePath,
     recipients: Vec<EmailAddress>,
+}
+
+/// The reverse-path of an SMTP transaction (RFC 5321 §4.1.2).
+///
+/// `Null` is the empty path `<>` a bounce/DSN uses (RFC 5321 §4.5.5). It is
+/// deliberately distinct from `None` on [`Session::mail_from`], which means
+/// "MAIL was not issued yet": `DATA` is only legal after a MAIL, null or not.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ReversePath {
+    /// `MAIL FROM:<>`: no sender domain to authorize, SPF is `none`.
+    Null,
+    Mailbox(EmailAddress),
+}
+
+impl ReversePath {
+    /// The envelope sender domain; empty for the null path, which RFC 7208
+    /// §2.1 says must never be looked up (SPF is `none`).
+    fn domain(&self) -> &str {
+        match self {
+            ReversePath::Null => "",
+            ReversePath::Mailbox(address) => address.domain(),
+        }
+    }
+
+    fn mailbox(&self) -> Option<&EmailAddress> {
+        match self {
+            ReversePath::Null => None,
+            ReversePath::Mailbox(address) => Some(address),
+        }
+    }
 }
 
 /// Arguments of a `MAIL FROM:` command.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct MailFromArgs {
-    pub sender: EmailAddress,
+    /// `None` for the null reverse-path `<>` (a bounce, RFC 5321 §4.5.5).
+    pub sender: Option<EmailAddress>,
     /// `SIZE=` parameter, when the client declared one.
     pub size: Option<u64>,
 }
@@ -538,13 +574,16 @@ fn split_path(rest: &str) -> std::result::Result<(&str, &str), String> {
 pub(crate) fn parse_mail_from(argument: &str) -> std::result::Result<MailFromArgs, String> {
     let rest = strip_keyword(argument, "FROM").ok_or_else(|| "5.5.4 expected FROM:".to_string())?;
     let (address, parameters) = split_path(rest)?;
-    if address.is_empty() {
-        // A null reverse-path is a bounce. v0.1 has nowhere to file one (there
-        // is no bounce mailbox yet), so it is refused rather than mis-stored.
-        return Err("5.1.7 null reverse-path is not accepted".to_string());
-    }
-    let sender = EmailAddress::parse(address)
-        .map_err(|error| format!("5.1.7 invalid sender address: {error}"))?;
+    // RFC 5321 §4.5.5: bounces and DSNs MUST use the null reverse-path, so
+    // `<>` is a valid sender — represented as no mailbox, not a rejection.
+    let sender = if address.is_empty() {
+        None
+    } else {
+        Some(
+            EmailAddress::parse(address)
+                .map_err(|error| format!("5.1.7 invalid sender address: {error}"))?,
+        )
+    };
 
     let mut size = None;
     for parameter in parameters.split_whitespace() {
@@ -1058,15 +1097,20 @@ fn ingest_message(
         .addresses("From")
         .into_iter()
         .next()
-        .unwrap_or_else(|| envelope.mail_from.clone());
-
-    // The stored document is the received bytes with our trace header on top, so
-    // the copy a user reads shows how it arrived. Storage itself (grouping,
-    // sealing, inserting) is the shared local-delivery path (issue #100).
-    let received = received_header(&context.hostname, envelope);
-    let mut document = Vec::with_capacity(received.len() + raw.len());
-    document.extend_from_slice(received.as_bytes());
-    document.extend_from_slice(&raw);
+        .or_else(|| envelope.mail_from.mailbox().cloned())
+        .unwrap_or_else(|| {
+            // A null reverse-path with no From: header leaves the document
+            // byte-for-byte as received — no From is synthesized. The row still
+            // needs a sender, so it is attributed to the local mailer-daemon of
+            // the recipient's domain.
+            let domain = envelope
+                .recipients
+                .first()
+                .expect("ingest is only reached with an accepted recipient")
+                .domain();
+            EmailAddress::parse(&format!("MAILER-DAEMON@{domain}"))
+                .expect("a valid recipient domain yields a valid address")
+        });
 
     let subject_for_event = decode_rfc2047(parsed.header("Subject").unwrap_or_default());
 
@@ -1096,6 +1140,23 @@ fn ingest_message(
         envelope.peer,
         auth_verdicts.event_detail()
     );
+
+    // The stored document is the received bytes with our trace headers on top,
+    // so the copy a user reads shows how it arrived and how it authenticated.
+    // `Authentication-Results` (RFC 8601, issue #116) records the same
+    // SPF/DKIM/DMARC verdicts the event detail carries. Storage itself
+    // (grouping, sealing, inserting) is the shared local-delivery path
+    // (issue #100).
+    let received = received_header(&context.hostname, envelope);
+    let authentication_results = format!(
+        "Authentication-Results: {}\r\n",
+        auth_verdicts.authentication_results(&context.hostname)
+    );
+    let mut document =
+        Vec::with_capacity(received.len() + authentication_results.len() + raw.len());
+    document.extend_from_slice(received.as_bytes());
+    document.extend_from_slice(authentication_results.as_bytes());
+    document.extend_from_slice(&raw);
 
     // Enforcement (issue #114): apply the published DMARC policy instead of
     // only recording it. `p=reject` refuses the message before anything is
@@ -1839,11 +1900,14 @@ mod tests {
     fn mail_from_parses_size_and_allows_spaces_around_the_path() {
         let parsed =
             parse_mail_from("FROM: <Dana@Example.org> SIZE=1024 BODY=8BITMIME").expect("parses");
-        assert_eq!(parsed.sender.to_string(), "Dana@example.org");
+        assert_eq!(
+            parsed.sender.expect("a sender").to_string(),
+            "Dana@example.org"
+        );
         assert_eq!(parsed.size, Some(1024));
 
         let plain = parse_mail_from("from:<a@b.co>").expect("case-insensitive keyword");
-        assert_eq!(plain.sender.to_string(), "a@b.co");
+        assert_eq!(plain.sender.expect("a sender").to_string(), "a@b.co");
         assert_eq!(plain.size, None);
     }
 
@@ -1853,13 +1917,25 @@ mod tests {
             "TO:<a@b.co>",
             "FROM:a@b.co",
             "FROM:<a@b.co",
-            "FROM:<>",
             "FROM:<not-an-address>",
             "FROM:<a@b.co> SIZE=lots",
         ] {
             let error = parse_mail_from(argument).expect_err(argument);
             assert!(error.starts_with('5'), "{argument} -> {error}");
         }
+    }
+
+    #[test]
+    fn mail_from_accepts_the_null_reverse_path() {
+        // RFC 5321 §4.5.5: a bounce/DSN is sent with `MAIL FROM:<>`, so the
+        // empty reverse-path is accepted (issue #115), not malformed.
+        let null = parse_mail_from("FROM:<>").expect("null reverse-path is accepted");
+        assert_eq!(null.sender, None);
+        assert_eq!(null.size, None);
+
+        let sized = parse_mail_from("FROM:<> SIZE=1024").expect("null path with SIZE");
+        assert_eq!(sized.sender, None);
+        assert_eq!(sized.size, Some(1024));
     }
 
     #[test]
@@ -1969,7 +2045,9 @@ mod tests {
         let envelope = Envelope {
             peer: "203.0.113.7:4444".parse().expect("peer"),
             helo: "sender.example".to_string(),
-            mail_from: EmailAddress::parse("dana@example.org").expect("address"),
+            mail_from: ReversePath::Mailbox(
+                EmailAddress::parse("dana@example.org").expect("address"),
+            ),
             recipients: vec![EmailAddress::parse("carol@example.com").expect("address")],
         };
         let header = received_header("pigeon.local", &envelope);

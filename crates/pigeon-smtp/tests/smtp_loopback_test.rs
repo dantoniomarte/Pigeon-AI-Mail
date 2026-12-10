@@ -166,6 +166,136 @@ async fn inbound_message_is_stored_sealed_and_decryptable_with_the_master_key() 
 }
 
 #[tokio::test]
+async fn a_null_reverse_path_dsn_is_stored_for_the_hosted_recipient() {
+    // Issue #115: RFC 5321 §4.5.5 requires bounces and DSNs to use the null
+    // reverse-path. Refusing `MAIL FROM:<>` permanently dropped every delivery
+    // failure report, so users never learned their outbound mail failed.
+    let env = TestEnv::new();
+    let account_id = env.account("carol@example.com");
+    let server = Arc::new(InboundSmtpServer::new(
+        Arc::clone(&env.store),
+        Arc::clone(&env.db),
+        Arc::clone(&env.master_key),
+        ServerConfig::default(),
+    ));
+    let (address, stop) = start_inbound(server).await;
+
+    let mut client = RawClient::connect(address).await;
+    assert_eq!(client.read_reply().await.0, 220);
+    assert_eq!(client.ehlo("mx.sender.example").await.0, 250);
+    let (code, text) = client.send("MAIL FROM:<>").await;
+    assert_eq!(code, 250, "the null reverse-path is a valid sender: {text}");
+    assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+    assert_eq!(client.send("DATA").await.0, 354);
+
+    // DSN-shaped: no From header, just the report for the failed delivery.
+    let message = concat!(
+        "To: carol@example.com\r\n",
+        "Subject: Delivery Status Notification (Failure)\r\n",
+        "Content-Type: text/plain; charset=utf-8\r\n",
+        "\r\n",
+        "Your message could not be delivered.\r\n",
+    );
+    let (code, text) = client.data(message).await;
+    assert_eq!(code, 250, "the bounce is accepted: {text}");
+    assert_eq!(client.send("QUIT").await.0, 221);
+
+    let rows = env.store.list_messages(account_id, 10, 0).expect("listing");
+    assert_eq!(rows.len(), 1, "the DSN was delivered: {rows:?}");
+    assert_eq!(rows[0].subject, "Delivery Status Notification (Failure)");
+
+    let body = env.open_body(account_id, rows[0].id);
+    assert!(
+        body.contains("Your message could not be delivered."),
+        "{body}"
+    );
+    // The received bytes are preserved as-is: the null sender must not be
+    // materialized as an invented `From:` header (the bounce names its
+    // originator in its own headers/body, if at all).
+    let headers = body.split("\r\n\r\n").next().unwrap_or_default();
+    assert!(
+        !headers.contains("\r\nFrom:") && !headers.starts_with("From:"),
+        "no synthetic From header: {body}"
+    );
+    // The null reverse-path is visible to the authentication trace: RFC 7208
+    // §2.1 makes SPF `none` (no domain to authorize), not an empty lookup.
+    assert!(headers.contains("Authentication-Results:"), "{body}");
+    assert!(headers.contains("spf=none"), "{body}");
+    assert!(headers.contains("smtp.mailfrom=<>"), "{body}");
+
+    let _ = stop.send(());
+}
+
+#[tokio::test]
+async fn the_stored_copy_carries_the_authentication_results_header() {
+    // Issue #116: SPF/DKIM/DMARC were computed but only the `Received` trace
+    // header was stored, so the reader never saw the verdicts.
+    let env = TestEnv::new();
+    let account_id = env.account("carol@example.com");
+    let server = Arc::new(InboundSmtpServer::new(
+        Arc::clone(&env.store),
+        Arc::clone(&env.db),
+        Arc::clone(&env.master_key),
+        ServerConfig::default(),
+    ));
+    let (address, stop) = start_inbound(server).await;
+
+    let mut client = RawClient::connect(address).await;
+    assert_eq!(client.read_reply().await.0, 220);
+    assert_eq!(client.ehlo("sender.example").await.0, 250);
+    assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+    assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+    assert_eq!(client.send("DATA").await.0, 354);
+    let message = concat!(
+        "From: Dana <dana@example.org>\r\n",
+        "To: carol@example.com\r\n",
+        "Subject: auth results\r\n",
+        "\r\n",
+        "body\r\n",
+    );
+    assert_eq!(client.data(message).await.0, 250);
+
+    let rows = env.store.list_messages(account_id, 10, 0).expect("listing");
+    assert_eq!(rows.len(), 1, "one stored copy: {rows:?}");
+    let body = env.open_body(account_id, rows[0].id);
+    let header = body
+        .lines()
+        .find(|line| line.starts_with("Authentication-Results:"))
+        .unwrap_or_else(|| panic!("no Authentication-Results header: {body}"));
+    assert!(header.contains("pigeon.local"), "{header}");
+    assert!(header.contains("spf="), "{header}");
+    assert!(
+        header.contains("dkim=none"),
+        "no signature to verify: {header}"
+    );
+    assert!(header.contains("dmarc="), "{header}");
+
+    // It is a trace header: added with `Received` and ahead of the message's
+    // own headers, so it cannot be mistaken for sender-supplied content.
+    let auth_at = body
+        .find("Authentication-Results:")
+        .expect("auth header position");
+    assert!(
+        body.find("Received:").expect("Received header") < auth_at,
+        "{body}"
+    );
+    assert!(
+        auth_at < body.find("From: Dana").expect("message From header"),
+        "{body}"
+    );
+
+    // The event detail the server already wrote is unchanged (additive header).
+    let events = env.store.list_events(rows[0].id).expect("events");
+    let received = events
+        .iter()
+        .find(|(kind, _, _)| kind == "email.received")
+        .expect("an email.received event");
+    assert!(received.1.contains("auth=spf:"), "{}", received.1);
+
+    let _ = stop.send(());
+}
+
+#[tokio::test]
 async fn inbound_content_language_is_captured_and_sanitized() {
     let env = TestEnv::new();
     let account_id = env.account("carol@example.com");
