@@ -676,14 +676,20 @@ impl SendRequest {
                 continue;
             }
             if let Some(content_id) = attachment.content_id.as_deref() {
+                // Same bound as `filename`: both are rendered inside a quoted
+                // MIME parameter, and a `Content-ID` longer than 255 bytes has
+                // no more right to be accepted than a long filename (Gitea
+                // #158). Only emptiness and unsafe bytes used to be checked, so
+                // a 256-byte printable-ASCII value slipped through.
                 if content_id.is_empty()
+                    || content_id.len() > 255
                     || has_header_break(content_id)
                     || has_unsafe_mime_param(content_id)
                 {
                     errors.push(FieldError::with_code(
                         format!("{field}.content_id"),
                         "invalid",
-                        "content_id must be non-empty printable ASCII without quotes, angle brackets, semicolons or backslashes",
+                        "content_id must be 1-255 printable ASCII characters without quotes, angle brackets, semicolons or backslashes",
                     ));
                     continue;
                 }
@@ -2183,6 +2189,44 @@ mod tests {
             assert_eq!(send.attachments[0].filename, filename);
             assert_eq!(send.attachments[0].content_id.as_deref(), Some("receipt"));
         }
+    }
+
+    /// Gitea #158 (WP12 `R3-CONTENT-ID-LENGTH`): `content_id` is rendered inside
+    /// a quoted MIME parameter exactly like `filename` (see `mime.rs`), so it
+    /// carries the same `1..=255` bound. Only emptiness and unsafe bytes used to
+    /// be checked, so a 256-byte printable-ASCII value passed validation and
+    /// produced a header the contract does not allow.
+    #[test]
+    fn attachment_content_id_length_is_bounded_like_the_filename() {
+        let longest = "a".repeat(255);
+        let mut json = valid();
+        json["attachments"] = serde_json::json!([{
+            "filename": "receipt.pdf",
+            "content": "aGVsbG8=",
+            "content_id": longest,
+        }]);
+        let send = request(json)
+            .validate(None)
+            .expect("a 255-byte content_id is inside the bound");
+        assert_eq!(
+            send.attachments[0].content_id.as_deref(),
+            Some(longest.as_str())
+        );
+
+        let mut json = valid();
+        json["attachments"] = serde_json::json!([{
+            "filename": "receipt.pdf",
+            "content": "aGVsbG8=",
+            "content_id": "a".repeat(256),
+        }]);
+        let errors = request(json).validate(None).unwrap_err();
+        assert!(
+            errors
+                .iter()
+                .any(|error| error.field == "attachments[0].content_id"
+                    && error.code.as_deref() == Some("invalid")),
+            "a 256-byte content_id must be refused with a field error: {errors:?}"
+        );
     }
 
     #[test]

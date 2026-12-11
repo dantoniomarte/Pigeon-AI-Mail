@@ -50,11 +50,11 @@ Queues a message for delivery. Returns **202** (not 201, and not Resend's 200 �
 | Field | Rules |
 |---|---|
 | `from` | Required. A managed address of the caller's account (its own address, a sender alias assigned to it, or — when the account holds a catch-all assignment — any **unclaimed** local part on that catch-all domain) — anything else is `403 from-not-allowed`. |
-| `to`/`cc`/`bcc` | **Total recipients across the three ≤ 50.** Bcc is envelope-only and **never appears in the generated MIME** nor in any response. A recipient on the account's suppression list refuses the **whole** request with `422 validation` (`errors[].code: suppressed`): nothing is stored or queued and the address is never silently stripped (see [Suppressions](#suppressions)). |
+| `to`/`cc`/`bcc` | **Total recipients across the three ≤ 50.** Bcc is envelope-only and **never appears in the generated MIME** nor in any response. A recipient on the account's suppression list refuses the **whole** request with `422 validation` (`errors[].code: suppressed`): nothing is stored or queued and the address is never silently stripped. A suppressed `to`/`cc` address is named; a suppressed `bcc` refuses just the same but is reported as an address-free `errors[].field: bcc` entry, because bcc never appears in a response (see [Suppressions](#suppressions)). |
 | `subject` | Required unless `template_id`. ≤ 998 chars. |
 | `html` / `text` | At least one of both (or a template). |
 | `headers` | Custom headers. **Server-set denylist**: `From, To, Cc, Bcc, Reply-To, Return-Path, Received, Message-ID, Date, Content-Type, Content-Transfer-Encoding, DKIM-Signature, Authentication-Results`. Names/values containing CR/LF → `422`. Unknown fields in the body → `422` (schemas are closed). |
-| `attachments` | ≤ 10 per message, ≤ 25 MB decoded total (base64 request body ≤ 35 MB → `413` beyond); `content` is base64; `filename` is 1–255 printable ASCII characters without `"`, `<`, `>`, `;` or `\`; `content_id` follows the same rule and makes the part inline (`cid:receipt`). |
+| `attachments` | ≤ 10 per message, ≤ 25 MB decoded total (base64 request body ≤ 35 MB → `413` beyond); `content` is base64; `filename` is 1–255 printable ASCII characters without `"`, `<`, `>`, `;` or `\`; `content_id` follows the same rule (same 1–255 bound) and makes the part inline (`cid:receipt`). |
 | `tags` | ≤ 10, each `[a-z0-9-]{1,40}`. |
 | `template_id` + `variables` | Render a stored template; `{{variables}}` substituted in subject/html/text. |
 | `scheduled_at` | Future ISO 8601; message stays `scheduled` until then. |
@@ -115,7 +115,7 @@ One invalid item never blocks the rest.
   "mx": { "host": "mx1.example.org", "tls": "TLSv1.3" }, "e2e": "sealed" }
 ```
 
-Lifecycle: `queued → scheduled → sending → sent | deferred {next_attempt_at, attempts} | bounced {code, reason, hard} | failed {reason} | cancelled`. Hard bounces auto-add the recipient to suppressions (removable via `/v1/suppressions`). A recipient suppressed before delivery is skipped with an `email.suppressed` event; a message whose every outstanding recipient is suppressed settles as `failed` without an SMTP attempt.
+Lifecycle: `queued → scheduled → sending → sent | deferred {next_attempt_at, attempts} | bounced {code, reason, hard} | failed {reason} | cancelled`. Hard bounces auto-add the recipient to suppressions (removable via `/v1/suppressions`). A recipient suppressed before delivery is skipped with one `email.suppressed` event per recipient (not per attempt); a message whose every outstanding recipient is suppressed settles as `failed` without an SMTP attempt.
 
 `?raw=true` returns `{id, mime}` — the exact generated MIME. **Only for sandbox-origin messages**: a sandbox key requesting a non-sandbox message gets `403`.
 
@@ -409,8 +409,8 @@ Domain matching is case-insensitive and the rule is keyed by domain alone, so a 
 
 The list is enforced on both sides of the queue:
 
-- **Send time.** `POST /v1/emails` — and every caller that shares its pipeline: batch, template test-sends, draft send and the MCP `send_email` tool — refuses the **whole request** with `422 validation` when any `to`/`cc`/`bcc` recipient is on the account's list. The problem detail and `errors[]` name the suppressed address (`code: suppressed`). The recipient is never silently stripped and nothing is stored or queued. Mixed recipient lists are refused too: drop the suppressed address and resend explicitly.
-- **Delivery time.** The worker re-reads the list before attempting a queued message, because a suppression can land after the send was accepted. A suppressed recipient is skipped without an SMTP transaction and with no new suppression row, and the message timeline records `email.suppressed`. The other recipients of the same message still go out; when every outstanding recipient is suppressed, the job settles as `failed` without opening a connection.
+- **Send time.** `POST /v1/emails` — and every caller that shares its pipeline: batch, template test-sends, draft send and the MCP `send_email` tool — refuses the **whole request** with `422 validation` when any `to`/`cc`/`bcc` recipient is on the account's list. A suppressed `to`/`cc` address is named in the problem detail and in one `errors[]` entry per address (`code: suppressed`). A suppressed **bcc** is refused just the same and is **never named**: bcc does not appear in any response, and the problem body is one (it lands in logs and error trackers too), so it is reported as a single address-free `errors[]` entry with `field: bcc`, `code: suppressed`, plus a count in the detail. The recipient is never silently stripped and nothing is stored or queued. Mixed recipient lists are refused too: drop the suppressed address and resend explicitly.
+- **Delivery time.** The worker re-reads the list before attempting a queued message, because a suppression can land after the send was accepted. A suppressed recipient is skipped without an SMTP transaction and with no new suppression row, and the message timeline records `email.suppressed` **once per recipient**, however many attempts the job makes — a retry caused by a deferred sibling re-reads the list but does not repeat the event. The event names a `to`/`cc` recipient; a `bcc` recipient is identified only by its slot in the stored envelope (`blind-copy recipient 2/3`), because the timeline is a response and never carries a bcc address. The other recipients of the same message still go out; when every outstanding recipient is suppressed, the job settles as `failed` without opening a connection.
 
 Matching is on the normalized address (local-part case folded, domain lowercased), the same identity the list deduplicates on, and it is scoped to the sending account.
 

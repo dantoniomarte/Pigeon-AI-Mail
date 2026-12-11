@@ -3010,8 +3010,13 @@ components:
           type: string
           maxLength: 255
       description: 'Total recipients across to+cc+bcc ≤ 50. Attachments ≤ 25 MB total (base64-inflated
-        ≤ 35 MB request body → 413 beyond). Idempotency dedup: the key is held until the send completes
-        AND for 24 h after — scheduled sends are covered for their whole horizon. The `local:` prefix is
+        ≤ 35 MB request body → 413 beyond). A recipient on the account''s suppression list refuses the
+        whole request with 422 (`errors[].code: suppressed`) and nothing is stored or queued: a suppressed
+        to/cc address is named in the detail and in one errors[] entry per address, while a suppressed bcc
+        refuses the same way but is never named (an address-free `field: bcc` error plus a count in the
+        detail), because bcc never appears in a response. Idempotency dedup: the key is held until the
+        send completes AND for 24 h after — scheduled sends are covered for their whole horizon. The
+        `local:` prefix is
         reserved for local-delivery retry keys: a client key starting with it is a `422` (`code:
         reserved`).
 
@@ -3032,7 +3037,10 @@ components:
           description: server validates base64; ≤ 25 MB decoded, 25 MB total across attachments
         content_id:
           type: string
-          description: inline reference as cid:content_id
+          minLength: 1
+          maxLength: 255
+          description: 'Inline reference as cid:content_id. Same rule as filename: 1-255 printable
+            ASCII characters without ", <, >, ; or \ (422 otherwise).'
     E2e:
       type: string
       description: 'Payload protection actually in force (docs/e2ee-model.md layer 3).

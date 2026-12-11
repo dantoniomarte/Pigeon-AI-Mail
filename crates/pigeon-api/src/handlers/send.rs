@@ -298,13 +298,25 @@ pub async fn cancel_email(
     }
 }
 
-/// `422` naming every suppressed recipient of a refused send.
+/// The tail every suppression refusal shares: the outcome and the way out.
+const SUPPRESSION_REFUSAL: &str =
+    "the request was refused and nothing was queued. Remove a suppression with \
+     DELETE /v1/suppressions/{address} before sending";
+
+/// `422` refusing a send that names suppressed recipients.
 ///
-/// One field error per address keeps the machine-readable half simple
-/// (`errors[].code == "suppressed"`); the detail names them too, so a client that
-/// only logs the problem still sees which mailbox stopped the request.
-fn suppressed_recipient_problem(addresses: &[String]) -> Problem {
-    let errors = addresses
+/// The visible half keeps the shape it always had: one field error per address
+/// (`errors[].code == "suppressed"`) plus the addresses in the detail, so a client
+/// that only logs the problem still sees which mailbox stopped the request.
+///
+/// A suppressed **bcc** refuses the request exactly like the others but is never
+/// named: `docs/API.md` promises that bcc never appears in *any* response, and this
+/// problem body is one — it reaches logs, tickets and error trackers, not only the
+/// caller who typed the address. The refusal is still machine-detectable: a single
+/// address-free `bcc` field error carries `code: suppressed`, and the detail counts
+/// the hidden matches instead of listing them.
+fn suppressed_recipient_problem(named: &[String], hidden: usize) -> Problem {
+    let mut errors: Vec<FieldError> = named
         .iter()
         .map(|address| {
             FieldError::with_code(
@@ -314,14 +326,39 @@ fn suppressed_recipient_problem(addresses: &[String]) -> Problem {
             )
         })
         .collect();
+    if hidden > 0 {
+        errors.push(FieldError::with_code(
+            "bcc",
+            "suppressed",
+            format!(
+                "{hidden} bcc recipient(s) are on the account's suppression list; the address \
+                 is withheld because bcc never appears in a response"
+            ),
+        ));
+    }
+    let detail = if named.is_empty() {
+        // Only blind copies matched: the refusal still has to say enough for the
+        // caller to act on it without the addresses.
+        format!(
+            "suppressed recipient(s): {hidden} bcc recipient(s), withheld because bcc never \
+             appears in a response; {SUPPRESSION_REFUSAL}"
+        )
+    } else if hidden == 0 {
+        format!(
+            "suppressed recipient(s): {}; {SUPPRESSION_REFUSAL}",
+            named.join(", ")
+        )
+    } else {
+        format!(
+            "suppressed recipient(s): {} (plus {hidden} bcc recipient(s), withheld: bcc never \
+             appears in a response); {SUPPRESSION_REFUSAL}",
+            named.join(", ")
+        )
+    };
     Problem::new(
         StatusCode::UNPROCESSABLE_ENTITY,
         ProblemType::Validation,
-        format!(
-            "suppressed recipient(s): {}; the request was refused and nothing was queued. \
-             Remove a suppression with DELETE /v1/suppressions/{{address}} before sending",
-            addresses.join(", ")
-        ),
+        detail,
     )
     .with_errors(errors)
 }
@@ -429,7 +466,19 @@ pub(crate) fn accept(
     let suppressed =
         suppressed_recipients(&state.db, context.account_id, &recipients).map_err(Problem::from)?;
     if !suppressed.is_empty() {
-        return Err(suppressed_recipient_problem(&suppressed));
+        // A match on a blind copy refuses the request, but its address stays out of
+        // the refusal: bcc never appears in a response (`docs/API.md`). The split is
+        // on the normalized form the lookup itself matches on.
+        let visible: std::collections::BTreeSet<String> = send
+            .to
+            .iter()
+            .chain(send.cc.iter())
+            .map(EmailAddress::normalized)
+            .collect();
+        let (named, hidden): (Vec<String>, Vec<String>) = suppressed
+            .into_iter()
+            .partition(|address| visible.contains(address));
+        return Err(suppressed_recipient_problem(&named, hidden.len()));
     }
 
     // Identity before work: a caller may only send as its own account or as an

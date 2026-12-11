@@ -1623,6 +1623,111 @@ async fn a_suppressed_recipient_refuses_the_whole_send_before_anything_is_queued
     assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 1);
 }
 
+/// Gitea #159 (WP8 S2): the gate looks at `to`/`cc`/`bcc`, but `docs/API.md`
+/// promises that **bcc never appears in a response**. A suppressed blind copy
+/// therefore still refuses the whole request while its address — in the spelling
+/// the caller sent and in the normalized form — appears nowhere in the `422`.
+/// Suppressed `to`/`cc` recipients keep being named, because that is what the
+/// caller wrote in the header.
+#[tokio::test]
+async fn a_suppressed_bcc_refuses_the_send_without_naming_it() {
+    let app = TestApp::new();
+    let added = app
+        .post(
+            "/v1/suppressions",
+            Some(&app.full_key),
+            json!({
+                "addresses": ["hidden@example.org", "victim@example.org"],
+                "reason": "complaint"
+            }),
+        )
+        .await;
+    assert_eq!(added.status, StatusCode::CREATED, "{:?}", added.body);
+
+    // Only a blind copy is suppressed: the request is still refused, but the
+    // address is not reported anywhere in the problem.
+    let refused = app
+        .post(
+            "/v1/emails",
+            Some(&app.full_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["carol@example.org"],
+                "bcc": ["Hidden@Example.ORG"],
+                "subject": "bcc refusal",
+                "text": "hello",
+            }),
+        )
+        .await;
+    refused.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    let rendered = refused.body.to_string();
+    assert!(
+        !rendered.to_ascii_lowercase().contains("hidden@example.org"),
+        "a suppressed bcc must not appear in the problem: {rendered}"
+    );
+    let errors = refused.body["errors"].as_array().expect("field errors");
+    let hidden = errors
+        .iter()
+        .find(|error| error["field"] == "bcc")
+        .unwrap_or_else(|| panic!("the refusal still points at the bcc set: {rendered}"));
+    assert_eq!(hidden["code"], "suppressed", "{rendered}");
+    assert!(
+        !hidden["message"]
+            .as_str()
+            .unwrap_or_default()
+            .to_ascii_lowercase()
+            .contains("hidden@example.org"),
+        "the field error keeps the address out too: {rendered}"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 0);
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM api_messages"), 0);
+
+    // Mixed: the suppressed `cc` recipient is still named exactly as before, and
+    // the suppressed bcc in the same request stays absent.
+    let mixed = app
+        .post(
+            "/v1/emails",
+            Some(&app.full_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["carol@example.org"],
+                "cc": ["victim@example.org"],
+                "bcc": ["hidden@example.org"],
+                "subject": "mixed",
+                "text": "hello",
+            }),
+        )
+        .await;
+    mixed.assert_problem(StatusCode::UNPROCESSABLE_ENTITY, "validation");
+    let rendered = mixed.body.to_string();
+    assert!(
+        rendered.to_ascii_lowercase().contains("victim@example.org"),
+        "a suppressed to/cc recipient is still named: {rendered}"
+    );
+    assert!(
+        !rendered.to_ascii_lowercase().contains("hidden@example.org"),
+        "the suppressed bcc of the same request stays out: {rendered}"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM queue"), 0);
+
+    // The refusal is still scoped to the suppressed addresses: a clean request
+    // goes through.
+    let accepted = app
+        .post(
+            "/v1/emails",
+            Some(&app.full_key),
+            json!({
+                "from": "owner@example.com",
+                "to": ["carol@example.org"],
+                "subject": "allowed",
+                "text": "hello",
+            }),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+}
+
 // ---------------------------------------------------------------------------
 // Receive surface and probes
 // ---------------------------------------------------------------------------

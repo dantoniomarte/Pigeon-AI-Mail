@@ -406,6 +406,118 @@ async fn a_mixed_recipient_list_delivers_the_unsuppressed_siblings() {
     );
 }
 
+/// Gitea #159 (WP8 S3): the worker re-reads the suppression list on **every**
+/// attempt, so a job retried after a sibling recipient deferred used to append a
+/// fresh `email.suppressed` event each time. One suppressed recipient now keeps
+/// one event for the message, and a blind-copy recipient is never named — the
+/// timeline is a response like any other (`docs/API.md`: bcc never appears in
+/// one).
+#[tokio::test]
+async fn a_retry_keeps_one_suppression_event_and_never_names_a_blind_copy() {
+    let env = TestEnv::new();
+    let account_id = env.account("dana@pigeonmail.dev");
+    let (message_id, _public_id) = env.queue_outbound(
+        account_id,
+        "dana@pigeonmail.dev",
+        &["carol@example.net"],
+        "one hidden recipient, one deferral",
+        "body",
+    );
+    // The bcc lives on the **envelope** only; the header lists never carry it.
+    append_envelope_only_recipient(&env, message_id, "hidden@example.org");
+    let recipient = pigeon_core::EmailAddress::parse("hidden@example.org").expect("address");
+    env.db
+        .insert_suppressions(account_id, &[recipient], "complaint", Some("manual"))
+        .expect("suppress");
+
+    // The first transaction is answered `451` after `DATA`: the visible sibling
+    // defers, the job comes back for a retry, and the suppression check runs a
+    // second time — the exact shape that used to duplicate the event.
+    let fake = FakeMx::start_deferring(1, false).await;
+    let worker = worker(
+        &env,
+        client_for(&fake, StartTlsMode::Opportunistic),
+        "test-suppression-retry",
+    );
+
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+    let events = env.store.list_events(message_id).expect("events");
+    assert!(
+        events.iter().any(|(kind, _, _)| kind == "email.deferred"),
+        "the visible sibling defers on the first attempt: {events:?}"
+    );
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(kind, _, _)| kind == "email.suppressed")
+            .count(),
+        1,
+        "the first attempt records the skip once: {events:?}"
+    );
+
+    env.make_queue_due(message_id);
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+
+    let events = env.store.list_events(message_id).expect("events");
+    assert_eq!(
+        events
+            .iter()
+            .filter(|(kind, _, _)| kind == "email.suppressed")
+            .count(),
+        1,
+        "a retry must not repeat the same suppressed recipient: {events:?}"
+    );
+    assert!(
+        events.iter().any(|(kind, _, _)| kind == "email.sent"),
+        "the deferred sibling is delivered on the retry: {events:?}"
+    );
+    for (kind, detail, _) in &events {
+        assert!(
+            !detail.to_ascii_lowercase().contains("hidden@example.org"),
+            "{kind} must not name a blind copy: {detail}"
+        );
+    }
+    assert_eq!(
+        fake.recipient_sets(),
+        vec![vec!["carol@example.net".to_string()]],
+        "the blind copy never reaches RCPT TO"
+    );
+    assert!(
+        !fake
+            .delivered()
+            .to_ascii_lowercase()
+            .contains("hidden@example.org"),
+        "and never reaches the wire"
+    );
+}
+
+/// Put `address` on the stored **envelope only** — the shape `POST /v1/emails`
+/// writes for a `bcc` recipient: `messages.to_addrs` is what the worker delivers
+/// to (`crates/pigeon-api/src/handlers/send.rs`), while
+/// `api_messages.to_addrs`/`cc_addrs` are the header lists a client may see.
+/// `TestEnv::queue_outbound` has no bcc argument, so the envelope is widened here
+/// instead of duplicating the sealing helper.
+fn append_envelope_only_recipient(env: &TestEnv, message_id: i64, address: &str) {
+    let conn = rusqlite::Connection::open(&env.db_path).expect("open db");
+    let raw: String = conn
+        .query_row(
+            "SELECT to_addrs FROM messages WHERE id = ?1",
+            [message_id],
+            |row| row.get(0),
+        )
+        .expect("the envelope column");
+    let mut recipients: Vec<String> = serde_json::from_str(&raw).expect("decode the envelope");
+    recipients.push(address.to_string());
+    conn.execute(
+        "UPDATE messages SET to_addrs = ?2 WHERE id = ?1",
+        rusqlite::params![
+            message_id,
+            serde_json::to_string(&recipients).expect("encode")
+        ],
+    )
+    .expect("widen the envelope");
+}
+
 /// A transient failure to read the suppression list must not lose the message:
 /// the attempt stops (compliance gate), but the queue row is re-armed with
 /// backoff exactly like a DNS/MX failure, so a later attempt still delivers.

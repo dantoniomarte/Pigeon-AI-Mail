@@ -21,6 +21,17 @@
 //! "Suppressions"). A job whose every outstanding recipient is suppressed
 //! completes as `failed` without opening a connection.
 //!
+//! Two rules shape that event (Gitea #159):
+//!
+//! * **one event per recipient, not per attempt** — the list is re-read on every
+//!   attempt, so a job retried because a *sibling* recipient deferred would
+//!   otherwise append the same line each time. [`QueueWorker::record_suppression_events`]
+//!   reads the timeline first and writes only what is not there yet.
+//! * **a blind copy is never named** — the envelope carries bcc, and bcc never
+//!   appears in a response; the timeline (and the webhook payload built from its
+//!   detail) is one. Only recipients the lifecycle row exposes as `To:`/`Cc:` are
+//!   named, and a hidden one is identified by its stable slot in the envelope.
+//!
 //! # The claim lease provably outlives one attempt
 //!
 //! The lease ([`DEFAULT_LEASE_SECS`], 300 s) only protects a live worker if no
@@ -494,14 +505,12 @@ impl QueueWorker {
         };
         if !suppressed.is_empty() {
             let suppressed_set: BTreeSet<String> = suppressed.iter().cloned().collect();
-            for address in &suppressed {
-                self.record_event(
-                    job.message_id,
-                    "email.suppressed",
-                    &format!("{address} is on the suppression list; skipped before delivery"),
-                )
+            let details: Vec<String> = suppressed
+                .iter()
+                .map(|address| prepared.suppression_detail(address))
+                .collect();
+            self.record_suppression_events(job.message_id, &details)
                 .await;
-            }
             outstanding.retain(|recipient| !suppressed_set.contains(&recipient.normalized()));
             if outstanding.is_empty() {
                 tracing::info!(
@@ -828,6 +837,48 @@ impl QueueWorker {
         });
     }
 
+    /// Record `email.suppressed` once per recipient, however many attempts the job
+    /// makes.
+    ///
+    /// The delivery-time gate re-reads the suppression list on **every** attempt, so
+    /// a job that comes back because a sibling recipient deferred used to append the
+    /// same event again (Gitea #159). The recipient identity in that check is the
+    /// detail string itself, which is why a withheld (bcc) recipient is labelled by
+    /// its envelope slot: the label is stable across attempts and unique within the
+    /// message, without ever naming the address.
+    async fn record_suppression_events(&self, message_id: i64, details: &[String]) {
+        let store = Arc::clone(&self.store);
+        let recorded = tokio::task::spawn_blocking(move || store.list_events(message_id))
+            .await
+            .map_err(|error| SmtpError::Protocol(format!("event read task failed: {error}")))
+            .and_then(|result| result.map_err(SmtpError::Store));
+        let already: BTreeSet<String> = match recorded {
+            Ok(events) => events
+                .into_iter()
+                .filter(|(kind, _, _)| kind == "email.suppressed")
+                .map(|(_, detail, _)| detail)
+                .collect(),
+            Err(error) => {
+                // Without the timeline a retry cannot be told from a first attempt.
+                // A repeated event is the lesser evil: dropping the record of a
+                // skipped recipient would hide the compliance decision outright.
+                tracing::warn!(
+                    %error,
+                    message_id,
+                    "could not read the timeline; a repeated email.suppressed event is possible"
+                );
+                BTreeSet::new()
+            }
+        };
+        for detail in details {
+            if already.contains(detail) {
+                continue;
+            }
+            self.record_event(message_id, "email.suppressed", detail)
+                .await;
+        }
+    }
+
     /// Mirror the verdict onto the API lifecycle row, when there is one.
     async fn settle_status(&self, prepared: &Prepared, status: &str) {
         let db = Arc::clone(&self.db);
@@ -953,9 +1004,44 @@ struct Prepared {
     public_id: String,
     from: EmailAddress,
     recipients: Vec<EmailAddress>,
+    /// The envelope recipients the lifecycle row exposes as `To:`/`Cc:`, in
+    /// normalized form.
+    ///
+    /// The envelope also carries **bcc**, and bcc never appears in a response: a
+    /// suppression event may name a recipient only when it is in this set, and
+    /// everything else is reported by its slot in [`Self::recipients`] instead.
+    /// Empty for a message with no lifecycle row — then nothing is named, which is
+    /// the safe direction.
+    visible: BTreeSet<String>,
     /// Unsealed MIME, carrying a `DKIM-Signature` when the `From:` domain has a
     /// key in the store.
     mime: Vec<u8>,
+}
+
+impl Prepared {
+    /// The timeline detail for one suppressed (normalized) recipient.
+    ///
+    /// A visible recipient is named, exactly as before. A hidden one arrived as a
+    /// blind copy, so it is identified by its 1-based slot in the stored envelope:
+    /// stable across retries (the envelope column never changes), unique within the
+    /// message and free of the address.
+    fn suppression_detail(&self, address: &str) -> String {
+        if self.visible.contains(address) {
+            return format!("{address} is on the suppression list; skipped before delivery");
+        }
+        // `0` is unreachable — the caller only asks about addresses it just read
+        // from this envelope — but a label is better than a panic on the mail path.
+        let slot = self
+            .recipients
+            .iter()
+            .position(|recipient| recipient.normalized() == address)
+            .map_or(0, |index| index + 1);
+        format!(
+            "blind-copy recipient {slot}/{} is on the suppression list; skipped before delivery \
+             (the address is withheld: bcc never appears in a response)",
+            self.recipients.len()
+        )
+    }
 }
 
 /// Why preparing a job failed, in terms of what the queue should do next.
@@ -1035,11 +1121,30 @@ fn prepare(
         }
     };
 
+    // Which envelope recipients a client is allowed to see, in normalized form: the
+    // lifecycle row holds the `To:`/`Cc:` header lists, while the envelope above also
+    // carries bcc (`crates/pigeon-api/src/handlers/send.rs`). A message without a
+    // lifecycle row yields an empty set, so nothing is named — the safe direction.
+    let visible: BTreeSet<String> = db
+        .email_by_public_id(row.account_id, &public_id)
+        .map_err(PrepareError::from)?
+        .map(|email| {
+            email
+                .to_addrs
+                .iter()
+                .chain(email.cc_addrs.iter())
+                .filter_map(|raw| EmailAddress::parse(raw.trim()).ok())
+                .map(|address| address.normalized())
+                .collect()
+        })
+        .unwrap_or_default();
+
     Ok(Prepared {
         account_id: row.account_id,
         public_id,
         from: row.from_addr,
         recipients: row.to_addrs,
+        visible,
         mime,
     })
 }
@@ -1099,6 +1204,54 @@ mod tests {
         // The worker actually claims with this value; a config that drifts from the
         // constant would make the assertion above about the wrong number.
         assert_eq!(WorkerConfig::default().lease_secs, lease);
+    }
+
+    /// Gitea #159: the timeline may name a `To:`/`Cc:` recipient and must never
+    /// name a blind copy, while two hidden recipients still keep distinct
+    /// identities — the label doubles as the retry dedupe key.
+    #[test]
+    fn a_suppression_detail_names_visible_recipients_and_withholds_blind_copies() {
+        let prepared = Prepared {
+            account_id: 1,
+            public_id: "eml_00000001".to_string(),
+            from: EmailAddress::parse("dana@pigeonmail.dev").expect("from"),
+            recipients: [
+                "carol@example.net",
+                "hidden@example.org",
+                "second@example.org",
+            ]
+            .iter()
+            .map(|raw| EmailAddress::parse(raw).expect("recipient"))
+            .collect(),
+            visible: std::iter::once("carol@example.net".to_string()).collect(),
+            mime: Vec::new(),
+        };
+
+        assert_eq!(
+            prepared.suppression_detail("carol@example.net"),
+            "carol@example.net is on the suppression list; skipped before delivery",
+            "a visible recipient is still named, exactly as before"
+        );
+
+        let hidden = prepared.suppression_detail("hidden@example.org");
+        let sibling = prepared.suppression_detail("second@example.org");
+        for detail in [&hidden, &sibling] {
+            assert!(
+                !detail.contains("hidden@example.org") && !detail.contains("second@example.org"),
+                "a blind copy is never named: {detail}"
+            );
+        }
+        assert!(
+            hidden.contains("2/3") && sibling.contains("3/3"),
+            "each hidden recipient keeps its own stable envelope slot: {hidden} / {sibling}"
+        );
+        assert_ne!(
+            hidden, sibling,
+            "the label is the dedupe identity, so two blind copies must differ"
+        );
+        // The same address always yields the same label: that is what makes a
+        // retry skip the event instead of appending it again.
+        assert_eq!(hidden, prepared.suppression_detail("hidden@example.org"));
     }
 
     #[test]
