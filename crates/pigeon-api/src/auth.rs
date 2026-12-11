@@ -69,10 +69,10 @@
 //!   moment the owner gets in;
 //! * the failure that **exhausts** the bucket is reported back to the caller
 //!   ([`AuthState::admit_login_attempt`] for a login,
-//!   [`AuthState::record_login_account_failure`] for the 2FA endpoints), which
-//!   emits the `signal = "account_lockout"` warning — a mailbox filling its budget
-//!   from rotating addresses is the multi-address-abuse signature an operator
-//!   wants to see.
+//!   [`AuthState::admit_account_attempt_hard`] for the step-up 2FA endpoints),
+//!   which emits the `signal = "account_lockout"` warning — a mailbox filling its
+//!   budget from rotating addresses is the multi-address-abuse signature an
+//!   operator wants to see.
 //!
 //! # Admission is one locked decision
 //!
@@ -82,7 +82,9 @@
 //! from a fresh budget instead of [`MAX_LOGIN_FAILURES`] (Gitea #121).
 //! [`AuthState::admit_login_attempt`] decides and charges under one lock: an
 //! admitted, code-bearing attempt already holds its failure slot, and its caller
-//! must not charge again.
+//! must not charge again. The step-up 2FA endpoints use the same one-lock
+//! admission through [`AuthState::admit_account_attempt_hard`], which reserves the
+//! failure the same way but never degrades to the drip below (Gitea #166).
 //!
 //! # An exhausted budget is a slow drip, not a lockout
 //!
@@ -258,6 +260,9 @@ struct FailureBudget {
     max: usize,
     window: Duration,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    /// Reservation id -> (bucket, instant) for exact refunds (review R3).
+    reservations: Mutex<HashMap<u64, (String, Instant)>>,
+    next_reservation: AtomicU64,
     /// When the drip last admitted a **code-bearing** attempt, per bucket (Gitea
     /// #123).
     ///
@@ -280,6 +285,8 @@ impl FailureBudget {
             max,
             window,
             attempts: Mutex::new(HashMap::new()),
+            reservations: Mutex::new(HashMap::new()),
+            next_reservation: AtomicU64::new(0),
             drips: Mutex::new(HashMap::new()),
             challenges: Mutex::new(HashMap::new()),
         }
@@ -396,6 +403,65 @@ impl FailureBudget {
             entries.push(Instant::now());
         }
         Some(false)
+    }
+
+    /// The hard admission used by the step-up 2FA endpoints: `None` when the
+    /// bucket is spent, otherwise the id of this attempt's reserved failure. The
+    /// check and charge share one lock, so N concurrent guesses cannot all pass an
+    /// under-budget check before any of them is charged (Gitea #166).
+    ///
+    /// Unlike [`Self::admit`], a spent bucket is a hard refusal: no drip is
+    /// written and no later attempt is admitted until the window clears. The id
+    /// lets the success path refund exactly this reservation (review R3).
+    fn admit_hard(&self, bucket: &str) -> Option<u64> {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = attempts.entry(bucket.to_string()).or_default();
+        entries.retain(|at| at.elapsed() < self.window);
+        if entries.len() >= self.max {
+            return None;
+        }
+        // Reserve this attempt's failure before verification: the reservation is
+        // what bounds a concurrent burst to one budget's worth of guesses.
+        let instant = Instant::now();
+        entries.push(instant);
+        let id = self.next_reservation.fetch_add(1, Ordering::Relaxed);
+        let mut reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if reservations.len() > 1024 {
+            reservations.retain(|_, (_, at)| at.elapsed() < self.window);
+        }
+        reservations.insert(id, (bucket.to_string(), instant));
+        Some(id)
+    }
+
+    /// Return the failure reservation `reservation` if it is still charged.
+    ///
+    /// Paired with a charged [`Self::admit`] or [`Self::admit_hard`]: the slot was
+    /// charged before verification, so the valid-code path releases it again and a
+    /// success never consumes the budget. Refunds are by id, never the newest entry,
+    /// so a stale reservation cannot discard another attempt's failure (review R3).
+    fn refund(&self, reservation: u64) {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let mut reservations = self
+            .reservations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let Some((bucket, instant)) = reservations.remove(&reservation) else {
+            return;
+        };
+        if let Some(entries) = attempts.get_mut(&bucket) {
+            if let Some(position) = entries.iter().position(|at| *at == instant) {
+                entries.remove(position);
+            }
+        }
     }
 
     /// The shared charge: `true` when this failure exhausted the bucket.
@@ -624,6 +690,23 @@ impl AuthState {
         )
     }
 
+    /// The step-up 2FA admission: `None` when the account's budget is spent,
+    /// otherwise the id of this attempt's reserved failure. A code-bearing guess's
+    /// failure slot is reserved here, under the same lock as the budget check, so a
+    /// concurrent burst verifies at most one budget's worth of codes (Gitea #166)
+    /// and the caller must not charge it again.
+    ///
+    /// This is the **hard** variant of [`AuthState::admit_login_attempt`]: a spent
+    /// bucket is refused immediately and never drips. The login's drip (Gitea
+    /// #123) exists so a third party cannot deny a mailbox's owner every attempt
+    /// for the rest of the window; a step-up code is guessed inside an already
+    /// authenticated session, so there is no owner to protect and no reason to
+    /// reopen the budget.
+    pub fn admit_account_attempt_hard(&self, email: &str) -> Option<u64> {
+        self.login_failures_per_account
+            .admit_hard(&account_bucket(email))
+    }
+
     /// Charge one failed login to the account being guessed at, reporting whether
     /// **this** failure exhausted the account's budget (the false→true edge of
     /// [`AuthState::over_login_account_budget`]).
@@ -635,6 +718,16 @@ impl AuthState {
     pub fn record_login_account_failure(&self, email: &str) -> bool {
         self.login_failures_per_account
             .record_exhausting(&account_bucket(email))
+    }
+
+    /// Return the failure reservation `reservation` if it is still charged.
+    ///
+    /// The step-up endpoints charge before verification (Gitea #166), so their
+    /// valid-code path calls this to keep the documented behavior that a success
+    /// costs nothing. Only that reservation is released; another attempt's failure
+    /// stays (review R3).
+    pub fn refund_login_account_failure(&self, reservation: u64) {
+        self.login_failures_per_account.refund(reservation);
     }
 
     /// Forget every login failure recorded against `email`.
@@ -1335,6 +1428,91 @@ mod tests {
         // ...and reopens on the next one.
         std::thread::sleep(Duration::from_millis(60));
         assert!(state.admit_login_attempt("a@example.org", true).is_some());
+    }
+
+    /// Gitea #166: the step-up admission is one locked decision and never drips.
+    /// It reserves the failure before verification and returns its reservation id,
+    /// so a spent bucket stays a hard refusal even after the login's drip interval.
+    #[test]
+    fn hard_account_admission_reserves_the_slot_and_never_drips() {
+        let state = AuthState::new(Duration::from_secs(60));
+        state.set_login_lockout_drip_interval(Duration::from_millis(1));
+        let admit = |email: &str| state.admit_account_attempt_hard(email);
+        for _ in 1..MAX_LOGIN_FAILURES {
+            assert!(admit("a@example.org").is_some());
+        }
+        let fifth = admit("a@example.org").expect("fifth");
+        // The bucket is spent: an elapsed drip interval reopens the login, never
+        // this step-up admission.
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(admit("a@example.org").is_none());
+        // A successful verification refunds exactly the slot it reserved.
+        state.refund_login_account_failure(fifth);
+        assert!(admit("a@example.org").is_some());
+    }
+
+    /// Gitea #166 review R3: a refund removes exactly the reservation it names;
+    /// a stale success refund (a concurrent login cleared the bucket) must not
+    /// release another attempt's failure, and a missing id is a no-op.
+    #[test]
+    fn a_refund_removes_only_its_own_reservation() {
+        let state = AuthState::new(Duration::from_secs(60));
+        let admit = |email: &str| state.admit_account_attempt_hard(email);
+        let budget = &state.login_failures_per_account;
+        let first = admit("a@example.org").expect("first");
+        let second = admit("a@example.org").expect("second");
+        let bucket = account_bucket("a@example.org");
+        let second_instant = {
+            let attempts = budget.attempts.lock().expect("attempts");
+            *attempts[&bucket].last().expect("second")
+        };
+        state.refund_login_account_failure(first);
+        let attempts = budget.attempts.lock().expect("attempts");
+        assert_eq!(attempts[&bucket], [second_instant]);
+        drop(attempts);
+        state.clear_login_account("a@example.org");
+        let failure = admit("a@example.org").expect("failure");
+        state.refund_login_account_failure(second); // stale: no-op
+        for _ in 1..MAX_LOGIN_FAILURES {
+            assert!(admit("a@example.org").is_some());
+        }
+        assert!(admit("a@example.org").is_none());
+        state.refund_login_account_failure(failure);
+        assert!(admit("a@example.org").is_some());
+    }
+
+    /// Gitea #166: a burst cannot buy more guesses than the budget. Every thread
+    /// decides through the same lock, so exactly one budget's worth is admitted.
+    #[test]
+    fn hard_account_admission_bounds_a_concurrent_burst() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        let state = Arc::new(AuthState::new(Duration::from_secs(60)));
+        let threads = 32;
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(threads));
+        let racers: Vec<_> = (0..threads)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let admitted = Arc::clone(&admitted);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    if state.admit_account_attempt_hard("a@example.org").is_some() {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.join().expect("admission thread");
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            MAX_LOGIN_FAILURES,
+            "concurrent attempts may verify at most one budget's worth of codes"
+        );
     }
 
     /// CORRECTION-DRIP-RESERVATION-DOUBLE-COUNT: the drip's pacing reservation is

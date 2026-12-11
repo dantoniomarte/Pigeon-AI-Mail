@@ -4224,6 +4224,159 @@ async fn second_factor_attempts_are_budgeted_per_account() {
     limited.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
 }
 
+/// Gitea #166: step-up admission must be one locked decision, like the login.
+///
+/// The account budget used to be a check-then-record pair, so N concurrent
+/// guesses all read an under-budget bucket before any of them charged it and a
+/// single authenticated session bought N verifications from a fresh budget. The
+/// successful verification first proves the other half of the contract: a valid
+/// step-up still works and does not spend one of the account's five slots.
+#[tokio::test]
+async fn concurrent_step_up_guesses_are_capped_by_the_account_budget() {
+    let app = TestApp::new();
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+    let enroll = app
+        .post_with_session("/v1/account/2fa/enroll", &cookie, json!({}))
+        .await;
+    assert_eq!(enroll.status, StatusCode::OK, "{:?}", enroll.body);
+    let secret = enrolled_secret(&enroll.body);
+    let activate = app
+        .post_with_session(
+            "/v1/account/2fa/activate",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(activate.status, StatusCode::OK, "{:?}", activate.body);
+
+    // A valid code still verifies, and its reserved failure slot is refunded: the
+    // burst below starts from the full budget, not from four.
+    let accepted = app
+        .post_with_session(
+            "/v1/account/2fa/verify",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(accepted.status, StatusCode::OK, "{:?}", accepted.body);
+
+    let wrong = if code_now(&secret) == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    let attempts = MAX_LOGIN_FAILURES * 3 + 1;
+    let mut guesses = Vec::with_capacity(attempts);
+    for _ in 0..attempts {
+        let router = app.router.clone();
+        let cookie = cookie.clone();
+        let code = wrong.to_string();
+        guesses.push(tokio::spawn(async move {
+            let authorization = format!("pigeon_session={cookie}");
+            let response = router
+                .oneshot(build(
+                    Method::POST,
+                    "/v1/account/2fa/verify",
+                    None,
+                    Some(json!({"code": code})),
+                    &[(header::COOKIE.as_str(), authorization.as_str())],
+                ))
+                .await
+                .expect("router call");
+            let status = response.status();
+            let _ = to_bytes(response.into_body(), 8 * 1024 * 1024).await;
+            status
+        }));
+    }
+    let mut verified = 0usize;
+    let mut limited = 0usize;
+    for guess in guesses {
+        match guess.await.expect("guess task") {
+            StatusCode::UNAUTHORIZED => verified += 1,
+            StatusCode::TOO_MANY_REQUESTS => limited += 1,
+            other => panic!("unexpected status {other}"),
+        }
+    }
+    assert_eq!(
+        verified, MAX_LOGIN_FAILURES,
+        "a burst of {attempts} concurrent guesses must verify at most {MAX_LOGIN_FAILURES} \
+         codes, one account budget, and answer 429 for the rest"
+    );
+    assert_eq!(
+        limited,
+        attempts - MAX_LOGIN_FAILURES,
+        "every guess the reserved budget did not admit must be a hard 429"
+    );
+}
+
+/// Gitea #166: the step-up endpoints keep their **hard** `429`. The account
+/// budget's slow drip (Gitea #123) belongs to the login, where a third party
+/// must not deny the owner every attempt for the rest of the window; a step-up
+/// code is guessed inside an already authenticated session, so there is no
+/// owner to protect from the lockout and no drip to reopen.
+#[tokio::test]
+async fn an_exhausted_step_up_budget_is_a_hard_429_and_never_drips() {
+    let app = TestApp::new();
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+    let enroll = app
+        .post_with_session("/v1/account/2fa/enroll", &cookie, json!({}))
+        .await;
+    assert_eq!(enroll.status, StatusCode::OK, "{:?}", enroll.body);
+    let secret = enrolled_secret(&enroll.body);
+    let activate = app
+        .post_with_session(
+            "/v1/account/2fa/activate",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(activate.status, StatusCode::OK, "{:?}", activate.body);
+
+    let wrong = if code_now(&secret) == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+    for attempt in 0..MAX_LOGIN_FAILURES {
+        let failed = app
+            .post_with_session("/v1/account/2fa/verify", &cookie, json!({"code": wrong}))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+
+    // Open the login's drip gate as far as the test seam allows: a step-up
+    // attempt still gets the hard `429`, advertising the whole failure window
+    // rather than the drip interval.
+    app.state
+        .auth
+        .set_login_lockout_drip_interval(std::time::Duration::from_millis(1));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let limited = app
+        .post_with_session("/v1/account/2fa/verify", &cookie, json!({"code": wrong}))
+        .await;
+    limited.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+    assert_eq!(
+        retry_after_secs(&limited),
+        LOGIN_FAILURE_WINDOW.as_secs(),
+        "a spent step-up budget is a hard 429 for the window, not a drip"
+    );
+}
+
 #[tokio::test]
 async fn the_2fa_endpoints_are_session_realm_only() {
     let app = TestApp::new();

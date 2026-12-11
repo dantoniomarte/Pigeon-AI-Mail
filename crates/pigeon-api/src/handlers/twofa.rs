@@ -220,6 +220,11 @@ pub async fn disable(
 /// ([`crate::auth::MAX_LOGIN_FAILURES_PER_ADDRESS`], what stops one source from
 /// spraying many sessions). The account budget is resolved from the session, so it
 /// costs one primary-key read and happens off the async runtime.
+///
+/// The account admission is atomic and hard (Gitea #166): the check, the prune and
+/// the failure reservation are one lock, so a concurrent burst verifies at most
+/// [`crate::auth::MAX_LOGIN_FAILURES`] codes, and an exhausted budget answers `429`
+/// without the login's drip. The reservation is refunded when the code is accepted.
 async fn consume(
     state: &AppState,
     session: &SessionContext,
@@ -246,9 +251,16 @@ async fn consume(
             .map_err(Problem::from)?
             .1
             .normalized();
-        if work.auth.over_login_account_budget(&account) {
+        // One locked decision (Gitea #166): the budget check and the failure
+        // charge that this code-bearing attempt pays are the same reservation, so
+        // N concurrent guesses cannot all read an under-budget bucket before any
+        // of them is recorded. A spent bucket is a hard `429` here — the login's
+        // slow drip (Gitea #123) exists to keep a third party from denying a
+        // mailbox's owner every attempt, and a step-up code is guessed inside an
+        // already authenticated session.
+        let Some(reservation) = work.auth.admit_account_attempt_hard(&account) else {
             return Err(second_factor_limited());
-        }
+        };
         let outcome = (|| -> Result<(), Problem> {
             let enrollment = work
                 .store
@@ -270,11 +282,17 @@ async fn consume(
                  was already used)",
             ))
         })();
-        if outcome.is_err() {
+        if outcome.is_ok() {
+            // The code was accepted: return the failure slot reserved before
+            // verification, so an honest step-up costs nothing. Clearing the whole
+            // bucket would forgive earlier failures, so only this reservation goes.
+            work.auth.refund_login_account_failure(reservation);
+        } else {
+            // The address ceiling is charged here; the account failure was already
+            // reserved by the admission above. The step-up path reports the same
+            // lockout edge the login does (Gitea #39), read after that charge.
             work.auth.record_login_failure(ip);
-            // The step-up path charges the same per-account bucket the login does,
-            // so it reports the same lockout edge (Gitea #39).
-            if work.auth.record_login_account_failure(&account) {
+            if work.auth.over_login_account_budget(&account) {
                 warn_account_lockout(&account);
             }
         }
