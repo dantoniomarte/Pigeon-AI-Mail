@@ -12,7 +12,7 @@ use axum::http::{header, HeaderMap, Method, Request, StatusCode};
 use axum::Router;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
-use pigeon_api::auth::{MAX_LOGIN_FAILURES, MAX_LOGIN_FAILURES_PER_ADDRESS};
+use pigeon_api::auth::{LOGIN_FAILURE_WINDOW, MAX_LOGIN_FAILURES, MAX_LOGIN_FAILURES_PER_ADDRESS};
 use pigeon_api::dns::{DnsError, TxtFuture, TxtResolver};
 use pigeon_api::wkd::{HttpsFetcher, KeyFetcher};
 use pigeon_api::{ids, ApiConfig, AppState};
@@ -3889,6 +3889,185 @@ async fn repeated_login_failures_are_rate_limited() {
         limited.headers.contains_key(header::RETRY_AFTER),
         "429 must tell the client when to retry"
     );
+}
+
+/// The `Retry-After` delay-seconds a response advertises.
+fn retry_after_secs(response: &Response) -> u64 {
+    response.headers[header::RETRY_AFTER]
+        .to_str()
+        .expect("Retry-After is ASCII")
+        .parse()
+        .expect("Retry-After is delay-seconds")
+}
+
+/// Gitea #123: an exhausted account budget degrades to a slow drip, never a hard
+/// lockout.
+///
+/// Five wrong codes from anywhere used to make every later attempt answer `429`
+/// for the whole 15-minute window, so anyone who knew a mailbox could deny its
+/// owner every login with five requests. The bucket now admits **one attempt per
+/// `LOGIN_LOCKOUT_DRIP`** once it is exhausted: still `429` inside the interval,
+/// an admitted attempt after it, and a wrong code that is admitted is still
+/// verified and rejected — never accepted. A successful login still clears the
+/// bucket (Gitea #39).
+///
+/// Gitea #168: the test drives the interval this process enforces instead of
+/// sleeping the production 30 s, so the assertions cannot race Argon2id latency;
+/// the refusal must advertise that interval (never the address window); and the
+/// code-less `403 mfa-required` challenge must not consume the drip admission.
+#[tokio::test]
+async fn an_exhausted_account_budget_degrades_to_a_slow_drip() {
+    let app = TestApp::new();
+    // The documented test seam. The production interval is 30 s and a suite that
+    // slept it would be a slow suite, so the test drives the enforced interval:
+    // a long one closes the drip without racing Argon2id latency, and a token
+    // one re-opens it without a multi-second sleep (Gitea #168).
+    let drip = std::time::Duration::from_secs(300);
+    app.state.auth.set_login_lockout_drip_interval(drip);
+
+    // Enroll and activate 2FA: the login has to have a real second factor to guess.
+    let token = app.bootstrap_token();
+    let login = app
+        .login(json!({"email": "owner@example.com", "code": token}))
+        .await;
+    assert_eq!(login.status, StatusCode::OK, "{:?}", login.body);
+    let cookie = session_cookie(&login);
+    let enroll = app
+        .post_with_session("/v1/account/2fa/enroll", &cookie, json!({}))
+        .await;
+    assert_eq!(enroll.status, StatusCode::OK, "{:?}", enroll.body);
+    let secret = enrolled_secret(&enroll.body);
+    let activate = app
+        .post_with_session(
+            "/v1/account/2fa/activate",
+            &cookie,
+            json!({"code": code_now(&secret)}),
+        )
+        .await;
+    assert_eq!(activate.status, StatusCode::OK, "{:?}", activate.body);
+    let wrong = if code_now(&secret) == "000000" {
+        "000001"
+    } else {
+        "000000"
+    };
+
+    // Five wrong codes spend the account budget.
+    for attempt in 0..MAX_LOGIN_FAILURES {
+        let failed = app
+            .login(json!({"email": "owner@example.com", "code": wrong}))
+            .await;
+        assert_eq!(
+            failed.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt}: {:?}",
+            failed.body
+        );
+    }
+
+    // The sixth, immediately after the fifth, is refused: the drip is not free
+    // and it is not a bypass of the budget that just filled. The refusal is built
+    // from the interval this process enforces (Gitea #168): the header and the
+    // message name it, and neither is the address ceiling's window.
+    let inside = app
+        .login(json!({"email": "owner@example.com", "code": wrong}))
+        .await;
+    inside.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+    assert_eq!(
+        retry_after_secs(&inside),
+        drip.as_secs(),
+        "the drip 429 advertises the interval it enforces"
+    );
+    assert_ne!(
+        retry_after_secs(&inside),
+        LOGIN_FAILURE_WINDOW.as_secs(),
+        "a spent account drip must not advertise the address window"
+    );
+    assert!(
+        inside.body["detail"]
+            .as_str()
+            .is_some_and(|detail| detail.contains(&format!("{} seconds", drip.as_secs()))),
+        "the message names the enforced interval: {:?}",
+        inside.body
+    );
+    // A wrong code inside the drip window never passes: the refusal is the same
+    // `429`, never a session and never a different document.
+    let wrong_inside = app
+        .login(json!({"email": "owner@example.com", "code": wrong}))
+        .await;
+    wrong_inside.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+    assert!(
+        !wrong_inside.headers.contains_key(header::SET_COOKIE),
+        "a throttled attempt must never issue a session"
+    );
+
+    // The code-less `403 mfa-required` challenge is not a guess, so it must not
+    // consume the drip admission (Gitea #168). Re-open the drip with a short
+    // interval — long enough that a consuming challenge would still be holding it
+    // shut when the guess arrives — ask for the code, and the code-bearing attempt
+    // that follows is admitted immediately instead of answering `429`.
+    let reopened = std::time::Duration::from_millis(500);
+    app.state.auth.set_login_lockout_drip_interval(reopened);
+    tokio::time::sleep(reopened + std::time::Duration::from_millis(50)).await;
+    let challenge = app.login(json!({"email": "owner@example.com"})).await;
+    challenge.assert_problem(StatusCode::FORBIDDEN, "mfa-required");
+    let after_challenge = app
+        .login(json!({"email": "owner@example.com", "code": wrong}))
+        .await;
+    assert_eq!(
+        after_challenge.status,
+        StatusCode::UNAUTHORIZED,
+        "the challenge consumed nothing, so the guess after it is verified, not paced: {:?}",
+        after_challenge.body
+    );
+    assert!(
+        !after_challenge.headers.contains_key(header::SET_COOKIE),
+        "a wrong code never issues a session, drip window or not"
+    );
+
+    // The admitted guess reserved its slot, so with the interval set long again
+    // the next attempt is refused — deterministically, without waiting on
+    // Argon2id latency.
+    app.state.auth.set_login_lockout_drip_interval(drip);
+    let throttled_again = app
+        .login(json!({"email": "owner@example.com", "code": wrong}))
+        .await;
+    throttled_again.assert_problem(StatusCode::TOO_MANY_REQUESTS, "rate-limited");
+    assert_eq!(
+        retry_after_secs(&throttled_again),
+        drip.as_secs(),
+        "every drip refusal advertises the same enforced interval"
+    );
+
+    // The owner gets in with the right code: a third party could not lock the
+    // mailbox out (Gitea #123). Re-open the drip without sleeping a real interval.
+    app.state
+        .auth
+        .set_login_lockout_drip_interval(std::time::Duration::from_millis(1));
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    let success = app
+        .login(json!({"email": "owner@example.com", "code": code_now(&secret)}))
+        .await;
+    assert_eq!(
+        success.status,
+        StatusCode::OK,
+        "an attacker's five guesses must not deny the owner the mailbox: {:?}",
+        success.body
+    );
+
+    // The successful login cleared the bucket (Gitea #39): the next failures count
+    // from zero instead of being throttled by the drip.
+    for attempt in 0..MAX_LOGIN_FAILURES - 1 {
+        let after = app
+            .login(json!({"email": "owner@example.com", "code": wrong}))
+            .await;
+        assert_eq!(
+            after.status,
+            StatusCode::UNAUTHORIZED,
+            "attempt {attempt} after the successful login must count from zero, not be \
+             throttled: {:?}",
+            after.body
+        );
+    }
 }
 
 /// Gitea #6, second-factor half: the 2FA endpoints share the login budgets, so a

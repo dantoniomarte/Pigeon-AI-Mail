@@ -83,9 +83,24 @@
 //! [`AuthState::admit_login_attempt`] decides and charges under one lock: an
 //! admitted, code-bearing attempt already holds its failure slot, and its caller
 //! must not charge again.
+//!
+//! # An exhausted budget is a slow drip, not a lockout
+//!
+//! Clearing on success is not enough on its own: a hard `429` once the bucket was
+//! full meant five requests from anywhere denied the owner every attempt for the
+//! rest of the window, and the self-heal above could never fire (Gitea #123).
+//! [`AuthState::admit_login_attempt`] therefore degrades an exhausted account
+//! budget to **one attempt per [`LOGIN_LOCKOUT_DRIP`]** instead: inside the
+//! interval the answer is `429`, after it exactly one attempt is admitted and
+//! charged again (so the spacing refills itself and no two guesses fit in one
+//! interval). The owner's next correct code is at most half a minute away, while a
+//! 6-digit guess is still capped at two attempts per minute. The per-address
+//! ceiling keeps its hard `429` — it is the anti-spray limit, and it is what a
+//! client with a genuine key never approaches.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
@@ -119,6 +134,16 @@ pub const MAX_LOGIN_FAILURES: usize = 5;
 pub const MAX_LOGIN_FAILURES_PER_ADDRESS: usize = 25;
 /// Length of the login failure window (15 minutes, as `openapi.yaml` states).
 pub const LOGIN_FAILURE_WINDOW: Duration = Duration::from_secs(15 * 60);
+/// Spacing between login attempts for an account whose own budget is exhausted
+/// (Gitea #123).
+///
+/// Once a mailbox has spent [`MAX_LOGIN_FAILURES`], a third party must not be able
+/// to deny its owner every attempt for the rest of the window, so the login
+/// degrades to a slow drip instead of a hard lockout: at most one attempt per
+/// account per this interval. Two per minute still makes a 6-digit guess
+/// impractical (the account budget bounds the total and the drip bounds the
+/// rate), while the owner's next correct code is at most half a minute away.
+pub const LOGIN_LOCKOUT_DRIP: Duration = Duration::from_secs(30);
 /// Namespace for a session token in the verified-credential cache.
 pub(crate) const SESSION_CACHE_COOKIE_PREFIX: &str = "cookie:";
 /// Above this many cached keys, the next insert prunes expired entries.
@@ -233,6 +258,20 @@ struct FailureBudget {
     max: usize,
     window: Duration,
     attempts: Mutex<HashMap<String, Vec<Instant>>>,
+    /// When the drip last admitted a **code-bearing** attempt, per bucket (Gitea
+    /// #123).
+    ///
+    /// Only a guess may write here (Gitea #168): a code-less `403 mfa-required`
+    /// challenge verifies nothing, so letting it consume the slot made the
+    /// documented "ask for the code, then send the code" flow refuse the real
+    /// attempt for another full interval.
+    ///
+    /// Deliberately **not** part of `attempts`: a reservation paces the drip, it is
+    /// not a failure, so counting it as one let a failed drip attempt fill the
+    /// budget twice and keep a mailbox over budget after its real failures expired.
+    drips: Mutex<HashMap<String, Instant>>,
+    /// When the last code-less `403` challenge was admitted, per bucket (Gitea #168).
+    challenges: Mutex<HashMap<String, Instant>>,
 }
 
 impl FailureBudget {
@@ -241,6 +280,8 @@ impl FailureBudget {
             max,
             window,
             attempts: Mutex::new(HashMap::new()),
+            drips: Mutex::new(HashMap::new()),
+            challenges: Mutex::new(HashMap::new()),
         }
     }
 
@@ -286,23 +327,75 @@ impl FailureBudget {
     /// attempt that counts as a failure (a code-bearing guess): its slot is
     /// reserved here, so N concurrent attempts cannot all pass the under-budget
     /// check before any failure is charged, and the caller must not charge it
-    /// again.
-    fn admit(&self, bucket: &str, charged: bool) -> Option<bool> {
+    /// again. Only a charged attempt writes `drips`, so pacing never counts as a
+    /// failure and a code-less challenge never consumes the slot (Gitea #168).
+    fn admit(&self, bucket: &str, drip: Duration, charged: bool) -> Option<bool> {
         let mut attempts = self
             .attempts
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
         let entries = attempts.entry(bucket.to_string()).or_default();
         entries.retain(|at| at.elapsed() < self.window);
-        if entries.len() >= self.max {
-            return None;
+        if entries.len() < self.max {
+            if !charged {
+                return Some(false);
+            }
+            // Reserve (and charge) this attempt's failure before verification.
+            entries.push(Instant::now());
+            return Some(entries.len() == self.max);
         }
         if !charged {
+            // R4: pace the challenge on its own clock, never the code-bearing slot.
+            let mut challenges = self
+                .challenges
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            if challenges.len() > 1024 {
+                challenges.retain(|_, at| at.elapsed() < self.window);
+            }
+            // The drip's gate: the newest real failure or the previous challenge.
+            let newest = entries
+                .last()
+                .copied()
+                .into_iter()
+                .chain(challenges.get(bucket).copied())
+                .max();
+            if newest.is_some_and(|at| at.elapsed() < drip) {
+                return None;
+            }
+            challenges.insert(bucket.to_string(), Instant::now());
             return Some(false);
         }
-        // Reserve (and charge) this attempt's failure before verification.
-        entries.push(Instant::now());
-        Some(entries.len() == self.max)
+        let mut drips = self
+            .drips
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        if drips.len() > 1024 {
+            let window = self.window;
+            drips.retain(|_, at| at.elapsed() < window);
+        }
+        // Measured from whichever came last — the newest real failure or the
+        // previous admission — so a burst right after the budget fills is refused.
+        let newest = entries
+            .last()
+            .copied()
+            .into_iter()
+            .chain(drips.get(bucket).copied())
+            .max();
+        if newest.is_some_and(|at| at.elapsed() < drip) {
+            return None;
+        }
+        // Only a guess consumes the drip admission (Gitea #168). The code-less
+        // `403 mfa-required` challenge is the documented first step of an enrolled
+        // login, not an attempt at the code: pacing it here would let "ask for the
+        // code, then send the code" burn the owner's only admission on the half of
+        // the flow that proves nothing.
+        if charged {
+            drips.insert(bucket.to_string(), Instant::now());
+            // One entry per attempt: the slot reserved here is this failure.
+            entries.push(Instant::now());
+        }
+        Some(false)
     }
 
     /// The shared charge: `true` when this failure exhausted the bucket.
@@ -347,6 +440,13 @@ pub struct AuthState {
     api_key_failures: FailureBudget,
     login_failures: FailureBudget,
     login_failures_per_account: FailureBudget,
+    /// [`LOGIN_LOCKOUT_DRIP`], in milliseconds.
+    ///
+    /// Atomic so [`AuthState::set_login_lockout_drip_interval`] can shorten it
+    /// through the `Arc<AuthState>` the router holds: a test that had to sleep the
+    /// production 30 s per drip would be a slow test, and a slow test is one that
+    /// gets deleted.
+    login_lockout_drip_ms: AtomicU64,
     ttl: Duration,
 }
 
@@ -364,8 +464,28 @@ impl AuthState {
                 MAX_LOGIN_FAILURES,
                 LOGIN_FAILURE_WINDOW,
             ),
+            login_lockout_drip_ms: AtomicU64::new(
+                u64::try_from(LOGIN_LOCKOUT_DRIP.as_millis()).unwrap_or(u64::MAX),
+            ),
             ttl,
         }
+    }
+
+    /// The spacing between attempts for an account whose budget is exhausted.
+    pub fn login_lockout_drip(&self) -> Duration {
+        Duration::from_millis(self.login_lockout_drip_ms.load(Ordering::Relaxed))
+    }
+
+    /// Replace [`LOGIN_LOCKOUT_DRIP`] for this process.
+    ///
+    /// Only tests call this: they shorten the interval instead of sleeping the
+    /// production 30 s, so the slow-drip behaviour is pinned by a fast test. The
+    /// value is process state, never request input.
+    pub fn set_login_lockout_drip_interval(&self, interval: Duration) {
+        self.login_lockout_drip_ms.store(
+            u64::try_from(interval.as_millis()).unwrap_or(u64::MAX),
+            Ordering::Relaxed,
+        );
     }
 
     /// Cache lifetime.
@@ -488,12 +608,20 @@ impl AuthState {
     /// the budget check, so a concurrent burst verifies at most one budget's worth of
     /// guesses (Gitea #121) and the caller must not charge it again.
     ///
+    /// Below the account budget the attempt always runs. Once the budget is
+    /// exhausted the login does not hard-lock the mailbox, it degrades to a slow drip
+    /// (Gitea #123): one attempt per [`LOGIN_LOCKOUT_DRIP`], reserved under the same
+    /// lock, so an elapsed interval admits exactly one of N concurrent attempts.
+    ///
     /// Existence-blind by construction: the decision is made from the normalized
     /// address string and the account's own history, before the store is asked
     /// whether the address exists at all.
     pub fn admit_login_attempt(&self, email: &str, charged: bool) -> Option<bool> {
-        self.login_failures_per_account
-            .admit(&account_bucket(email), charged)
+        self.login_failures_per_account.admit(
+            &account_bucket(email),
+            self.login_lockout_drip(),
+            charged,
+        )
     }
 
     /// Charge one failed login to the account being guessed at, reporting whether
@@ -1113,6 +1241,157 @@ mod tests {
         assert!(!state.record_login_account_failure("b@example.org"));
     }
 
+    /// Gitea #123: once the account budget is spent the login is paced, not
+    /// locked out. Inside the interval the attempt is refused; after it exactly
+    /// one is admitted, and the failure it charges refills the spacing.
+    #[test]
+    fn an_exhausted_account_budget_degrades_to_a_slow_drip() {
+        // Production-shaped state: the failure window itself stays
+        // `LOGIN_FAILURE_WINDOW`, so no charged failure can age out under the
+        // sleeps below however loaded the runner is.
+        let state = AuthState::new(Duration::from_secs(60));
+        state.set_login_lockout_drip_interval(Duration::from_millis(40));
+        assert_eq!(state.login_lockout_drip(), Duration::from_millis(40));
+
+        for _ in 0..MAX_LOGIN_FAILURES {
+            state.record_login_account_failure("a@example.org");
+        }
+        // The fifth failure was charged a moment ago: the drip is closed.
+        assert!(state.admit_login_attempt("a@example.org", true).is_none());
+        // Another mailbox keeps its own budget, drip or not.
+        assert!(state.admit_login_attempt("b@example.org", true).is_some());
+
+        // After one interval the drip admits an attempt...
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(state.admit_login_attempt("a@example.org", true).is_some());
+        // ...and the admission reserved the slot: no second one in this interval.
+        assert!(state.admit_login_attempt("a@example.org", true).is_none());
+
+        // A successful login clears the bucket (Gitea #39), drip included.
+        state.clear_login_account("a@example.org");
+        assert!(state.admit_login_attempt("a@example.org", true).is_some());
+        assert!(!state.over_login_account_budget("a@example.org"));
+    }
+
+    /// The drip is only ever reached from an exhausted bucket: below the limit the
+    /// login is answered normally, however long the interval is.
+    #[test]
+    fn the_drip_only_applies_once_the_account_budget_is_exhausted() {
+        let state = AuthState::new(Duration::from_secs(60));
+        state.set_login_lockout_drip_interval(Duration::from_secs(60));
+        for _ in 0..MAX_LOGIN_FAILURES - 1 {
+            state.record_login_account_failure("a@example.org");
+        }
+        assert!(
+            state.admit_login_attempt("a@example.org", true).is_some(),
+            "one failure short of the budget is not throttled"
+        );
+        state.record_login_account_failure("a@example.org");
+        assert!(state.admit_login_attempt("a@example.org", true).is_none());
+    }
+
+    /// Review finding R1/R3/R4-DRIP-RACE: admission must be **atomic**. An interval
+    /// that just elapsed admitted every concurrent attempt that read the same stale
+    /// timestamp, so N requests bought N guesses where the drip allows one.
+    #[test]
+    fn the_drip_admits_exactly_one_of_many_concurrent_attempts() {
+        use std::sync::atomic::AtomicUsize;
+        use std::sync::{Arc, Barrier};
+
+        let state = Arc::new(AuthState::new(Duration::from_secs(60)));
+        state.set_login_lockout_drip_interval(Duration::from_millis(40));
+        for _ in 0..MAX_LOGIN_FAILURES {
+            state.record_login_account_failure("a@example.org");
+        }
+        // Let the interval close, then release every thread at the same instant:
+        // they all race for the same single admission.
+        std::thread::sleep(Duration::from_millis(60));
+        let threads = 16;
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(threads));
+        let racers: Vec<_> = (0..threads)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let admitted = Arc::clone(&admitted);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    if state.admit_login_attempt("a@example.org", true).is_some() {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.join().expect("admission thread");
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            1,
+            "the drip admits one attempt per interval, never one per concurrent request"
+        );
+        // The winner reserved the slot, so the interval is closed again...
+        assert!(state.admit_login_attempt("a@example.org", true).is_none());
+        // ...and reopens on the next one.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(state.admit_login_attempt("a@example.org", true).is_some());
+    }
+
+    /// CORRECTION-DRIP-RESERVATION-DOUBLE-COUNT: the drip's pacing reservation is
+    /// not a failure. Kept inside the rolling `attempts` vector, an admitted
+    /// code-less attempt left an extra entry, so the mailbox looked over budget
+    /// after its real failures expired.
+    #[test]
+    fn a_drip_reservation_does_not_count_as_a_failure() {
+        let window = Duration::from_millis(500);
+        let drip = Duration::from_millis(300);
+        let budget = FailureBudget::new(1, window);
+        budget.record("a@example.org");
+        assert!(budget.over_budget("a@example.org"), "the budget is spent");
+
+        // A code-less attempt is paced, never charged: only `drips` is written.
+        std::thread::sleep(Duration::from_millis(310));
+        assert!(budget.admit("a@example.org", drip, false).is_some());
+
+        // Once the real failure expires the bucket is empty again; a reservation
+        // counted as a failure would hold it at `max` for another window.
+        std::thread::sleep(Duration::from_millis(220));
+        assert!(
+            !budget.over_budget("a@example.org"),
+            "a drip reservation is pacing, not a failure"
+        );
+    }
+
+    /// Gitea #168: the code-less `403 mfa-required` challenge is not a guess, so it
+    /// must not consume the drip admission. "Ask for the code, then send the code"
+    /// is the documented client flow, and a challenge that spends the slot made its
+    /// own follow-up answer `429` for another full interval (Gitea #168 R4).
+    #[test]
+    fn code_less_challenges_are_paced_without_consuming_the_drip() {
+        let state = AuthState::new(Duration::from_secs(60));
+        state.set_login_lockout_drip_interval(Duration::from_secs(2));
+        for _ in 0..MAX_LOGIN_FAILURES {
+            state.record_login_account_failure("a@example.org");
+        }
+        // Let the interval elapse: both gates are open.
+        std::thread::sleep(Duration::from_millis(2100));
+        assert_eq!(
+            state.admit_login_attempt("a@example.org", false),
+            Some(false),
+            "the challenge is admitted (the caller answers 403, not 429)"
+        );
+        // Paced by its own clock: the next challenge is refused...
+        assert!(
+            state.admit_login_attempt("a@example.org", false).is_none(),
+            "an exhausted bucket paces code-less challenges too (Gitea #168 R4)"
+        );
+        // ...and it consumed nothing: the guess that follows is admitted.
+        assert!(
+            state.admit_login_attempt("a@example.org", true).is_some(),
+            "a code-less challenge must not spend the code-bearing attempt's admission"
+        );
+    }
+
     /// Review finding: admission must reserve the failure slot *before*
     /// verification. Without the reservation, N concurrent guesses from a fresh
     /// bucket all passed the under-budget check before any failure was charged, so
@@ -1122,7 +1401,10 @@ mod tests {
         use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::{Arc, Barrier};
 
-        let state = Arc::new(AuthState::new(Duration::from_secs(1)));
+        // Production-shaped state: the failure window itself stays
+        // `LOGIN_FAILURE_WINDOW`, so the exact admission count cannot drift as
+        // charged failures age out between the barrier and the last thread.
+        let state = Arc::new(AuthState::new(Duration::from_secs(60)));
         let threads = 16;
         let admitted = Arc::new(AtomicUsize::new(0));
         let start = Arc::new(Barrier::new(threads));

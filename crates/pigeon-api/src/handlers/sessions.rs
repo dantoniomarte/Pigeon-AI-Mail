@@ -46,6 +46,16 @@
 //!   `X-Forwarded-For` is believed only from a configured trusted proxy
 //!   (`auth::resolve_client_ip`).
 //!
+//! Exhausting the account budget is **not** a hard lockout (Gitea #123). A hard
+//! `429` there let anyone who knew a mailbox deny its owner every login for the
+//! rest of the window with five requests — the self-heal below never fired,
+//! because the legitimate login was refused before it could prove anything. An
+//! exhausted bucket therefore degrades to a **slow drip**
+//! ([`LOGIN_LOCKOUT_DRIP`], one attempt per account per interval): still `429`
+//! inside the interval, an admitted attempt after it, and a wrong code that is
+//! admitted is verified and rejected like any other guess. The per-address ceiling
+//! is unchanged and stays a hard `429` — it is what stops one source from spraying.
+//!
 //! The **`403 mfa-required` challenge is exempt from the account budget**, and only
 //! from that one: it is the documented first step of an enrolled login (right
 //! password, no code yet), not a guessed credential, so charging it would lock a
@@ -60,6 +70,8 @@
 //! The failure that exhausts the account bucket emits a structured
 //! `signal = "account_lockout"` warning, the operator-visible signature of one
 //! mailbox being guessed at from many addresses.
+
+use std::time::Duration;
 
 use axum::extract::{Extension, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -137,11 +149,14 @@ pub async fn login(
     // that decides whether it may run (Gitea #121) — before the store lookup and
     // the Argon2id verification behind it (including the bounded legacy invitation
     // scan) — and the reservation is what stops a concurrent burst from verifying
-    // more guesses than the budget allows. A successful login clears the bucket
-    // below, so the early charge never counts against the owner.
+    // more guesses than the budget allows. Gitea #123: exhausting the budget does
+    // not hard-lock the mailbox (a third party knowing the address must not deny
+    // the owner every attempt for the whole window), it degrades to a slow drip of
+    // one attempt per interval. A successful login clears the bucket below, so the
+    // early charge never counts against the owner.
     let charged = code.is_some();
     let Some(budget_exhausted) = state.auth.admit_login_attempt(&account, charged) else {
-        return rate_limited();
+        return account_drip_limited(state.auth.login_lockout_drip());
     };
 
     let work = state.clone();
@@ -282,11 +297,12 @@ fn session_response(session: &IssuedSession) -> Response {
 /// The operator-visible signal that one mailbox's login budget is exhausted.
 ///
 /// Emitted on the **transition** only: the failure that takes the account bucket to
-/// its limit, after which every attempt for that mailbox answers `429`. Reaching it
-/// from rotating source addresses is the multi-address-abuse / targeted-lockout
-/// signature (Gitea #39) — the address ceilings are what a botnet rotates past, so
-/// this line is the only place an operator sees it. The account is named by its
-/// normalized address (never a credential); `signal` is the stable field to alert
+/// its limit, after which attempts on that mailbox are paced to one per drip
+/// interval (Gitea #123). Reaching it from rotating source addresses is the
+/// multi-address-abuse / targeted-lockout signature (Gitea #39) — the address
+/// ceilings are what a botnet rotates past, so this line is the only place an
+/// operator sees it. The account is named by its normalized address (never a
+/// credential); `signal` is the stable field to alert
 /// on.
 pub(crate) fn warn_account_lockout(account: &str) {
     tracing::warn!(
@@ -294,23 +310,24 @@ pub(crate) fn warn_account_lockout(account: &str) {
         account = %account,
         max_failures = MAX_LOGIN_FAILURES,
         window_minutes = LOGIN_FAILURE_WINDOW.as_secs() / 60,
-        "the login failure budget of one account is exhausted; further attempts for it answer \
-         429 until the window expires or a successful login clears it"
+        "the login failure budget of one account is exhausted; further attempts for it are \
+         paced to one per drip interval until the window expires or a successful login clears it"
     );
 }
 
-/// The `429` for a client that spent a login budget.
+/// The `429` for a client address that spent its login budget.
 ///
 /// `pub(crate)` because the 2FA handlers answer with the same problem: a guessed
-/// code costs the same budget wherever it is guessed.
+/// code costs the same budget wherever it is guessed. A spent *account* budget does
+/// not come here — it is paced by [`account_drip_limited`] (Gitea #123).
 pub(crate) fn rate_limited() -> Response {
     Problem::new(
         StatusCode::TOO_MANY_REQUESTS,
         ProblemType::RateLimited,
         format!(
-            "too many failed login attempts: at most {MAX_LOGIN_FAILURES} per {} minutes are \
-             accepted for one account, and at most {MAX_LOGIN_FAILURES_PER_ADDRESS} from one \
-             address",
+            "too many failed login attempts: at most {MAX_LOGIN_FAILURES_PER_ADDRESS} per {} \
+             minutes are accepted from one address; an account that spends its \
+             {MAX_LOGIN_FAILURES} failures has its attempts paced, not locked",
             LOGIN_FAILURE_WINDOW.as_secs() / 60
         ),
     )
@@ -318,9 +335,85 @@ pub(crate) fn rate_limited() -> Response {
     .into_response()
 }
 
+/// The `429` for a login attempt inside an exhausted account's drip interval.
+///
+/// A separate document from [`rate_limited`] on purpose: this refusal is not "you
+/// are out for the whole window", it is "one attempt every `drip`" (Gitea #123), so
+/// `Retry-After` carries the interval instead of the window.
+///
+/// Both the message and the header are built from the **active** interval
+/// ([`crate::auth::AuthState::login_lockout_drip`]), not the compile-time
+/// [`crate::auth::LOGIN_LOCKOUT_DRIP`]: a process that configured a different interval must
+/// advertise the one it actually enforces (Gitea #168). It is keyed on the
+/// normalized address string, so an address that does not exist gets the
+/// byte-identical document and the pacing never becomes an existence oracle.
+fn account_drip_limited(drip: Duration) -> Response {
+    // `Retry-After` is delay-seconds, rounded **up** (1500 ms -> 2 s), never 0.
+    let seconds = u64::try_from(drip.as_millis().div_ceil(1000))
+        .unwrap_or(u64::MAX)
+        .max(1);
+    Problem::new(
+        StatusCode::TOO_MANY_REQUESTS,
+        ProblemType::RateLimited,
+        format!(
+            "this mailbox has spent its login failure budget: attempts are paced to one every \
+             {seconds} seconds until the {} minute window clears or a successful login resets it",
+            LOGIN_FAILURE_WINDOW.as_secs() / 60
+        ),
+    )
+    .with_retry_after(seconds)
+    .into_response()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::auth::{AuthState, LOGIN_LOCKOUT_DRIP};
+
+    /// `Retry-After` as the delay-seconds integer it advertises.
+    fn retry_after_secs(response: &Response) -> u64 {
+        response
+            .headers()
+            .get(header::RETRY_AFTER)
+            .expect("a 429 from the login budgets carries Retry-After")
+            .to_str()
+            .expect("Retry-After is ASCII")
+            .parse()
+            .expect("Retry-After is delay-seconds")
+    }
+
+    /// Gitea #168: the drip refusal advertises the interval the process enforces,
+    /// not the compile-time 30 s, and it is never the address ceiling's window.
+    #[test]
+    fn the_drip_refusal_advertises_the_active_interval() {
+        let state = AuthState::new(Duration::from_secs(1));
+
+        // Production default: 30 s, distinct from the 15-minute address window.
+        assert_eq!(state.login_lockout_drip(), LOGIN_LOCKOUT_DRIP);
+        assert_eq!(LOGIN_LOCKOUT_DRIP, Duration::from_secs(30));
+        let production = account_drip_limited(state.login_lockout_drip());
+        assert_eq!(retry_after_secs(&production), 30);
+
+        // The address ceiling keeps the window, and the two documents differ.
+        let address = rate_limited();
+        assert_eq!(
+            retry_after_secs(&address),
+            LOGIN_FAILURE_WINDOW.as_secs(),
+            "the address ceiling advertises the 15-minute window"
+        );
+        assert_ne!(
+            retry_after_secs(&production),
+            retry_after_secs(&address),
+            "a spent account drip must not advertise the whole window"
+        );
+
+        // A configured interval is what the response advertises, and a fractional
+        // one rounds **up**: 1500 ms cannot be advertised as 1 s.
+        state.set_login_lockout_drip_interval(Duration::from_millis(1500));
+        let configured = account_drip_limited(state.login_lockout_drip());
+        assert_eq!(retry_after_secs(&configured), 2);
+        assert_ne!(retry_after_secs(&configured), retry_after_secs(&production));
+    }
 
     #[test]
     fn the_session_response_carries_the_cookie_and_the_body() {

@@ -2669,10 +2669,14 @@ paths:
           $ref: '#/components/responses/RateLimited'
           description: 'Failed logins are budgeted in a 15-minute window, counted per failure: at most
             5 per account (whatever address they come from) and at most 25 per source address (whatever
-            account it tries). Both numbers bound the same login/second-factor budget, `Retry-After`
-            carries the window length, and a successful login clears that account''s count. A code-less
-            403 mfa-required challenge is the documented first step, not a guess: it counts against the
-            source address only, so asking for the code can never lock the account out.'
+            account it tries). Both numbers bound the same login/second-factor budget. Exhausting the
+            per-account budget is not a lockout: after the fifth failure that account admits at most one
+            attempt per 30 seconds (`Retry-After: 30`) while its failures age out of the window, and a
+            successful login clears that account''s count — so knowing an address is never enough to
+            deny its owner every attempt. The per-source-address ceiling stays a hard `429` whose
+            `Retry-After` carries the window length. A code-less 403 mfa-required challenge is the
+            documented first step, not a guess: it counts against the source address only, so asking for
+            the code can never lock the account out.'
         '403':
           description: Every login requires a code — missing, invalid, or replayed code, or 2FA challenge; problem type mfa-required for missing code, unauthorized (401) for wrong/replayed
           content:
