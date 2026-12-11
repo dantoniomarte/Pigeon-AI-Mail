@@ -22,6 +22,7 @@
 //! |---|---|---|
 //! | message size | [`MAX_MESSAGE_SIZE`] (35 MiB) | `552` |
 //! | accepted recipients/transaction | [`MAX_RECIPIENTS`] (50) | `452` |
+//! | refused recipients/connection | [`MAX_REFUSED_RECIPIENTS`] (50) | `421` + close |
 //! | line length | [`MAX_LINE_LEN`] (1000 bytes) | `500` |
 //! | commands/connection | [`MAX_COMMANDS`] (1000) | `421` + close |
 //! | idle/command timeout | [`CONNECTION_TIMEOUT`] (5 min) | `421` + close |
@@ -69,6 +70,14 @@
 //! * a store/DB failure → `451 4.3.0`, so an outage is never remembered as a
 //!   permanent "no such mailbox".
 //!
+//! Refusals are bounded per connection (issue #139): every 5xx at `RCPT` counts
+//! toward [`MAX_REFUSED_RECIPIENTS`], and once that budget is spent the next
+//! `RCPT` is answered with `421 4.7.0 too many refused recipients` and the
+//! connection closes — **before** another recipient is resolved, so an
+//! unauthenticated client cannot buy [`MAX_COMMANDS`] blocking-pool resolutions
+//! on one connection. The counter belongs to the connection, not the
+//! transaction: `RSET` and `EHLO` do not reset it.
+//!
 //! Because a refused recipient is never recorded, `DATA` after a transaction
 //! whose every recipient was refused is a plain `503`: the 35 MiB body is never
 //! uploaded for a message that cannot be stored.
@@ -101,6 +110,12 @@ use crate::error::{Result, SmtpError};
 pub const MAX_MESSAGE_SIZE: usize = 35 * 1024 * 1024;
 /// Largest number of `RCPT TO` commands per transaction.
 pub const MAX_RECIPIENTS: usize = 50;
+/// Largest number of `RCPT TO` commands one connection may have refused with a
+/// 5xx before it is closed with `421` (issue #139).
+///
+/// Held at [`MAX_RECIPIENTS`] so one connection can always carry a full
+/// transaction: 49 refused recipients followed by a valid one still works (S2).
+pub const MAX_REFUSED_RECIPIENTS: usize = 50;
 /// Longest accepted command or data line, in bytes, CRLF included.
 pub const MAX_LINE_LEN: usize = 1000;
 /// Largest number of commands accepted on one connection.
@@ -301,6 +316,10 @@ pub(crate) struct Session {
     /// empty path `<>` (a bounce, RFC 5321 §4.5.5), so `DATA` stays legal.
     mail_from: Option<ReversePath>,
     recipients: Vec<EmailAddress>,
+    /// `RCPT TO` commands this connection has answered with a 5xx. Not part of
+    /// the envelope: `RSET`/`EHLO` reset the transaction, not this counter
+    /// (issue #139).
+    refused_recipients: u32,
     commands: u32,
     /// True after a successful STARTTLS handshake: a second STARTTLS is
     /// rejected (RFC 3207 §4) and EHLO stops advertising the capability.
@@ -316,6 +335,7 @@ impl Session {
             esmtp: false,
             mail_from: None,
             recipients: Vec::new(),
+            refused_recipients: 0,
             commands: 0,
             tls_active: false,
         }
@@ -448,12 +468,18 @@ impl Session {
     }
 
     fn rcpt(&mut self, argument: &str) -> Action {
+        // Issue #139: every 5xx at `RCPT` is a refusal the connection budget
+        // counts. Checked before parsing or resolving, so a spent budget closes
+        // the connection without another blocking-pool store lookup.
+        if self.refused_recipients as usize >= MAX_REFUSED_RECIPIENTS {
+            return Action::Close(Reply::new(421, "4.7.0 too many refused recipients"));
+        }
         if self.mail_from.is_none() {
-            return Action::Reply(Reply::new(503, "5.5.1 need MAIL before RCPT"));
+            return Action::Reply(self.refuse_rcpt(Reply::new(503, "5.5.1 need MAIL before RCPT")));
         }
         let recipient = match parse_rcpt_to(argument) {
             Ok(recipient) => recipient,
-            Err(text) => return Action::Reply(Reply::new(501, text)),
+            Err(text) => return Action::Reply(self.refuse_rcpt(Reply::new(501, text))),
         };
         if self.recipients.len() >= self.config.max_recipients {
             return Action::Reply(Reply::new(
@@ -479,6 +505,18 @@ impl Session {
     fn accept_recipient(&mut self, recipient: EmailAddress) -> Reply {
         self.recipients.push(recipient);
         Reply::new(250, "2.1.5 Ok")
+    }
+
+    /// Count one refused `RCPT TO` and answer it (issue #139).
+    ///
+    /// Every 5xx the `RCPT` phase produces passes through here — the sequence
+    /// (`503`), parse (`501`) and local-resolution (`550`) refusals — and the
+    /// connection closes on the next `RCPT` once
+    /// [`MAX_REFUSED_RECIPIENTS`] are counted. Building the refusal and its
+    /// accounting in one place is what keeps them from drifting apart.
+    fn refuse_rcpt(&mut self, reply: Reply) -> Reply {
+        self.refused_recipients += 1;
+        reply
     }
 
     fn data(&mut self) -> Action {
@@ -960,7 +998,7 @@ impl InboundSmtpServer {
                 recipient = %recipient,
                 "inbound recipient has no local account; refused at RCPT"
             );
-            Reply::new(550, "5.1.1 no such mailbox here")
+            session.refuse_rcpt(Reply::new(550, "5.1.1 no such mailbox here"))
         }
     }
 
@@ -1881,6 +1919,67 @@ mod tests {
         let action = session.handle_line("NOOP");
         assert_eq!(code(&action), 421);
         assert!(matches!(action, Action::Close(_)));
+    }
+
+    /// Issue #139: the budget counts every 5xx the `RCPT` phase produces, not
+    /// only the store's `550` — a client cannot dodge it by sending sequence
+    /// (`503`) or parse (`501`) errors instead of unknown addresses.
+    #[test]
+    fn every_5xx_at_rcpt_counts_toward_the_refused_budget() {
+        let mut session = session();
+        // Half the budget as sequence errors (no MAIL yet)...
+        for index in 0..MAX_REFUSED_RECIPIENTS / 2 {
+            let action = session.handle_line("RCPT TO:<carol@example.com>");
+            assert_eq!(code(&action), 503, "sequence refusal {index}");
+        }
+        assert_eq!(
+            code(&session.handle_line("MAIL FROM:<dana@example.org>")),
+            250
+        );
+        // ...and half as parse errors (no angle brackets), none of them reaching
+        // the store.
+        for index in 0..MAX_REFUSED_RECIPIENTS / 2 {
+            let action = session.handle_line("RCPT TO:carol@example.com");
+            assert_eq!(code(&action), 501, "parse refusal {index}");
+        }
+        // The budget is spent: the next RCPT closes the session before parsing,
+        // resolving or even re-checking the sequence.
+        let action = session.handle_line("RCPT TO:<carol@example.com>");
+        assert_eq!(code(&action), 421);
+        assert!(matches!(action, Action::Close(_)));
+        assert!(
+            reply_text(&action).contains("too many refused recipients"),
+            "{}",
+            reply_text(&action)
+        );
+    }
+
+    /// Issue #139 (S1): accepted recipients are counted toward
+    /// [`MAX_RECIPIENTS`], never toward the refused budget, so a mixed
+    /// transaction never spends its refusal budget on its good recipients.
+    #[test]
+    fn accepted_recipients_do_not_spend_the_refused_budget() {
+        let mut session = session();
+        session.config = Arc::new(ServerConfig {
+            max_recipients: 2,
+            ..ServerConfig::default()
+        });
+        assert_eq!(
+            code(&session.handle_line("MAIL FROM:<dana@example.org>")),
+            250
+        );
+        for local in ["a", "b"] {
+            let recipient =
+                pending_recipient(session.handle_line(&format!("RCPT TO:<{local}@example.com>")));
+            assert_eq!(session.accept_recipient(recipient).code, 250);
+        }
+        // The per-message limit is a 4xx, so it spends neither budget.
+        assert_eq!(code(&session.handle_line("RCPT TO:<c@example.com>")), 452);
+        assert_eq!(session.refused_recipients, 0);
+        assert_eq!(session.recipients.len(), 2);
+        // RSET clears the envelope; the connection budget is untouched.
+        assert_eq!(code(&session.handle_line("RSET")), 250);
+        assert_eq!(session.refused_recipients, 0);
     }
 
     #[test]

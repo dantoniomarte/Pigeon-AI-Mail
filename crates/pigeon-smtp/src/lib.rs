@@ -55,7 +55,7 @@ pub use dns::{HickoryMxSource, MxRecord, MxResolver, MxSource, DEFAULT_SMTP_PORT
 pub use error::{Result, SmtpError};
 pub use server::{
     InboundSmtpServer, ServerConfig, CONNECTION_TIMEOUT, MAX_COMMANDS, MAX_LINE_LEN,
-    MAX_MESSAGE_SIZE, MAX_RECIPIENTS,
+    MAX_MESSAGE_SIZE, MAX_RECIPIENTS, MAX_REFUSED_RECIPIENTS,
 };
 pub use worker::{
     QueueWorker, WorkerConfig, BACKOFF_SCHEDULE_SECS, DEFAULT_LEASE_SECS, DEFAULT_POLL_INTERVAL,
