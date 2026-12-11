@@ -163,10 +163,13 @@ jobs:
           cache-dependency-path: web/package-lock.json
       - name: Install
         run: cd web && npm ci
-      - name: Unit tests
-        run: cd web && npx vitest run
+      # Gitea #160: build before the tests. `webmail-boot.test.ts` inspects
+      # dist/index.html and must never skip that inspection in CI; under CI it
+      # now fails instead of skipping when the built files are missing.
       - name: Type-check + build
         run: cd web && npm run build
+      - name: Unit tests (built bundle mandatory under CI)
+        run: cd web && npx vitest run
 
   deploy:
     name: Deploy gate

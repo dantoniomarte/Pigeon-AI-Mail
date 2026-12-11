@@ -1172,27 +1172,38 @@ const CSP_BLOCK_REMOTE = `${CSP_BASE} img-src data: blob:; font-src data:; media
 const CSP_ALLOW_REMOTE = `${CSP_BASE} img-src https: http: data: blob:; font-src https: http: data:; media-src https: http: data: blob:`;
 
 /**
- * Document rendered inside the reader's sandboxed `<iframe>` for an HTML
- * email. The mail's markup is untrusted input, so the document gets:
+ * The one script a reader frame ships (Gitea #160): it reports the rendered
+ * height and reading fraction to the parent and replays the parent's restore
+ * message after a theme flip.
  *
- * - a strict CSP (`default-src 'none'`, inline styles only) so scripts,
- *   plugins and, by default, remote requests are dead;
- * - `<base target="_blank">` so links open new tabs without navigation
- *   scripts inside the frame;
- * - a small base stylesheet the email's own styles can override.
- *
- * The iframe itself carries `sandbox` without `allow-scripts` or
- * `allow-same-origin` (see `MailView`), so even a CSP escape has no scripts
- * and no same-origin access to the app.
+ * It is a fixed constant with no per-message data, because the webmail CSP
+ * allowlists exactly this text by SHA-256 hash. A `srcdoc` document inherits
+ * the page policy (`script-src 'self' 'sha256-…'` in `WEBMAIL_CSP`,
+ * `crates/pigeon/src/main.rs`), so the reporter runs without
+ * `'unsafe-inline'` while any sender-injected inline script stays blocked.
+ * Editing this text without updating that hash kills auto-height and scroll
+ * restore in production; `api.test.ts` fails on the drift.
  */
+export const EMAIL_FRAME_REPORTER =
+  '(function(){' +
+  'var send=function(){parent.postMessage({type:"pigeon-frame-height",value:Math.max(document.body.getBoundingClientRect().bottom,document.documentElement.clientHeight?0:0)+12},"*")};' +
+  'var sendScroll=function(){var d=document.documentElement;var max=d.scrollHeight-d.clientHeight;if(max>0){parent.postMessage({type:"pigeon-frame-scroll",value:d.scrollTop/max},"*")}};' +
+  'window.addEventListener("load",function(){send();requestAnimationFrame(send);setTimeout(send,400)});' +
+  'if(document.fonts&&document.fonts.ready)document.fonts.ready.then(send);' +
+  'var images=document.querySelectorAll("img");for(var i=0;i<images.length;i++){images[i].addEventListener("load",send)};' +
+  'var t=null;window.addEventListener("scroll",function(){sendScroll();if(t===null){t=window.setTimeout(function(){t=null},250)}},{passive:true});' +
+  'window.addEventListener("message",function(e){var d=e.data||{};if(d.type==="pigeon-frame-restore"&&typeof d.value==="number"&&d.value>0&&d.value<=1){var dd=document.documentElement;var max=dd.scrollHeight-dd.clientHeight;if(max>0){window.scrollTo(0,max*d.value)}}},{passive:true});' +
+  '})()';
+
 /**
  * Document rendered inside the reader's sandboxed `<iframe>` for an HTML
  * email. The mail's markup is untrusted input, so the document gets:
  *
  * - a sanitization pass (`sanitizeEmailHtml`) removing `<script>`, the
  *   embedding/plugin elements and every inline `on*` handler;
- * - a strict CSP (`default-src 'none'`, inline styles only) so scripts,
- *   plugins and, by default, remote requests are dead;
+ * - a strict CSP (`default-src 'none'`, inline styles only) plus the webmail
+ *   policy's hash-only `script-src`, so sender scripts and plugins are dead
+ *   and remote requests stay opt-in;
  * - `<base target="_blank">` so links open new tabs without navigation
  *   scripts inside the frame;
  * - `dir="auto"` plus a `lang` on the document element, because a message is
@@ -1202,9 +1213,9 @@ const CSP_ALLOW_REMOTE = `${CSP_BASE} img-src https: http: data: blob:; font-src
  *   and assistive tech get a real language instead of a guess;
  * - a small base stylesheet the email's own styles can override.
  *
- * The iframe itself carries `sandbox` without `allow-scripts` or
- * `allow-same-origin` (see `MailView`), so even a sanitizer escape has no
- * scripts and no same-origin access to the app.
+ * The iframe carries `sandbox` with `allow-scripts` — the hash-allowlisted
+ * reporter needs it — but no `allow-same-origin`, so even a sanitizer escape
+ * gets an opaque origin with no access to the app.
  */
 export function buildEmailFrame(
   bodyHtml: string,
@@ -1284,17 +1295,10 @@ export function buildEmailFrame(
   const styles = scheme === 'dark' ? darkBase + darkOverride : lightBase;
   // The sandbox keeps the frame origin opaque, so the parent cannot measure
   // the document; this bootstrap is the only script the frame ships (the
-  // sanitizer strips sender scripts and handlers, and the CSP only permits
-  // inline scripts) and reports the rendered height for auto-sizing.
-  const heightScript =
-    '<script>(function(){var send=function(){parent.postMessage({type:"pigeon-frame-height",value:Math.max(document.body.getBoundingClientRect().bottom,document.documentElement.clientHeight?0:0)+12},"*")};' +
-    'var sendScroll=function(){var d=document.documentElement;var max=d.scrollHeight-d.clientHeight;if(max>0){parent.postMessage({type:"pigeon-frame-scroll",value:d.scrollTop/max},"*")}};' +
-    'window.addEventListener("load",function(){send();requestAnimationFrame(send);setTimeout(send,400)});' +
-    'if(document.fonts&&document.fonts.ready)document.fonts.ready.then(send);' +
-    'var images=document.querySelectorAll("img");for(var i=0;i<images.length;i++){images[i].addEventListener("load",send)};' +
-    'var t=null;window.addEventListener("scroll",function(){sendScroll();if(t===null){t=window.setTimeout(function(){t=null},250)}},{passive:true});' +
-    'window.addEventListener("message",function(e){var d=e.data||{};if(d.type==="pigeon-frame-restore"&&typeof d.value==="number"&&d.value>0&&d.value<=1){var dd=document.documentElement;var max=dd.scrollHeight-dd.clientHeight;if(max>0){window.scrollTo(0,max*d.value)}}},{passive:true});' +
-    '})()</script>';
+  // sanitizer strips sender scripts and handlers) and reports the rendered
+  // height and reading fraction. It is the fixed constant the webmail policy
+  // allowlists by hash; see `EMAIL_FRAME_REPORTER`.
+  const heightScript = `<script>${EMAIL_FRAME_REPORTER}</script>`;
   return [
     '<!doctype html>',
     `<html dir="auto" lang="${documentLang}"><head>`,

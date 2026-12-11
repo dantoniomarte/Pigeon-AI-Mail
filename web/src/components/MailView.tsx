@@ -67,6 +67,13 @@ export const ATTACHMENT_PROGRESS_THROTTLE_MS = 100;
  */
 export const READER_SCROLL_STEP = 180;
 
+/**
+ * Sandbox for both reader iframes (Gitea #160). `allow-scripts` is required by
+ * the hash-allowlisted height/scroll reporter; `allow-same-origin` must never
+ * be added — together they would let the frame reach into the app.
+ */
+export const EMAIL_FRAME_SANDBOX = 'allow-popups allow-popups-to-escape-sandbox allow-scripts';
+
 /** Whether one streamed-download chunk may re-render the progress (Gitea #48).
  *
  * Pure and exported so the contract is pinned by direct unit tests: the final
@@ -245,15 +252,16 @@ export default function MailView({
   // The sandboxed frame reports its rendered height; sized to content (bounded)
   // so short mail does not show a tall empty panel or push actions off-screen.
   const [frameHeight, setFrameHeight] = useState<number | null>(null);
-  // F2: the production policy is `script-src 'self'` with no
-  // `'unsafe-inline'` (Gitea #133), and a `srcdoc` frame INHERITS it, so the
-  // inline height reporter `buildEmailFrame` ships never runs in production.
-  // The parent-side handshake below is what the frame does where the policy
-  // permits it; with no `pigeon-frame-height` message the frame keeps the
-  // `.reader__frame` CSS clamp height, the fallback #86 documented as usable.
-  // Measuring the document from the parent is not an option: the sandbox keeps
-  // the origin opaque (no `allow-same-origin`), which is exactly what blocks
-  // `contentDocument` reads on a frame that renders a stranger's HTML.
+  // F2: the production policy is `script-src 'self'` plus one SHA-256 hash
+  // and no `'unsafe-inline'` (Gitea #133/#160), and a `srcdoc` frame INHERITS
+  // it. The hash allowlists exactly `EMAIL_FRAME_REPORTER`, the fixed
+  // height/scroll reporter `buildEmailFrame` ships, so the handshake below runs
+  // in production again while any sender-injected script stays blocked. If no
+  // report arrives the frame keeps the `.reader__frame` CSS clamp height, the
+  // fallback #86 documented as usable. Measuring the document from the parent
+  // is not an option: the sandbox keeps the origin opaque (no
+  // `allow-same-origin`), which is exactly what blocks `contentDocument` reads
+  // on a frame that renders a stranger's HTML.
   // O1: switching the theme rebuilds the frame document (new srcDoc), which
   // resets its scroll to the top. The restore below replays the last reported
   // reading fraction, and only once a height has been reported; without the
@@ -814,7 +822,7 @@ export default function MailView({
                 ref={frameRef}
                 className="reader__frame"
                 title={t('mail.messageBody')}
-                sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts"
+                sandbox={EMAIL_FRAME_SANDBOX}
                 style={frameHeight !== null ? { height: `${frameHeight}px` } : undefined}
                 srcDoc={sentFrame}
               />
@@ -839,14 +847,14 @@ export default function MailView({
                   </button>
                 </p>
               ) : null}
-              {/* Scripts and same-origin are excluded on purpose: an email is
-                  untrusted input, and the CSP inside the frame is the second
-                  layer behind the sandbox. */}
+              {/* Same-origin is excluded on purpose: an email is untrusted
+                  input. `allow-scripts` exists only for the hash-allowlisted
+                  height reporter; the frame CSP is the second layer. */}
               <iframe
                 ref={frameRef}
                 className="reader__frame"
                 title={t('mail.messageBody')}
-                sandbox="allow-popups allow-popups-to-escape-sandbox allow-scripts"
+                sandbox={EMAIL_FRAME_SANDBOX}
                 style={frameHeight !== null ? { height: `${frameHeight}px` } : undefined}
                 srcDoc={mailFrame}
               />

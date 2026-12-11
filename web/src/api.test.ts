@@ -1,6 +1,17 @@
+import { createHash } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { resolve } from 'node:path';
+
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-import { demoEnrichment, fetchFolder, fetchSent, isDemoSentId } from './api';
+import {
+  buildEmailFrame,
+  demoEnrichment,
+  EMAIL_FRAME_REPORTER,
+  fetchFolder,
+  fetchSent,
+  isDemoSentId,
+} from './api';
 import type { InboxMessage } from './api';
 
 /**
@@ -75,5 +86,61 @@ describe('isDemoSentId', () => {
     expect(isDemoSentId('eml_demo3f7c1a20')).toBe(true);
     expect(isDemoSentId('eml_6df88cf040747e6d')).toBe(false);
     expect(isDemoSentId('msg_0000000c')).toBe(false);
+  });
+});
+
+/**
+ * Gitea #160: a `srcdoc` reader frame inherits the webmail policy, which no
+ * longer allows inline script (Gitea #133). The frame's fixed height/scroll
+ * reporter is therefore allowlisted by SHA-256 hash in `WEBMAIL_CSP`
+ * (`crates/pigeon/src/main.rs`). These pins keep the two halves of that
+ * contract together: the frame embeds one fixed script, and the server policy
+ * hashes that exact text. A one-character edit to either side fails here
+ * instead of silently killing auto-height and scroll restore in production.
+ */
+describe('email frame reporter CSP hash (Gitea #160)', () => {
+  /** The Rust string literal, with its `\`-newline continuations resolved. */
+  function webmailCsp(): string {
+    // Vitest's jsdom environment rewrites `import.meta.url` to a served URL,
+    // so resolve from the runner's cwd (`cd web && npx vitest run`).
+    const source = readFileSync(
+      resolve(process.cwd(), '..', 'crates', 'pigeon', 'src', 'main.rs'),
+      'utf8',
+    );
+    const literal = /const WEBMAIL_CSP: &str = "([\s\S]*?)";/.exec(source);
+    expect(literal, 'WEBMAIL_CSP not found in crates/pigeon/src/main.rs').not.toBeNull();
+    return (literal?.[1] ?? '').replace(/\\\n\s*/g, '');
+  }
+
+  function scriptSources(csp: string): string {
+    return (
+      csp
+        .split(';')
+        .map((directive) => directive.trim())
+        .find((directive) => directive.startsWith('script-src ')) ?? ''
+    );
+  }
+
+  it('hashes the exact script the frame embeds', () => {
+    const embedded = /<script>([\s\S]*?)<\/script>/.exec(buildEmailFrame('<p>hi</p>', false));
+    expect(embedded, 'buildEmailFrame must ship the reporter as its only script').not.toBeNull();
+    const script = embedded?.[1] ?? '';
+    expect(script).toBe(EMAIL_FRAME_REPORTER);
+
+    const hash = createHash('sha256').update(script, 'utf8').digest('base64');
+    const sources = scriptSources(webmailCsp());
+    expect(sources).toContain(`'sha256-${hash}'`);
+    expect(sources).not.toContain("'unsafe-inline'");
+    expect(sources).not.toContain("'unsafe-eval'");
+  });
+
+  it('ships the same fixed script for every message and scheme', () => {
+    const doc = buildEmailFrame('<p>hi</p>', false, 'dark', 'es-AR');
+    // Exactly one script, and it is the allowlisted constant: no per-message
+    // text can make the frame's script hash drift away from WEBMAIL_CSP.
+    expect(doc.match(/<script\b/g)).toHaveLength(1);
+    expect(doc).toContain(`<script>${EMAIL_FRAME_REPORTER}</script>`);
+    expect(EMAIL_FRAME_REPORTER).not.toContain('${');
+    expect(EMAIL_FRAME_REPORTER).not.toContain('es-AR');
   });
 });

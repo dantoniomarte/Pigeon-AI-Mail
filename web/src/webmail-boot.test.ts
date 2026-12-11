@@ -94,11 +94,21 @@ describe('webmail entry point', () => {
 
 const builtIndex = resolve(webRoot, 'dist', 'index.html');
 const built = existsSync(builtIndex);
+// Gitea #160: a missing bundle may only skip locally. CI is the state a
+// release is packaged from, so it must fail there instead of quietly running
+// a suite that never inspected the artifact.
+const isCI = (process.env.CI ?? '') !== '' && process.env.CI !== 'false';
 
-// `npx vitest run` does not build (CI builds afterwards), so the bundle
-// assertions run whenever a build is on disk — the state a release is packaged
-// from — and skip otherwise.
-describe.skipIf(!built)('built webmail bundle', () => {
+// The workflow below builds the bundle before this suite runs; the CI guard
+// keeps a reordered workflow from degrading back into a silent skip.
+describe.runIf(built || isCI)('built webmail bundle', () => {
+  it('is on disk before the bundle assertions run', () => {
+    expect(
+      built,
+      'dist/index.html is missing: run `npm run build` before `npx vitest run` (CI must build first)',
+    ).toBe(true);
+  });
+
   const document = built ? readFileSync(builtIndex, 'utf8') : '';
 
   it('ships no inline script', () => {
@@ -117,5 +127,30 @@ describe.skipIf(!built)('built webmail bundle', () => {
   it('keeps the app entry as an external hashed module', () => {
     const moduleTag = scriptTags(document).find((tag) => attribute(tag, 'type') === 'module') ?? '';
     expect(attribute(moduleTag, 'src') ?? '').toMatch(/^\.\/assets\/index-[\w-]+\.js$/);
+  });
+});
+
+/**
+ * Gitea #160: the bundle suite above is only meaningful when CI builds first.
+ * Pin the workflow order too — moving the build after the tests would restore
+ * the silent skip this issue fixes, even though every local test stays green.
+ */
+describe('CI builds the webmail before running its tests', () => {
+  const workflow = readFileSync(
+    resolve(webRoot, '..', '.github', 'workflows', 'ci.yml'),
+    'utf8',
+  );
+
+  it('runs `npm run build` before `npx vitest run` in the webmail job', () => {
+    const jobStart = workflow.indexOf('\n  webmail:\n');
+    expect(jobStart, 'the CI workflow must keep a `webmail` job').toBeGreaterThan(-1);
+    const rest = workflow.slice(jobStart + 1);
+    const nextJob = rest.search(/\n  [A-Za-z][\w-]*:\n/);
+    const job = nextJob === -1 ? rest : rest.slice(0, nextJob);
+    const build = job.indexOf('npm run build');
+    const tests = job.indexOf('vitest run');
+    expect(build, 'the webmail job must build the bundle').toBeGreaterThan(-1);
+    expect(tests, 'the webmail job must run the vitest suite').toBeGreaterThan(-1);
+    expect(build, 'the bundle must exist before vitest runs').toBeLessThan(tests);
   });
 });

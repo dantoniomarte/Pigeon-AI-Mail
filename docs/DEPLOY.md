@@ -58,13 +58,17 @@ nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` on every
 webmail response (API routes are excluded), so the proxy only has to add
 `Strict-Transport-Security` and redirect `http://` to `https://`.
 
-The CSP carries `script-src 'self'` with **no** `'unsafe-inline'` (Gitea #133):
-the webmail's two pre-paint bootstraps are served files, `/boot-theme.js` and
-`/boot-motion.js`, which ship inside `web/dist`. Deploy `dist/` whole — copying
-only `index.html` and `assets/` leaves the page with no theme bootstrap and an
-unstyled first paint. `style-src` keeps `'unsafe-inline'` on purpose: the
-reader's sandboxed message frame inherits the policy and needs its inline
-styles. Do not relax or override the header at the proxy.
+The CSP carries `script-src 'self'` with **no** `'unsafe-inline'` (Gitea #133),
+plus one SHA-256 hash (Gitea #160) that allowlists the reader frame's fixed
+height/scroll reporter: a `srcdoc` frame inherits the policy, and that reporter
+must run for auto-height and reading-position restore. The hash is pinned to
+the exact script `web/src/api.ts` ships (`EMAIL_FRAME_REPORTER`); the app's two
+pre-paint bootstraps are served files, `/boot-theme.js` and `/boot-motion.js`,
+which ship inside `web/dist`. Deploy `dist/` whole — copying only `index.html`
+and `assets/` leaves the page with no theme bootstrap and an unstyled first
+paint. `style-src` keeps `'unsafe-inline'` on purpose: the same frame inherits
+the policy and needs its inline styles. Do not relax or override the header at
+the proxy.
 
 ### Tell Pigeon which proxy to trust (`PIGEON_TRUSTED_PROXIES`)
 

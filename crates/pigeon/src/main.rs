@@ -773,21 +773,24 @@ async fn shutdown_signal() {
 /// `frame-ancestors 'none'` stop clickjacking, `no-referrer` keeps mailbox URLs
 /// out of third-party logs.
 ///
-/// # Why `script-src` is `'self'` and nothing more
+/// # Why `script-src` is `'self'` plus one hash
 ///
 /// The audit found `'unsafe-inline'` here (Gitea #133), which let any injected
 /// inline script run — the last browser-side barrier behind the stored-HTML
 /// injection of #118. The two bootstraps that used to be inline now ship as
 /// files (`/boot-theme.js`, `/boot-motion.js`, copied verbatim from
-/// `web/src/static`), so nothing inline is needed and an injected inline script
-/// is dead on arrival.
+/// `web/src/static`), so the page needs no inline script and an injected one is
+/// dead on arrival.
 ///
-/// A deliberate consequence: the **reader** renders message bodies in a
-/// sandboxed iframe (`srcdoc`, no `allow-same-origin`) whose document INHERITS
-/// this policy, so the frame's inline height reporter no longer runs in
-/// production. The reader falls back to the frame's CSS clamp height (see
-/// `MailView`), and the frame keeps its own stricter `default-src 'none'` meta
-/// on top of this floor.
+/// The **reader** renders message bodies in a sandboxed iframe (`srcdoc`, no
+/// `allow-same-origin`) whose document INHERITS this policy. Its fixed
+/// height/scroll reporter must run for auto-sizing and reading-position
+/// restore (Gitea #160), so it is allowlisted by hash instead of by
+/// `'unsafe-inline'`: `web/src/api.ts` (`EMAIL_FRAME_REPORTER`) ships one
+/// constant script, and the hash below is that exact text. Sender markup never
+/// matches it — the sanitizer strips scripts first, and every other inline
+/// script stays blocked. `web/src/api.test.ts` computes the hash from the
+/// frame's script and fails when this line drifts.
 ///
 /// # Why `style-src` still allows inline style
 ///
@@ -800,7 +803,8 @@ async fn shutdown_signal() {
 /// loads sender images through the inherited policy; the frame's meta policy
 /// (`default-src 'none'`) is what actually blocks them until the user opts in.
 /// `data:`/`blob:` cover inline images and the client-side mbox/EML downloads.
-const WEBMAIL_CSP: &str = "default-src 'self'; script-src 'self'; \
+const WEBMAIL_CSP: &str = "default-src 'self'; \
+script-src 'self' 'sha256-B9LBxsfWitMD7kn1T26i+Upzyc1AMVb93A37HNcHbwo='; \
 style-src 'self' 'unsafe-inline'; img-src * data: blob:; connect-src 'self'; \
 font-src 'self'; object-src 'none'; base-uri 'none'; form-action 'self'; \
 frame-ancestors 'none'";
@@ -984,18 +988,22 @@ mod tests {
         });
     }
 
-    /// Gitea #133: the webmail CSP must never authorize inline script.
+    /// Gitea #133 / #160: the webmail CSP must never authorize arbitrary inline
+    /// script.
     ///
     /// The audit found `script-src 'self' 'unsafe-inline'` in production, which
     /// let any injected inline script run — the browser-side barrier behind
     /// #118 was missing. The SPA bootstraps now live in served files
-    /// (`/boot-theme.js`, `/boot-motion.js`), so the directive is `'self'` and
-    /// nothing else.
+    /// (`/boot-theme.js`, `/boot-motion.js`), and the reader frame's one fixed
+    /// height/scroll reporter is allowlisted by SHA-256 hash, so every other
+    /// inline script stays blocked.
     ///
-    /// The whole policy is pinned, not just `script-src`: the fix was a single
-    /// directive, so every other directive must come out unchanged. A silent
-    /// edit here (a re-added `'unsafe-inline'`, a dropped `frame-ancestors`) is
-    /// a security change and has to show up as a test change too.
+    /// The whole policy is pinned: every directive must come out unchanged and
+    /// `script-src` must be exactly `'self'` plus one base64 SHA-256 source. A
+    /// silent edit here (a re-added `'unsafe-inline'`, a dropped
+    /// `frame-ancestors`) is a security change and has to show up as a test
+    /// change too. The hash text itself is pinned to `EMAIL_FRAME_REPORTER` by
+    /// `web/src/api.test.ts`, which owns the frame side of the contract.
     #[test]
     fn webmail_csp_never_allows_inline_script() {
         let directives: Vec<(&str, &str)> = WEBMAIL_CSP
@@ -1018,12 +1026,31 @@ mod tests {
             !script_src.contains("'unsafe-eval'"),
             "script-src must not allow eval (Gitea #133): {script_src}"
         );
+        // Gitea #160: one fixed script, allowlisted by hash. Only the shape is
+        // checked here; `web/src/api.test.ts` hashes the frame's reporter and
+        // fails if this text drifts from it.
+        let hash = script_src
+            .strip_prefix("'self' 'sha256-")
+            .and_then(|rest| rest.strip_suffix('\''))
+            .unwrap_or_else(|| {
+                panic!("script-src must be 'self' plus one sha256 hash: {script_src}")
+            });
+        assert_eq!(
+            hash.len(),
+            44,
+            "a SHA-256 source is 44 base64 characters: {hash}"
+        );
+        assert!(
+            hash.bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=')),
+            "a SHA-256 source is standard base64: {hash}"
+        );
 
         assert_eq!(
             directives,
             vec![
                 ("default-src", "'self'"),
-                ("script-src", "'self'"),
+                ("script-src", script_src),
                 // The reader's sandboxed frame inherits this policy and ships
                 // theme-adapted <style> blocks; inline STYLE stays required.
                 ("style-src", "'self' 'unsafe-inline'"),
