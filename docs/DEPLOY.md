@@ -53,6 +53,12 @@ never come back and login would look like it did nothing; set `true` to force it
 on a loopback bind. For `docker run`, pass
 `-e PIGEON_SESSION_COOKIE_SECURE=true` (or `false`).
 
+The derived default does not pass silently: on a non-loopback bind with
+`PIGEON_SESSION_COOKIE_SECURE` unset, startup logs one warning that names
+`PIGEON_SESSION_COOKIE_SECURE=false` as the opt-out for a plain-HTTP trial
+(Gitea #147). An explicit value — either one — is the operator's decision and
+silences it, as does a loopback bind, where the default is already off.
+
 The binary already stamps `Content-Security-Policy`, `X-Content-Type-Options:
 nosniff`, `X-Frame-Options: DENY` and `Referrer-Policy: no-referrer` on every
 webmail response (API routes are excluded), so the proxy only has to add
@@ -97,10 +103,14 @@ Behavior:
   be parsed falls back to the peer address.
 
 On a non-loopback `PIGEON_HTTP_ADDR` with `PIGEON_TRUSTED_PROXIES` empty, the
-binary logs one warning at startup: `clients behind a reverse proxy will share
-one rate-limit budget; set PIGEON_TRUSTED_PROXIES`. It stays silent on a loopback
-bind and when a proxy list is configured; a directly reachable instance is
-correct without one.
+binary logs one warning at startup: `no trusted proxies are configured: behind a
+reverse proxy every client shares one rate-limit budget, so set
+PIGEON_TRUSTED_PROXIES to the proxy addresses; a directly reachable deployment can
+ignore this warning`. The startup condition cannot tell the two deployments apart
+— both bind a non-loopback address and leave the flag empty — so the text names
+both readings instead of telling a direct deployment to configure a proxy it does
+not have (Gitea #147). It stays silent on a loopback bind and when a proxy list is
+configured; a directly reachable instance is correct without one.
 
 > **Security note.** `X-Forwarded-For` is client-controlled. Only list proxies you
 > control, and make sure the proxy **appends** to the header (nginx
@@ -312,8 +322,9 @@ What it performs, in order:
 3. creates `<data-dir>` (`0750 pigeon:pigeon` — the service writes there) and
    `/etc/pigeon` (`0750 root:pigeon` — group traverse reaches the key);
 4. creates `/etc/pigeon/master.key` **only if missing** (`0600 pigeon:pigeon`).
-   An existing key is re-owned to `pigeon:pigeon` and tightened to `0600`, never
-   regenerated;
+   An existing key is re-owned to `root:pigeon` and tightened to `0640` — the
+   layout the startup check accepts — and the before/after layout is logged; the
+   key is never regenerated (Gitea #147);
 5. installs `pigeon` to `/usr/local/bin` — either `--bin <path>` or
    `pigeon-<arch>.tar.gz` from the latest GitHub release (a 404 means no release
    exists yet: build from source and pass `--bin`);
@@ -327,14 +338,18 @@ What it performs, in order:
    (binary upgrade, new env) actually take effect;
 9. prints the DNS records, the API-key call and the webhook pointer.
 
-> **Master key mode (Gitea #94).** The server refuses a key file that exposes it
-> to another account. `install.sh` writes it `0600`, owned `pigeon:pigeon`; the
-> documented `root:10001` / `0640` container layout is also accepted because
-> `10001` is the gid the process runs as. The `/etc/pigeon` directory stays
-> `0750 root:pigeon` (group traverse only).
+> **Master key mode (Gitea #94/#147).** The server refuses a key file that exposes
+> it to another account. `install.sh` writes a new key `0600`, owned
+> `pigeon:pigeon`, and a re-run keeps an existing key `root:pigeon` `0640`
+> instead of handing it to the service account; the documented `root:10001` /
+> `0640` container layout is accepted for the same reason — `10001` is the gid the
+> process runs as. Both layouts keep group read/write scoped to the running gid.
+> The `/etc/pigeon` directory stays `0750 root:pigeon` (group traverse only).
 
 The installer is idempotent: re-running upgrades the binary, restarts an active
-service, and leaves the master key and database alone.
+service, and leaves the master key's contents and the database alone. The only
+thing a re-run changes about an existing key is its layout — to `root:pigeon`
+`0640`, logged as `master key layout: <path> <before> -> <after>` (Gitea #147).
 
 ## First login & 2FA (day-one operator flow)
 
@@ -501,8 +516,8 @@ no recovery path and no support override:
 
 - **Never commit it.** Not in git, not in an image, not in a ConfigMap.
 - **Permissions:** `0600`, owned by the service user (`pigeon` for a systemd
-  install, uid/gid `10001` in containers). The documented `root:10001` / `0640`
-  layout also works because the file's group is the gid the process runs as.
+  install, uid/gid `10001` in containers), or `0640` owned by root with the
+  service's own gid — the layout `install.sh` keeps on a re-run (Gitea #147).
   Startup refuses any `other` access and group read/write from a different gid,
   and names the path plus the `chmod 600` that fixes it (Gitea #94).
 - **One file, one variable:** `PIGEON_MASTER_KEY_FILE` points at it. The key

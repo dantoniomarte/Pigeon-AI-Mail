@@ -14,7 +14,8 @@
 #   3. creates <data-dir> (0750 pigeon:pigeon) and /etc/pigeon (0750 root:pigeon —
 #      group traverse reaches master.key)
 #   4. creates /etc/pigeon/master.key when missing (0600 pigeon:pigeon; the
-#      binary refuses a key that group/other can read)
+#      binary refuses a key that group/other can read) and keeps an existing key
+#      root-owned with the service group at 0640, logging the change
 #   5. installs the `pigeon` binary to /usr/local/bin (--bin or GitHub release)
 #   6. best-effort setcap cap_net_bind_service=+ep for :25 (587 joins when the
 #      submission listener ships, see docs/ROADMAP.md)
@@ -65,6 +66,9 @@ START_SERVICE=1
 AGENT_TARGETS=()
 AGENT_DIR=""
 AGENT_CONFIG_SRC="${PIGEON_CONFIG_SRC:-}"
+# Effective master key layout of the run, set by the key step below and printed
+# in the summary (a fresh install and a re-run differ, Gitea #147).
+KEY_LAYOUT=""
 
 info() { printf '==> %s\n' "$*"; }
 warn() { printf 'warning: %s\n' "$*" >&2; }
@@ -83,6 +87,32 @@ cleanup_temp() {
     TEMP_PATHS=()
 }
 trap cleanup_temp EXIT
+
+# ---------------------------------------------------------------------------
+# Master key permissions
+# ---------------------------------------------------------------------------
+
+# ensure_master_key_layout <key-file> <group>: keep an EXISTING master key
+# root-owned with the service group at 0640 (Gitea #147).
+#
+# The startup check accepts `root:<service gid>` `0640` as well as the
+# service-owned `0600` (Gitea #94), and the first one is the narrower layout: the
+# process reads the key through its group, so the service account never owns the
+# material that decrypts every stored message. A re-run must keep that layout
+# instead of handing the key to the service user. The before/after layout is
+# logged because the step rewrites a file an operator may have hardened by hand.
+ensure_master_key_layout() {
+    local key_file="$1"
+    local group="$2"
+    local before after
+    before="$(stat -c '%u:%g %a' -- "$key_file")"
+    chown "root:${group}" -- "$key_file"
+    chmod 0640 -- "$key_file"
+    # Log what the file actually is now, not what the step intended: an operator
+    # reading the log has to be able to trust it.
+    after="$(stat -c '%u:%g %a' -- "$key_file")"
+    info "master key layout: ${key_file} ${before} -> ${after} (root-owned; the service reads it through its group)"
+}
 
 # ---------------------------------------------------------------------------
 # Agent configuration helpers
@@ -249,6 +279,16 @@ Examples:
 USAGE
 }
 
+# ---------------------------------------------------------------------------
+# Test hook
+# ---------------------------------------------------------------------------
+# scripts/test-install.sh sources this file to exercise the helpers against a
+# throwaway fixture without installing anything: with PIGEON_INSTALL_SOURCE_ONLY
+# set, the script stops here — after the helpers, before the first side effect.
+if [[ "${PIGEON_INSTALL_SOURCE_ONLY:-}" == "1" ]]; then
+    return 0 2>/dev/null || exit 0
+fi
+
 while [[ $# -gt 0 ]]; do
     case "$1" in
         --domain)
@@ -374,7 +414,7 @@ case "$(uname -m)" in
     *) die "unsupported architecture: $(uname -m) (expected x86_64 or aarch64)" ;;
 esac
 
-for cmd in openssl install useradd groupadd getent tar curl systemctl; do
+for cmd in openssl install useradd groupadd getent stat tar curl systemctl; do
     command -v "$cmd" >/dev/null 2>&1 || die "missing required command: ${cmd}"
 done
 
@@ -403,10 +443,10 @@ else
 fi
 
 install -d -m 0750 -o "$SERVICE_USER" -g "$SERVICE_USER" "$DATA_DIR"
-# Config dir is root-owned, group-traversable by the service account only. The
-# key itself is owned by the service user at 0600 (the binary refuses group or
-# other access, Gitea #94); 0750 is the narrowest dir mode that lets the service
-# reach it.
+# Config dir is root-owned, group-traversable by the service account only. A key
+# this run creates is service-owned at 0600, an existing one stays root-owned at
+# 0640 with this group (both pass the startup check, Gitea #94/#147); 0750 is the
+# narrowest dir mode that lets the service reach either.
 install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 
 # ---------------------------------------------------------------------------
@@ -415,8 +455,12 @@ install -d -m 0750 -o root -g "$SERVICE_USER" "$CONFIG_DIR"
 
 if [[ -f "$KEY_FILE" ]]; then
     info "master key exists, keeping it: ${KEY_FILE}"
-    chown "${SERVICE_USER}:${SERVICE_USER}" "$KEY_FILE"
-    chmod 0600 "$KEY_FILE"
+    # A re-run must not hand the key to the service account: root-owned with the
+    # service group at 0640 is accepted by the startup check and keeps the
+    # material out of the account that serves mail (Gitea #147). The step logs
+    # the before/after layout, because it may rewrite an operator's own hardening.
+    ensure_master_key_layout "$KEY_FILE" "$SERVICE_USER"
+    KEY_LAYOUT="0640 root:${SERVICE_USER}"
 else
     info "generating master key: ${KEY_FILE}"
     umask 077
@@ -425,6 +469,7 @@ else
     # binary refuses a key that group or other can read (Gitea #94).
     chown "${SERVICE_USER}:${SERVICE_USER}" "$KEY_FILE"
     chmod 0600 "$KEY_FILE"
+    KEY_LAYOUT="0600 ${SERVICE_USER}:${SERVICE_USER}"
     warn "back up ${KEY_FILE} now, together with the database. Losing the key means losing all stored mail."
 fi
 
@@ -684,7 +729,7 @@ Pigeon Mail is installed.
 
   binary      ${INSTALL_BIN}
   config      ${ENV_FILE}
-  master key  ${KEY_FILE}   (0600 ${SERVICE_USER}:${SERVICE_USER} — back it up!)
+  master key  ${KEY_FILE}   (${KEY_LAYOUT} — back it up!)
   database    ${DATA_DIR}/pigeon.db
   webmail     ${WEBMAIL_VALUE}
   service     pigeon.service ($([[ "$START_SERVICE" -eq 1 ]] && echo "running" || echo "not started"))

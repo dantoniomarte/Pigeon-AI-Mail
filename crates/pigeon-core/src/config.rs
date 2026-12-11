@@ -173,6 +173,14 @@ pub struct Config {
     /// TLS. An explicit `PIGEON_SESSION_COOKIE_SECURE` — either value — always
     /// wins (Gitea #25, #100, #125).
     pub session_cookie_secure: bool,
+    /// True when `PIGEON_SESSION_COOKIE_SECURE` was set to a value, whatever it
+    /// says; false when the flag above is the value derived from the bind.
+    ///
+    /// Startup uses it to warn once about the derived default (Gitea #147):
+    /// an operator who already chose — either value — is not told about a
+    /// decision they made. An empty value counts as unset, like every other
+    /// `PIGEON_*` variable.
+    pub session_cookie_secure_explicit: bool,
     /// Recipient domains exempted from end-to-end sealing
     /// (`PIGEON_E2E_PLAINTEXT_DOMAINS`, comma-separated).
     ///
@@ -217,6 +225,7 @@ impl Default for Config {
             // defaults to Secure; `from_lookup` re-derives this after parsing
             // PIGEON_HTTP_ADDR.
             session_cookie_secure: true,
+            session_cookie_secure_explicit: false,
             e2e_plaintext_domains: Vec::new(),
             trusted_proxies: Vec::new(),
             webhook_allow_private_targets: false,
@@ -234,6 +243,26 @@ impl Config {
     /// warning about an unconfigured reverse proxy (Gitea #100/#122/#125).
     pub fn http_bind_is_loopback(&self) -> bool {
         host_is_loopback(&self.http_addr)
+    }
+
+    /// The startup warning for the derived `Secure` session-cookie default
+    /// (Gitea #147), or `None` when there is nothing to say.
+    ///
+    /// Pigeon serves plain HTTP and expects a TLS terminator in front; with no
+    /// explicit `PIGEON_SESSION_COOKIE_SECURE` and a non-loopback bind, the
+    /// default turns `Secure` on. A plain-HTTP trial then never gets the
+    /// session cookie back and the login looks like it did nothing, so startup
+    /// names the opt-out. Silent on loopback (the default is already off) and
+    /// after an explicit choice in either direction.
+    pub fn session_cookie_secure_warning(&self) -> Option<&'static str> {
+        let derived_default_is_on = !self.session_cookie_secure_explicit
+            && self.session_cookie_secure
+            && !self.http_bind_is_loopback();
+        derived_default_is_on.then_some(
+            "the session cookie is marked Secure because PIGEON_HTTP_ADDR is not loopback, so a \
+             plain-HTTP trial never gets the cookie back and the login looks broken; set \
+             PIGEON_SESSION_COOKIE_SECURE=false for that trial, or terminate TLS in front of the API",
+        )
     }
 
     /// Read the process environment.
@@ -308,7 +337,10 @@ impl Config {
         // value (true or false) always overrides the derived default
         // (Gitea #100/#125).
         cfg.session_cookie_secure = match get("SESSION_COOKIE_SECURE")? {
-            Some(v) => parse_bool("SESSION_COOKIE_SECURE", &v)?,
+            Some(v) => {
+                cfg.session_cookie_secure_explicit = true;
+                parse_bool("SESSION_COOKIE_SECURE", &v)?
+            }
             None => !cfg.http_bind_is_loopback(),
         };
         if let Some(v) = get("WEBHOOK_ALLOW_PRIVATE_TARGETS")? {
@@ -746,6 +778,67 @@ mod tests {
         ])
         .unwrap();
         assert!(enabled.session_cookie_secure);
+    }
+
+    /// Gitea #147: the derived `Secure` default is invisible in the env file —
+    /// the operator never set the variable — yet over plain HTTP the browser
+    /// drops the cookie and login looks broken. The startup warning names the
+    /// opt-out, and stays silent once the value is the operator's own choice or
+    /// the bind is loopback.
+    #[test]
+    fn the_secure_default_warning_names_the_opt_out_for_the_derived_default_only() {
+        let exposed = from_pairs(&[("PIGEON_HTTP_ADDR", "0.0.0.0:8000")]).unwrap();
+        assert!(!exposed.session_cookie_secure_explicit);
+        let message = exposed
+            .session_cookie_secure_warning()
+            .expect("a derived Secure default on an exposed bind warns");
+        assert!(
+            message.contains("PIGEON_SESSION_COOKIE_SECURE=false"),
+            "the warning names the opt-out: {message}"
+        );
+        assert!(
+            message.contains("plain-HTTP") && message.contains("Secure"),
+            "the warning explains the consequence: {message}"
+        );
+
+        // The default Config (empty environment) derives Secure from the
+        // default `:8000` bind, so it warns as well.
+        assert!(Config::default().session_cookie_secure_warning().is_some());
+
+        // Loopback derives Secure *off*: there is nothing to opt out of.
+        for addr in ["127.0.0.1:8000", "[::1]:8000", "localhost:8000"] {
+            let loopback = from_pairs(&[("PIGEON_HTTP_ADDR", addr)]).unwrap();
+            assert!(
+                loopback.session_cookie_secure_warning().is_none(),
+                "{addr} is loopback: no warning"
+            );
+        }
+
+        // An explicit value — either direction — is the operator's choice.
+        for value in ["true", "false"] {
+            let explicit = from_pairs(&[
+                ("PIGEON_HTTP_ADDR", "0.0.0.0:8000"),
+                ("PIGEON_SESSION_COOKIE_SECURE", value),
+            ])
+            .unwrap();
+            assert!(
+                explicit.session_cookie_secure_explicit,
+                "{value} is explicit"
+            );
+            assert!(
+                explicit.session_cookie_secure_warning().is_none(),
+                "an explicit {value} needs no warning"
+            );
+        }
+
+        // An empty value is unset (the crate-wide rule), so it derives and warns.
+        let empty = from_pairs(&[
+            ("PIGEON_HTTP_ADDR", "0.0.0.0:8000"),
+            ("PIGEON_SESSION_COOKIE_SECURE", ""),
+        ])
+        .unwrap();
+        assert!(!empty.session_cookie_secure_explicit);
+        assert!(empty.session_cookie_secure_warning().is_some());
     }
 
     #[test]

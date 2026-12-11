@@ -219,6 +219,7 @@ async fn mcp(config: Config) -> Result<(), Box<dyn Error>> {
 #[tokio::main]
 async fn serve(config: Config, api_config: ApiConfig) -> Result<(), Box<dyn Error>> {
     warn_when_proxies_are_untrusted(&config);
+    warn_when_session_cookie_is_secure_by_default(&config);
     check_master_key_permissions(&config.master_key_file)?;
     let master_key = MasterKey::from_file(&config.master_key_file)?;
     // One database file, two handles: `AppState` owns the `Storage` seam and the
@@ -639,14 +640,33 @@ fn unpin_peer_key(
 /// list (Gitea #122): behind the documented TLS terminator every request then
 /// carries the proxy's address and the per-client brute-force budgets collapse
 /// into one shared bucket.
+///
+/// The condition cannot tell a proxied deployment from a directly reachable
+/// one — both bind a non-loopback address and leave the list empty — so the
+/// message names both readings instead of telling a direct deployment to
+/// configure a proxy it does not have (Gitea #147).
 fn warn_when_proxies_are_untrusted(config: &Config) {
     if !config.trusted_proxies.is_empty() || config.http_bind_is_loopback() {
         return;
     }
     tracing::warn!(
         http_addr = %config.http_addr,
-        "clients behind a reverse proxy will share one rate-limit budget; set PIGEON_TRUSTED_PROXIES"
+        "no trusted proxies are configured: behind a reverse proxy every client shares one \
+         rate-limit budget, so set PIGEON_TRUSTED_PROXIES to the proxy addresses; a directly \
+         reachable deployment can ignore this warning"
     );
+}
+
+/// Warn once at startup when the derived `Secure` session-cookie default is on
+/// for a non-loopback bind (Gitea #147): over plain HTTP the browser drops the
+/// cookie and the login looks broken, so the operator needs the opt-out name.
+/// Silent when `PIGEON_SESSION_COOKIE_SECURE` was set explicitly, in either
+/// direction — that decision is already theirs — and silent on loopback, where
+/// the derived default is off.
+fn warn_when_session_cookie_is_secure_by_default(config: &Config) {
+    if let Some(message) = config.session_cookie_secure_warning() {
+        tracing::warn!(http_addr = %config.http_addr, "{message}");
+    }
 }
 
 /// The group id this process runs as.
@@ -1404,69 +1424,113 @@ mod tests {
         }
     }
 
+    /// Run `emit` with a capturing WARN subscriber and return what it logged.
+    fn captured_warnings(emit: impl FnOnce()) -> String {
+        let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
+        let sink = std::sync::Arc::clone(&buffer);
+        let subscriber = tracing_subscriber::fmt()
+            .with_max_level(tracing::Level::WARN)
+            .with_ansi(false)
+            .with_writer(move || LogBuffer(std::sync::Arc::clone(&sink)))
+            .finish();
+        tracing::subscriber::with_default(subscriber, emit);
+        let logs =
+            String::from_utf8(buffer.lock().expect("log buffer").clone()).expect("utf-8 logs");
+        logs
+    }
+
+    /// Config built from `http_addr` plus an optional `(name, value)` pair.
+    fn config_with(http_addr: &str, extra: Option<(&str, &str)>) -> Config {
+        Config::from_lookup(|key| {
+            Ok(match key {
+                "PIGEON_HTTP_ADDR" => Some(http_addr.to_string()),
+                other => extra
+                    .filter(|(name, _)| *name == other)
+                    .map(|(_, value)| value.to_string()),
+            })
+        })
+        .expect("config")
+    }
+
     /// Gitea #122: behind the documented TLS terminator every request arrives
     /// from the proxy's address, so an empty PIGEON_TRUSTED_PROXIES collapses
     /// every client into one brute-force budget. The binary says so once at
     /// startup, and stays silent on loopback or with a configured list.
     #[test]
     fn the_untrusted_proxy_warning_fires_once_for_an_exposed_bind() {
-        fn captured(config: &Config) -> String {
-            let buffer = std::sync::Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-            let sink = std::sync::Arc::clone(&buffer);
-            let subscriber = tracing_subscriber::fmt()
-                .with_max_level(tracing::Level::WARN)
-                .with_ansi(false)
-                .with_writer(move || LogBuffer(std::sync::Arc::clone(&sink)))
-                .finish();
-            tracing::subscriber::with_default(subscriber, || {
-                warn_when_proxies_are_untrusted(config);
-            });
-            let logs =
-                String::from_utf8(buffer.lock().expect("log buffer").clone()).expect("utf-8 logs");
-            logs
-        }
-
-        let exposed = Config::from_lookup(|key| {
-            Ok(match key {
-                "PIGEON_HTTP_ADDR" => Some("0.0.0.0:8000".to_string()),
-                _ => None,
-            })
-        })
-        .expect("exposed config");
-        let logs = captured(&exposed);
+        let exposed = config_with("0.0.0.0:8000", None);
+        let logs = captured_warnings(|| warn_when_proxies_are_untrusted(&exposed));
         assert_eq!(
-            logs.matches("clients behind a reverse proxy will share one rate-limit budget")
-                .count(),
+            logs.matches("no trusted proxies are configured").count(),
             1,
             "exactly one warning per startup: {logs}"
         );
+        // Gitea #147: the same condition covers two deployments, and the
+        // message has to say which one is being talked to.
+        assert!(
+            logs.contains("behind a reverse proxy") && logs.contains("set PIGEON_TRUSTED_PROXIES"),
+            "behind a proxy the list must be set: {logs}"
+        );
+        assert!(
+            logs.contains("directly reachable") && logs.contains("ignore"),
+            "a directly reachable deployment may ignore it: {logs}"
+        );
 
         for addr in ["127.0.0.1:8000", "[::1]:8000", "localhost:8000"] {
-            let loopback = Config::from_lookup(|key| {
-                Ok(match key {
-                    "PIGEON_HTTP_ADDR" => Some(addr.to_string()),
-                    _ => None,
-                })
-            })
-            .expect("loopback config");
+            let loopback = config_with(addr, None);
             assert!(
-                captured(&loopback).is_empty(),
+                captured_warnings(|| warn_when_proxies_are_untrusted(&loopback)).is_empty(),
                 "{addr} is loopback: no proxy warning"
             );
         }
 
-        let proxied = Config::from_lookup(|key| {
-            Ok(match key {
-                "PIGEON_HTTP_ADDR" => Some("0.0.0.0:8000".to_string()),
-                "PIGEON_TRUSTED_PROXIES" => Some("127.0.0.1/32".to_string()),
-                _ => None,
-            })
-        })
-        .expect("proxied config");
+        let proxied = config_with(
+            "0.0.0.0:8000",
+            Some(("PIGEON_TRUSTED_PROXIES", "127.0.0.1/32")),
+        );
         assert!(
-            captured(&proxied).is_empty(),
+            captured_warnings(|| warn_when_proxies_are_untrusted(&proxied)).is_empty(),
             "a configured proxy list silences the warning"
         );
+    }
+
+    /// Gitea #147: a non-loopback bind derives `Secure` for the session cookie,
+    /// and over plain HTTP the browser never sends it back — login looks like
+    /// it did nothing. Startup says so once and names the opt-out; an explicit
+    /// value or a loopback bind stays silent.
+    #[test]
+    fn the_secure_cookie_default_warning_fires_once_for_a_plain_http_bind() {
+        let exposed = config_with("0.0.0.0:8000", None);
+        let logs = captured_warnings(|| warn_when_session_cookie_is_secure_by_default(&exposed));
+        assert_eq!(
+            logs.matches("PIGEON_SESSION_COOKIE_SECURE=false").count(),
+            1,
+            "one warning naming the opt-out: {logs}"
+        );
+        assert_eq!(
+            logs.lines().filter(|line| line.contains("WARN")).count(),
+            1,
+            "exactly one warning line per startup: {logs}"
+        );
+
+        let loopback = config_with("127.0.0.1:8000", None);
+        assert!(
+            captured_warnings(|| warn_when_session_cookie_is_secure_by_default(&loopback))
+                .is_empty(),
+            "loopback keeps plain HTTP working; no warning"
+        );
+
+        for value in ["false", "true"] {
+            let explicit = config_with(
+                "0.0.0.0:8000",
+                Some(("PIGEON_SESSION_COOKIE_SECURE", value)),
+            );
+            assert!(
+                captured_warnings(|| warn_when_session_cookie_is_secure_by_default(&explicit))
+                    .is_empty(),
+                "an explicit {value} is the operator's choice; no warning"
+            );
+        }
     }
 
     /// Gitea #94: the key file is the only thing that decrypts stored mail, and
