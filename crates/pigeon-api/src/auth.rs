@@ -68,10 +68,21 @@
 //!   ([`AuthState::clear_login_account`]), so an attacker's lockout ends the
 //!   moment the owner gets in;
 //! * the failure that **exhausts** the bucket is reported back to the caller
-//!   ([`AuthState::record_login_account_failure`]), which emits the
-//!   `signal = "account_lockout"` warning — a mailbox filling its budget from
-//!   rotating addresses is the multi-address-abuse signature an operator wants to
-//!   see.
+//!   ([`AuthState::admit_login_attempt`] for a login,
+//!   [`AuthState::record_login_account_failure`] for the 2FA endpoints), which
+//!   emits the `signal = "account_lockout"` warning — a mailbox filling its budget
+//!   from rotating addresses is the multi-address-abuse signature an operator
+//!   wants to see.
+//!
+//! # Admission is one locked decision
+//!
+//! Checking [`AuthState::over_login_account_budget`] and then charging the failure
+//! was two locks with a gap between them: N concurrent guesses all read an
+//! under-budget bucket before any of them charged it, so a burst verified N guesses
+//! from a fresh budget instead of [`MAX_LOGIN_FAILURES`] (Gitea #121).
+//! [`AuthState::admit_login_attempt`] decides and charges under one lock: an
+//! admitted, code-bearing attempt already holds its failure slot, and its caller
+//! must not charge again.
 
 use std::collections::HashMap;
 use std::net::{IpAddr, SocketAddr};
@@ -270,6 +281,30 @@ impl FailureBudget {
         attempts.remove(bucket);
     }
 
+    /// `None` when the attempt is refused, `Some(exhausted)` when it may run;
+    /// `exhausted` is the false→true budget edge (Gitea #39). `charged` marks an
+    /// attempt that counts as a failure (a code-bearing guess): its slot is
+    /// reserved here, so N concurrent attempts cannot all pass the under-budget
+    /// check before any failure is charged, and the caller must not charge it
+    /// again.
+    fn admit(&self, bucket: &str, charged: bool) -> Option<bool> {
+        let mut attempts = self
+            .attempts
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        let entries = attempts.entry(bucket.to_string()).or_default();
+        entries.retain(|at| at.elapsed() < self.window);
+        if entries.len() >= self.max {
+            return None;
+        }
+        if !charged {
+            return Some(false);
+        }
+        // Reserve (and charge) this attempt's failure before verification.
+        entries.push(Instant::now());
+        Some(entries.len() == self.max)
+    }
+
     /// The shared charge: `true` when this failure exhausted the bucket.
     fn charge(&self, bucket: &str) -> bool {
         let mut attempts = self
@@ -445,6 +480,20 @@ impl AuthState {
     pub fn over_login_account_budget(&self, email: &str) -> bool {
         self.login_failures_per_account
             .over_budget(&account_bucket(email))
+    }
+
+    /// `None` when a login attempt for `email` is refused **now**, `Some(exhausted)`
+    /// when it may run (`exhausted` = the budget edge, Gitea #39). `charged` marks an
+    /// attempt that counts as a failure: it is charged here, under the same lock as
+    /// the budget check, so a concurrent burst verifies at most one budget's worth of
+    /// guesses (Gitea #121) and the caller must not charge it again.
+    ///
+    /// Existence-blind by construction: the decision is made from the normalized
+    /// address string and the account's own history, before the store is asked
+    /// whether the address exists at all.
+    pub fn admit_login_attempt(&self, email: &str, charged: bool) -> Option<bool> {
+        self.login_failures_per_account
+            .admit(&account_bucket(email), charged)
     }
 
     /// Charge one failed login to the account being guessed at, reporting whether
@@ -1062,5 +1111,44 @@ mod tests {
 
         // The signal is per account: another mailbox is untouched.
         assert!(!state.record_login_account_failure("b@example.org"));
+    }
+
+    /// Review finding: admission must reserve the failure slot *before*
+    /// verification. Without the reservation, N concurrent guesses from a fresh
+    /// bucket all passed the under-budget check before any failure was charged, so
+    /// a burst bought N verifications from a single budget (Gitea #121).
+    #[test]
+    fn a_fresh_bucket_admits_at_most_the_budget_under_concurrency() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::{Arc, Barrier};
+
+        let state = Arc::new(AuthState::new(Duration::from_secs(1)));
+        let threads = 16;
+        let admitted = Arc::new(AtomicUsize::new(0));
+        let start = Arc::new(Barrier::new(threads));
+        let racers: Vec<_> = (0..threads)
+            .map(|_| {
+                let state = Arc::clone(&state);
+                let admitted = Arc::clone(&admitted);
+                let start = Arc::clone(&start);
+                std::thread::spawn(move || {
+                    start.wait();
+                    if state
+                        .admit_login_attempt("burst@example.org", true)
+                        .is_some()
+                    {
+                        admitted.fetch_add(1, Ordering::SeqCst);
+                    }
+                })
+            })
+            .collect();
+        for racer in racers {
+            racer.join().expect("admission thread");
+        }
+        assert_eq!(
+            admitted.load(Ordering::SeqCst),
+            MAX_LOGIN_FAILURES,
+            "a burst from a fresh bucket may verify one budget's worth of guesses, not one per request"
+        );
     }
 }

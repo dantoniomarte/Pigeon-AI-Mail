@@ -30,9 +30,11 @@
 //!
 //! Every failed step — unknown address, wrong code, replayed code, burned recovery
 //! code, rejected bootstrap token — is one failure against two budgets. A
-//! code-bearing login charges the account bucket *before* the store lookup and
-//! the Argon2id work it triggers (Gitea #121), so a wrong bootstrap token cannot
-//! spend CPU faster than the budget allows:
+//! code-bearing login is charged against the account bucket *before* the store
+//! lookup and the Argon2id work it triggers (Gitea #121), inside the same locked
+//! decision that admits it, so a wrong bootstrap token cannot spend CPU faster than
+//! the budget allows and a concurrent burst cannot verify more guesses than the
+//! budget permits:
 //!
 //! * the **account** budget ([`MAX_LOGIN_FAILURES`] per [`LOGIN_FAILURE_WINDOW`]):
 //!   what makes guessing a 6-digit TOTP code impractical, and what keeps five
@@ -124,23 +126,23 @@ pub async fn login(
         }
     };
     let account = email.normalized();
-    // The per-account budget, now that the account is known: another mailbox's
-    // failures never count here (Gitea #6).
-    if state.auth.over_login_account_budget(&account) {
-        return rate_limited();
-    }
     let code = request
         .code
         .map(|code| code.trim().to_string())
         .filter(|code| !code.is_empty());
 
-    // Gitea #121: a code-bearing login is a guessed credential, so its
-    // per-account failure is charged *before* the store lookup and the Argon2id
-    // verification behind it (including the bounded legacy invitation scan). A
-    // successful login clears the bucket below, so the early charge never counts
-    // against the owner.
+    // The per-account budget, now that the account and its code are known: another
+    // mailbox's failures never count here (Gitea #6). A code-bearing login is a
+    // guessed credential, so its failure is charged *here*, inside the admission
+    // that decides whether it may run (Gitea #121) — before the store lookup and
+    // the Argon2id verification behind it (including the bounded legacy invitation
+    // scan) — and the reservation is what stops a concurrent burst from verifying
+    // more guesses than the budget allows. A successful login clears the bucket
+    // below, so the early charge never counts against the owner.
     let charged = code.is_some();
-    let budget_exhausted = charged && state.auth.record_login_account_failure(&account);
+    let Some(budget_exhausted) = state.auth.admit_login_attempt(&account, charged) else {
+        return rate_limited();
+    };
 
     let work = state.clone();
     let issued = blocking(move || login_blocking(&work, &email, code.as_deref())).await;
@@ -155,7 +157,7 @@ pub async fn login(
         Err(problem) => {
             // Count the failure before answering: the address ceiling is what
             // stops one source from spraying many accounts. The account bucket was
-            // already charged above when a code was present; a code-less failure
+            // already reserved above when a code was present; a code-less failure
             // is the `403 mfa-required` challenge, the documented first step of an
             // enrolled login (right password, no code yet), which is exempt from
             // the account budget by design — charging it would lock the mailbox
