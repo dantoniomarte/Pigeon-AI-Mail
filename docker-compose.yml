@@ -40,9 +40,10 @@ services:
       - path: .env
         required: false
     environment:
-      # Gitea #100/#125: Secure by default. Set PIGEON_SESSION_COOKIE_SECURE=false
-      # only for a plain-HTTP localhost trial; the binary also derives the
-      # default from a loopback-only PIGEON_HTTP_ADDR.
+      # Keep PIGEON_SESSION_COOKIE_SECURE=true for HTTPS deployments (the
+      # default). Set it to false only for plain-HTTP loopback development,
+      # such as http://localhost:8000. An explicit value overrides the
+      # binary's default derived from PIGEON_HTTP_ADDR.
       PIGEON_SESSION_COOKIE_SECURE: "${PIGEON_SESSION_COOKIE_SECURE:-true}"
 
     # :25 inbound SMTP MUST be free on the host. If another MTA (postfix,
