@@ -51,10 +51,10 @@ The REST API is reachable with the same key even without MCP — see
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  | pigeon mcp | grep -o '"name"' | wc -l     # expect 25
+  | pigeon mcp | grep -o '"name":"' | wc -l     # expect 36
 ```
 
-In opencode, `/mcp` shows `pigeon-mail` as a connected local server with 25
+In opencode, `/mcp` shows `pigeon-mail` as a connected local server with 36
 tools.
 
 ## Troubleshooting

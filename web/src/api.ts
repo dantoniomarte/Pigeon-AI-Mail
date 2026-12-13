@@ -165,6 +165,15 @@ export interface MessageDetail {
   body_text?: string;
   body_html?: string;
   attachments?: AttachmentMeta[];
+  /**
+   * Parts the inbound size policy dropped from this message (20 parts, 25 MiB
+   * per part, 35 MiB decoded in total). The message is always stored — a part
+   * over a cap is skipped, not a reason to lose the mail — so this is how the
+   * reader learns it arrived incomplete instead of wondering about an
+   * attachment that is silently absent. `0` also covers a message whose scan has
+   * not run yet: the count describes a scan, it does not predict one.
+   */
+  skipped_parts?: number;
   auth?: AuthVerdict;
   sealed_body?: string;
   /** RFC 5322 `To:` header recipients captured at ingest (see openapi.yaml). */
@@ -2154,9 +2163,11 @@ export async function emptyTrash(key: string | null): Promise<number> {
  * caller hands the blob to `downloadBlob` with the filename the server stored.
  *
  * `?sealed=false` is what makes the download usable: the route defaults to the
- * sealed envelope, so without the flag the browser saves the ciphertext. It is
- * the same flag the message reader uses for bodies, and it needs a `full`-scope
- * key or session — which is what the webmail carries.
+ * sealed envelope — scope `read`, metadata plus ciphertext — so without the flag
+ * the browser saves the ciphertext. It is the same flag the message reader uses
+ * for bodies, and it needs scope `decrypt`, which is a tier of its own and not
+ * another meaning of `full`: a `read`-only key gets `403` on it, while a session
+ * satisfies every scope, which is what the webmail carries.
  *
  * The response is read as a stream (Gitea #30): the old single `blob()` await
  * left a large attachment behind an inert row with no progress and no way out.
@@ -2302,8 +2313,9 @@ export function downloadBlob(blob: Blob, filename: string): void {
 
 /**
  * Download one message as an `.eml` backup (the original RFC822 document).
- * Reads through a `full`-scope session/key exactly like the decrypted body
- * view, then hands the bytes to the browser as a file.
+ * The export route always answers plaintext, so it requires scope `decrypt`
+ * (on top of the route's `read`) exactly like the `?sealed=false` body view —
+ * `full` is not the gate. The bytes then go to the browser as a file.
  */
 export async function exportMessageEml(key: string | null, id: string): Promise<void> {
   const bytes = await fetchMessageEml(key, id);

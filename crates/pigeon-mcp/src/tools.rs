@@ -6,7 +6,7 @@
 //!
 //! Groups, in the order `tools/list` returns them:
 //!
-//! 1. **messaging** — send, read, list, templates, webhooks;
+//! 1. **messaging** — send, read, list, attachments, templates, webhooks;
 //! 2. **organizations** — create one, list members, invite, create a member;
 //! 3. **catch-all** — route or discard mail for unknown local parts, with several
 //!    assignees and a per-member pause;
@@ -77,12 +77,25 @@ fn tools() -> Vec<Tool> {
         },
         Tool {
             name: "get_message",
-            description: "Get one message by id, decrypted. Returns id, from, to, subject, direction, folder, read, created_at, plus the body: text (plain text) and html, each present only when the message carries it. Accepts the msg_ id from list_messages or the eml_ id send_email returns.",
+            description: "Get one message by id, decrypted. Returns id, from, to, subject, direction, folder, read, created_at, attachments (id, filename, size, content_type and ordinal of every stored part), skipped_parts (parts the size policy dropped), plus the body: text (plain text) and html, each present only when the message carries it. A historical inbound message is scanned for attachments on this read. Accepts the msg_ id from list_messages or the eml_ id send_email returns.",
             input_schema: serde_json::json!({
                 "type": "object",
                 "required": ["id"],
                 "properties": {
                     "id": { "type": "string", "description": "Message id (msg_... or the eml_... id returned by send_email)" }
+                }
+            }),
+        },
+        Tool {
+            name: "download_attachment",
+            description: "Download one attachment of a message, returned as base64 inside JSON: message_id, attachment_id, filename, content_type, size, encoding \"base64\" and the base64 payload. Accepts the same message ids as get_message (msg_... or eml_...) plus the atc_... id get_message lists under attachments. It opens the message with the same content key, so the key that reads the message is the key that fetches its parts; a message that arrived before attachments were stored is extracted on this read. The sealed envelope is never returned.",
+            input_schema: serde_json::json!({
+                "type": "object",
+                "required": ["message_id", "attachment_id"],
+                "properties": {
+                    "message_id": { "type": "string", "description": "Message id (msg_... or the eml_... id returned by send_email); the preferred name" },
+                    "id": { "type": "string", "description": "Alias for `message_id`: the `id` get_message answers with. `message_id` is the preferred name" },
+                    "attachment_id": { "type": "string", "description": "Attachment id (atc_...) from get_message's attachments list" }
                 }
             }),
         },
@@ -457,6 +470,7 @@ pub async fn dispatch(
         "send_email" => send_email(args, state).await,
         "list_messages" => list_messages(args, state).await,
         "get_message" => mail::get_message(args, state),
+        "download_attachment" => mail::download_attachment(args, state),
         "export_message" => mail::export_message(args, state),
         "export_folder" => mail::export_folder(args, state),
         "create_template" => create_template(args, state).await,

@@ -13,6 +13,18 @@
 //! endpoint, asked for explicitly with `?sealed=false`, so a client can never
 //! get plaintext by forgetting a parameter, and a key that opens bodies holds no
 //! administration authority (Gitea #74).
+//!
+//! Attachments follow the same split. The sealed view lists the rows that are
+//! already stored and never opens a body; the `decrypt` branches of the detail
+//! read additionally run the lazy extraction for a **historical** inbound
+//! message — one that arrived before attachments were stored at ingest — so the
+//! owner's existing mail becomes downloadable without a migration and without
+//! rewriting its sealed document (Gitea #150 S10). The work itself lives in
+//! [`crate::attachments`], shared with the MCP tools.
+
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
 
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
@@ -20,11 +32,12 @@ use axum::response::{IntoResponse, Response};
 use axum::Json;
 use base64::Engine;
 use pigeon_core::{ApiKeyScope, MessageFolder};
-use store::{MessageRow, Storage};
+use store::{MessageRow, Storage, StoreError};
 use tokio_stream::StreamExt as _;
 
+use crate::attachments::{extract_missing, AttachmentExtraction};
 use crate::auth::ApiKeyContext;
-use crate::db::StoredMessage;
+use crate::db::{StoredMessage, DEFAULT_ATTACHMENT_CONTENT_TYPE};
 use crate::handlers::{
     blocking, bool_param, enum_param, int_param, opt_param, Params, ProblemJson,
 };
@@ -531,8 +544,11 @@ pub async fn get_message(
         // queue stores exactly what it handed over), so `sealed=false` reads
         // it back the same way: the webmail sent reader needs the body, not
         // just the lifecycle metadata of `/v1/emails`.
-        let attachments = attachment_views(&state, stored.message_id)?;
         if sealed {
+            // The sealed view never opens the body, so it lists the rows that are
+            // already stored and reports the count a previous scan recorded. A
+            // historical message therefore shows no attachments here until an
+            // authorized plaintext read extracts them (Gitea #150 S10).
             return Ok(MessageResponse::Sealed(SealedMessageView {
                 id,
                 from_addr: stored.from_addr,
@@ -546,10 +562,36 @@ pub async fn get_message(
                 sealed_body: base64::engine::general_purpose::STANDARD
                     .encode(&stored.sealed_body),
                 auth: AuthVerdict::default(),
-                attachments: Some(attachments),
+                attachments: Some(attachment_views(&state, stored.message_id)?),
+                skipped_parts: stored_skipped_parts(&state, stored.message_id)?,
             }));
         }
-        let plaintext = open_body(&state, context.account_id, &stored)?;
+        // One unwrap and one open for this read: the body the caller asked for and
+        // the document the lazy extraction parses are the same bytes.
+        let key = content_key(&state, context.account_id, &stored)?;
+        let plaintext = open_body_with(&key, context.account_id, &stored)?;
+        // The decrypted read already holds both halves a lazy extraction needs —
+        // the unwrapped content key and the document it opens — so it is where
+        // mail that arrived before ingest-time extraction (Gitea #150 S10) gets
+        // its attachment rows. The helper is a no-op once the message is scanned
+        // or already holds rows, so `direction` is the only gate here.
+        //
+        // Extraction never decides whether the body is readable: the caller has
+        // already opened the document, so a scan that cannot write degrades the
+        // read instead of failing it (see [`extraction_or_default`]).
+        let extraction = if stored.direction == "in" {
+            extraction_or_default(stored.message_id, || {
+                extract_missing(
+                    &state.db,
+                    context.account_id,
+                    stored.message_id,
+                    &key,
+                    &plaintext,
+                )
+            })
+        } else {
+            AttachmentExtraction::default()
+        };
         let (body_text, body_html) = split_parts(&plaintext);
         Ok(MessageResponse::Decrypted(DecryptedMessageView {
             id,
@@ -563,9 +605,12 @@ pub async fn get_message(
             lang: stored.lang,
             body_text,
             body_html,
-            attachments: Some(attachments),
+            // Read after the extraction above, so a historical message's first
+            // plaintext read already lists (and counts) what it just stored.
+            attachments: Some(attachment_views(&state, stored.message_id)?),
             auth: AuthVerdict::default(),
             read: stored.read,
+            skipped_parts: extraction.skipped_parts,
         }))
     })
     .await;
@@ -573,6 +618,18 @@ pub async fn get_message(
         Ok(body) => Json(body).into_response(),
         Err(problem) => problem.into_response(),
     }
+}
+
+/// What one attachment download returns. The two branches answer with different
+/// contracts: the sealed view is opaque ciphertext, the decrypted one is the
+/// stored part under its own name and media type (Gitea #150 R3).
+enum AttachmentDownload {
+    Sealed(Vec<u8>),
+    Decrypted {
+        bytes: Vec<u8>,
+        filename: String,
+        content_type: String,
+    },
 }
 
 /// `GET /v1/messages/{id}/attachments/{aid}` — bytes, sealed or decrypted.
@@ -612,7 +669,10 @@ pub async fn get_attachment(
             return Err(not_found(format!("attachment {aid} not found")));
         };
         if sealed {
-            return Ok(attachment.sealed_content);
+            // Ciphertext carries no part metadata: the row's name and media type
+            // describe the plaintext, so the sealed view keeps the baseline
+            // opaque download instead of handing them out (Gitea #150 R3).
+            return Ok(AttachmentDownload::Sealed(attachment.sealed_content));
         }
         let content_key = content_key(&state, context.account_id, &stored)?;
         let attachment_aad = aad::attachment(
@@ -621,26 +681,103 @@ pub async fn get_attachment(
             attachment.ordinal.max(0) as usize,
             &attachment.filename,
         );
-        pigeon_crypto::open_content(
+        let bytes = pigeon_crypto::open_content(
             &content_key,
             &attachment.sealed_content,
             attachment_aad.as_bytes(),
         )
-        .map_err(|error| internal(format!("could not open attachment: {error}")))
+        .map_err(|error| internal(format!("could not open attachment: {error}")))?;
+        Ok(AttachmentDownload::Decrypted {
+            bytes,
+            filename: attachment.filename,
+            content_type: attachment.content_type,
+        })
     })
     .await;
     match result {
-        Ok(bytes) => (
+        Ok(AttachmentDownload::Sealed(bytes)) => (
             StatusCode::OK,
             [(
                 header::CONTENT_TYPE,
-                HeaderValue::from_static("application/octet-stream"),
+                HeaderValue::from_static(DEFAULT_ATTACHMENT_CONTENT_TYPE),
             )],
             bytes,
         )
             .into_response(),
+        Ok(AttachmentDownload::Decrypted {
+            bytes,
+            filename,
+            content_type,
+        }) => {
+            // The stored media type is the part's own (Gitea #150 S5): the sealed
+            // blob holds bytes, not headers, so the row is the only record of what
+            // the part is. A row written before the column existed carries the
+            // migration's default, which is exactly what a reader had to assume
+            // for it anyway.
+            let content_type = if content_type.trim().is_empty() {
+                DEFAULT_ATTACHMENT_CONTENT_TYPE
+            } else {
+                content_type.as_str()
+            };
+            let content_type = HeaderValue::from_str(content_type)
+                .unwrap_or_else(|_| HeaderValue::from_static(DEFAULT_ATTACHMENT_CONTENT_TYPE));
+            (
+                StatusCode::OK,
+                [
+                    (header::CONTENT_TYPE, content_type),
+                    (
+                        header::CONTENT_DISPOSITION,
+                        HeaderValue::from_str(&attachment_disposition(&filename))
+                            .expect("the disposition is ASCII by construction"),
+                    ),
+                ],
+                bytes,
+            )
+                .into_response()
+        }
         Err(problem) => problem.into_response(),
     }
+}
+
+/// `Content-Disposition` for one stored part: an ASCII fallback plus the exact
+/// UTF-8 name in `filename*` (RFC 6266), so a client that speaks RFC 5987 saves
+/// the sender's filename instead of a transliteration.
+///
+/// The sender already controls the name, but the header is ours to build: only
+/// visible ASCII reaches the quoted form (quotes and backslashes are replaced),
+/// and the full name rides percent-encoded. A header the client cannot parse is
+/// a download that silently loses its name.
+fn attachment_disposition(filename: &str) -> String {
+    let fallback: String = filename
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii() && !ch.is_ascii_control() && ch != '"' && ch != '\\' {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let fallback = if fallback.trim().is_empty() {
+        "attachment.bin".to_string()
+    } else {
+        fallback
+    };
+    let mut encoded = String::with_capacity(filename.len());
+    for byte in filename.bytes() {
+        // RFC 5987 `attr-char`, the set that needs no escaping inside the value.
+        let attr_char = byte.is_ascii_alphanumeric()
+            || matches!(
+                byte,
+                b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_' | b'`' | b'|' | b'~'
+            );
+        if attr_char {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    format!("attachment; filename=\"{fallback}\"; filename*=UTF-8''{encoded}")
 }
 
 /// Either view of `GET /v1/messages/{id}` (`oneOf` in the contract).
@@ -670,6 +807,114 @@ fn attachment_views(
         .collect())
 }
 
+/// Parts the size policy dropped from a message, as its last scan recorded.
+///
+/// A sealed read does not extract (that would write on a read that only lists
+/// metadata), so it reports what the stored scan says: `0` for a message no scan
+/// has run over yet, which is the truthful value until one does.
+fn stored_skipped_parts(state: &AppState, message_id: i64) -> Result<i64, Problem> {
+    Ok(state
+        .db
+        .attachment_scan(message_id)
+        .map_err(Problem::from)?
+        .map(|scan| scan.skipped_parts)
+        .unwrap_or(0))
+}
+
+/// How long one message's failed lazy extraction is remembered.
+///
+/// Long enough that a client reloading a mailbox does not re-parse every affected
+/// document, short enough that a transient cause — a full disk that was emptied, a
+/// `SQLITE_BUSY` writer that finished — recovers on its own, with no restart and
+/// no operator action.
+const EXTRACTION_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// The messages whose lazy extraction failed recently, and when.
+///
+/// A failed scan leaves the completion marker unset — it wrote nothing, so it has
+/// nothing to mark — and that is what makes the next read retry. Without a memo
+/// the retry pays the whole cost every time: a decrypted read would decrypt,
+/// parse and re-seal up to 35 MiB of parts only to fail at the same write. This
+/// remembers the failure for [`EXTRACTION_FAILURE_COOLDOWN`], per message, so a
+/// read inside the window answers "not scanned" without doing the work.
+///
+/// In-process state, deliberately not a database column: it suppresses repeated
+/// **work** after a failure, never a first attempt, and a process that restarts
+/// may retry immediately. One map lookup on reads that are already succeeding.
+static EXTRACTION_FAILURES: LazyLock<Mutex<HashMap<i64, Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// When `message_id`'s last failed extraction was recorded, if that failure is
+/// still inside its cooldown window.
+fn recent_extraction_failure(message_id: i64) -> Option<Instant> {
+    let failures = EXTRACTION_FAILURES.lock().ok()?;
+    failures
+        .get(&message_id)
+        .copied()
+        .filter(|failed_at| failed_at.elapsed() < EXTRACTION_FAILURE_COOLDOWN)
+}
+
+/// Open (or restart) `message_id`'s cooldown window.
+fn remember_extraction_failure(message_id: i64) {
+    // A poisoned memo must not fail a read: the cooldown is an optimisation, so
+    // the read retries (and logs) exactly as it did before the memo existed.
+    let Ok(mut failures) = EXTRACTION_FAILURES.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    // Drop windows that already closed so the map holds only the messages a read
+    // can still be skipped for: a long-lived process cannot grow it without
+    // bound, and every entry here is one whose cooldown ended.
+    failures.retain(|_, failed_at| now.duration_since(*failed_at) < EXTRACTION_FAILURE_COOLDOWN);
+    failures.insert(message_id, now);
+}
+
+/// Close `message_id`'s cooldown window: the scan wrote, so nothing is owed.
+fn forget_extraction_failure(message_id: i64) {
+    if let Ok(mut failures) = EXTRACTION_FAILURES.lock() {
+        failures.remove(&message_id);
+    }
+}
+
+/// Run a lazy attachment extraction, degrading a storage failure to "not
+/// scanned".
+///
+/// The decrypted read has already opened the document by the time it gets here,
+/// so an attachment scan that cannot write — a read-only database, a full disk,
+/// a `SQLITE_BUSY` from a concurrent writer — must not turn a readable message
+/// into an error. The rows that are stored are listed as they are, the message
+/// reports no skipped parts, and the completion marker stays unset, so a later
+/// authorized read runs the scan again.
+///
+/// A failure opens a [`EXTRACTION_FAILURE_COOLDOWN`] window for that message: the
+/// reads inside it answer from the stored rows without re-parsing the document,
+/// which is what keeps a persistently failing store from paying the parse and the
+/// re-seal on every read. The first read after the window retries, and logs again
+/// only if it fails. A scan that succeeds closes the window at once.
+fn extraction_or_default(
+    message_id: i64,
+    extract: impl FnOnce() -> Result<AttachmentExtraction, StoreError>,
+) -> AttachmentExtraction {
+    if recent_extraction_failure(message_id).is_some() {
+        return AttachmentExtraction::default();
+    }
+    match extract() {
+        Ok(extraction) => {
+            forget_extraction_failure(message_id);
+            extraction
+        }
+        Err(error) => {
+            remember_extraction_failure(message_id);
+            tracing::warn!(
+                message_id,
+                %error,
+                "lazy attachment extraction failed; serving the message without it, the scan retries after the cooldown"
+            );
+            AttachmentExtraction::default()
+        }
+    }
+}
+
 /// Unwrap the message content key with the master key.
 fn content_key(
     state: &AppState,
@@ -677,9 +922,11 @@ fn content_key(
     stored: &StoredMessage,
 ) -> Result<[u8; 32], Problem> {
     let Some(wrapped) = stored.wrapped_key.as_ref() else {
-        // Inbound messages are sealed by the SMTP pipeline, which does not exist
-        // yet: there is no content key to unwrap, so say so instead of
-        // pretending the blob is corrupt.
+        // Received and sent mail both carry a wrapped content key: the SMTP path
+        // wraps one per stored copy (`local.rs`), and the send path wraps one
+        // before it queues. A row without it is a half-written ingest — the
+        // message row landed, the lifecycle row that holds the key did not — so
+        // say that instead of pretending the blob is corrupt.
         return Err(Problem::new(
             StatusCode::CONFLICT,
             crate::problem::ProblemType::Unavailable,
@@ -700,8 +947,20 @@ fn open_body(
     stored: &StoredMessage,
 ) -> Result<Vec<u8>, Problem> {
     let key = content_key(state, account_id, stored)?;
+    open_body_with(&key, account_id, stored)
+}
+
+/// Open the sealed body of a message with a key the caller already unwrapped.
+///
+/// The split exists so a caller that also needs the content key — the lazy
+/// attachment extraction of the decrypted read — unwraps once instead of twice.
+fn open_body_with(
+    key: &[u8; 32],
+    account_id: i64,
+    stored: &StoredMessage,
+) -> Result<Vec<u8>, Problem> {
     let message_aad = aad::message(account_id, stored.message_id);
-    pigeon_crypto::open_content(&key, &stored.sealed_body, message_aad.as_bytes())
+    pigeon_crypto::open_content(key, &stored.sealed_body, message_aad.as_bytes())
         .map_err(|error| internal(format!("could not open message body: {error}")))
 }
 
@@ -939,7 +1198,122 @@ pub async fn export_folder(
 }
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
+
+    /// The failure the finding names: the scan cannot write. A read-only
+    /// database, a full disk and a busy writer all reach the caller as a
+    /// `StoreError::Sqlite`, so that is the shape the read has to survive.
+    fn write_refused() -> StoreError {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(8),
+            Some("attempt to write a readonly database".to_string()),
+        ))
+    }
+
+    #[test]
+    fn a_failed_lazy_extraction_leaves_the_read_with_no_attachments() {
+        // The decrypted read has already opened the document when it asks for
+        // the lazy scan, so a scan that cannot write must degrade to "nothing
+        // stored, no scan recorded" instead of failing a readable message.
+        // The id is unique per test: the failure memo is process-wide.
+        let extraction = extraction_or_default(8_101, || Err(write_refused()));
+        assert_eq!(
+            extraction,
+            AttachmentExtraction::default(),
+            "a failed scan stores no row and records no marker"
+        );
+        assert!(!extraction.scanned, "so a later read retries the scan");
+        assert_eq!(extraction.stored, 0);
+        assert_eq!(
+            extraction.skipped_parts, 0,
+            "no scan ran, so nothing was skipped by a policy"
+        );
+    }
+
+    #[test]
+    fn a_completed_lazy_extraction_is_returned_unchanged() {
+        let completed = AttachmentExtraction {
+            scanned: true,
+            stored: 2,
+            skipped_parts: 1,
+        };
+        assert_eq!(extraction_or_default(8_102, || Ok(completed)), completed);
+    }
+
+    #[test]
+    fn a_failed_lazy_extraction_is_not_retried_inside_its_cooldown() {
+        // While the scan cannot write, the marker stays unset, so every
+        // decrypted read would re-parse and re-seal up to 35 MiB of parts only to
+        // fail at the same write. The first failure opens a per-message cooldown;
+        // a read inside it answers "not scanned" without the work.
+        let attempts = Cell::new(0);
+        let message_id = 8_103; // unique: the memo is process-wide
+        let first = extraction_or_default(message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(write_refused())
+        });
+        assert_eq!(first, AttachmentExtraction::default());
+        assert_eq!(attempts.get(), 1, "the first read runs the scan once");
+
+        let second = extraction_or_default(message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(write_refused())
+        });
+        assert_eq!(second, AttachmentExtraction::default());
+        assert_eq!(
+            attempts.get(),
+            1,
+            "the read inside the cooldown does not re-run the scan"
+        );
+    }
+
+    #[test]
+    fn an_elapsed_cooldown_retries_and_a_success_clears_the_memo() {
+        let attempts = Cell::new(0);
+        let message_id = 8_104;
+        let failed = extraction_or_default(message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(write_refused())
+        });
+        assert_eq!(failed, AttachmentExtraction::default());
+        assert_eq!(attempts.get(), 1);
+        assert!(
+            recent_extraction_failure(message_id).is_some(),
+            "a fresh failure opens the window"
+        );
+
+        // Move the recorded failure out of the window the way 60 seconds of wall
+        // clock would, without making the test wait for them.
+        EXTRACTION_FAILURES
+            .lock()
+            .expect("memo")
+            .insert(message_id, Instant::now() - EXTRACTION_FAILURE_COOLDOWN);
+        assert!(
+            recent_extraction_failure(message_id).is_none(),
+            "an elapsed window stops blocking"
+        );
+
+        let completed = AttachmentExtraction {
+            scanned: true,
+            stored: 1,
+            skipped_parts: 0,
+        };
+        let retried = extraction_or_default(message_id, || {
+            attempts.set(attempts.get() + 1);
+            Ok(completed)
+        });
+        assert_eq!(retried, completed, "the read after the window retries");
+        assert_eq!(attempts.get(), 2);
+        assert!(
+            !EXTRACTION_FAILURES
+                .lock()
+                .expect("memo")
+                .contains_key(&message_id),
+            "a success leaves no stale cooldown behind"
+        );
+    }
 
     #[test]
     fn the_folder_list_matches_the_domain_enum() {

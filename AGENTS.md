@@ -19,7 +19,7 @@ React webmail, sharing one SQLite database. AGPL-3.0. Public repo:
 | `crates/store` | SQLite WAL storage, `Storage` trait seam, `messages` schema |
 | `crates/pigeon-api` | axum HTTP API + `api_*` schema (drafts, aliases, webhooks, orgs, sessions) |
 | `crates/pigeon-smtp` | ESMTP inbound, outbound client, queue worker |
-| `crates/pigeon-mcp` | JSON-RPC stdio agent server (35 tools) |
+| `crates/pigeon-mcp` | JSON-RPC stdio agent server (36 tools) |
 | `crates/pigeon` | Binary: `serve` / `keygen` / `mcp` / `unpin-peer-key` |
 | `web/` | React webmail (Vite + vitest), served by the binary |
 | `docs/` | API, architecture, deployment, security, e2ee model, roadmap |

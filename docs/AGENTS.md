@@ -46,9 +46,9 @@ Verify before wiring any client:
 # handshake
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{}}' | pigeon mcp
 
-# catalog — 35 tools
+# catalog — 36 tools
 printf '%s\n' '{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}' \
-  | pigeon mcp | grep -o '"name"' | wc -l
+  | pigeon mcp | grep -o '"name":"' | wc -l
 
 # one real call
 printf '%s\n' '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"list_messages","arguments":{"limit":5}}}' \
@@ -155,7 +155,7 @@ can read it can decrypt every mailbox on the instance.
 
 ---
 
-## The 35-tool catalog
+## The 36-tool catalog
 
 Grouped as `tools/list` returns them. Every tool takes a JSON object; every
 result is a text content block containing JSON.
@@ -166,7 +166,8 @@ result is a text content block containing JSON.
 |---|---|
 | `send_email` | `to`, `subject`, `text` required; optional `from`, `cc`, `html`, `tags`. Returns the email id + status. |
 | `list_messages` | `folder` (`inbox` — the only folder this tool lists, and any other value is refused by name), `limit` (≤500), `offset`. Metadata only — ids for follow-up reads. |
-| `get_message` | `id` (`msg_...` or the `eml_...` id `send_email` returned) → metadata plus the decrypted `text`/`html` body. |
+| `get_message` | `id` (`msg_...` or the `eml_...` id `send_email` returned) → metadata, the decrypted `text`/`html` body, `attachments` (`id`, `filename`, `size`, `content_type`, `ordinal` per stored part) and `skipped_parts` (parts the size policy dropped). A historical inbound message is scanned for attachments on this read. |
+| `download_attachment` | `message_id` (same two id forms) + `attachment_id` (`atc_...` from `get_message`) → `filename`, `content_type`, `size`, `encoding: "base64"` and the `base64` payload, opened with the same content key that read the message. Inbound mail that arrived before attachments were stored is extracted on this read. |
 | `create_template` | `name` + `{{variables}}` in `subject`/`html`/`text`. |
 | `manage_webhooks` | `action: list\|create\|delete`; events `email.sent, email.delivery_delayed, email.bounced, email.failed, email.received`. Create returns the signing secret exactly once. |
 

@@ -18,8 +18,8 @@ today from what is planned, so the claims stay verifiable.
   opportunistic STARTTLS.
 - **OpenPGP end-to-end**: WKD publish and discover, TOFU pinning,
   RFC 3156 seal-on-queue, per-domain plaintext overrides.
-- **MCP server**: 35 tools over stdio, including real sends and backup
-  exports; 11 platform configs under `config/`.
+- **MCP server**: 36 tools over stdio, including real sends, inbound
+  attachment downloads and backup exports; 11 platform configs under `config/`.
 - **Webmail**: React SPA with 5 locales, session auth, bulk operations,
   backups.
 - **Operations**: distroless Docker image, `install.sh`, Kubernetes

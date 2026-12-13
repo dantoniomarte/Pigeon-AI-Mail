@@ -33,7 +33,7 @@ webmail is compiled into the same binary and served when enabled.
 | `store` | SQLite storage with WAL and an atomic id reservation; owns the `messages` schema and the `Storage` trait seam every other crate programs against |
 | `pigeon-api` | The HTTP API surface (axum): sends, mailbox reads, exports, keys, aliases, catch-all rules, organizations, sessions/2FA, WKD, and the webhook delivery engine (`webhooks.rs`: signing, retries, SSRF guard); opens its own `api_*` schema in the same database file |
 | `pigeon-smtp` | ESMTP server (inbound), opportunistic-STARTTLS outbound client, and the queue worker that claims jobs with a lease, retries with backoff and dead-letters |
-| `pigeon-mcp` | The agent server: JSON-RPC over stdio exposing the 35-tool catalog; send/backup tools delegate to the same pipeline the HTTP API uses |
+| `pigeon-mcp` | The agent server: JSON-RPC over stdio exposing the 36-tool catalog; send/backup tools delegate to the same pipeline the HTTP API uses |
 | `pigeon` | The binary: `serve` (API + SMTP + worker + webmail bundle), `keygen`, `mcp`, `unpin-peer-key` |
 
 Two schemas live in one database file: the `messages` schema (every stored

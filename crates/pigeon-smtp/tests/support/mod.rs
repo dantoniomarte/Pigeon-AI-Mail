@@ -73,12 +73,6 @@ impl TestEnv {
             .map(|address| EmailAddress::parse(address).expect("to"))
             .collect();
         let message_id = self.store.reserve_message_id().expect("reserve id");
-        let aad = format!("account:{account_id}:message:{message_id}");
-        let content_key = generate_content_key();
-        let wrapped_key = self
-            .master_key
-            .wrap_content_key(&content_key, aad.as_bytes())
-            .expect("wrap key");
         let mime = format!(
             "From: {from}\r\nTo: {}\r\nSubject: {subject}\r\nDate: Fri, 06 Nov 2026 00:00:00 +0000\r\nMessage-ID: <eml_{message_id}@example.com>\r\nMIME-Version: 1.0\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n{body}\r\n",
             to_addrs
@@ -87,6 +81,52 @@ impl TestEnv {
                 .collect::<Vec<_>>()
                 .join(", ")
         );
+        self.seal_and_queue(account_id, from, to_addrs, subject, &mime, message_id)
+    }
+
+    /// Seal and queue an outbound message whose stored document **is** `mime`.
+    ///
+    /// [`TestEnv::queue_outbound`] builds a plain-text body; this variant exists
+    /// for tests that need a multipart document (attachments, Gitea #150) on the
+    /// worker's local-delivery path.
+    pub fn queue_outbound_mime(
+        &self,
+        account_id: i64,
+        from: &str,
+        to: &[&str],
+        subject: &str,
+        mime: &str,
+    ) -> (i64, String) {
+        let message_id = self.store.reserve_message_id().expect("reserve id");
+        self.seal_and_queue(
+            account_id,
+            EmailAddress::parse(from).expect("from"),
+            to.iter()
+                .map(|address| EmailAddress::parse(address).expect("to"))
+                .collect(),
+            subject,
+            mime,
+            message_id,
+        )
+    }
+
+    /// The shared tail of both enqueue helpers: seal `mime` under the reserved
+    /// id, write the message and lifecycle rows, and queue the job.
+    fn seal_and_queue(
+        &self,
+        account_id: i64,
+        from: EmailAddress,
+        to_addrs: Vec<EmailAddress>,
+        subject: &str,
+        mime: &str,
+        message_id: i64,
+    ) -> (i64, String) {
+        let aad = format!("account:{account_id}:message:{message_id}");
+        let content_key = generate_content_key();
+        let wrapped_key = self
+            .master_key
+            .wrap_content_key(&content_key, aad.as_bytes())
+            .expect("wrap key");
         let sealed_body =
             seal_content(&content_key, mime.as_bytes(), aad.as_bytes()).expect("seal body");
         self.store
@@ -169,29 +209,95 @@ impl TestEnv {
         .ok()
     }
 
-    /// Open a sealed message body as text, through the same AAD the engine uses.
-    pub fn open_body(&self, account_id: i64, message_id: i64) -> String {
-        let row = self.store.get_message(message_id).expect("message row");
-        let public_id = self
-            .db
-            .public_id_for_message(message_id)
-            .expect("public id")
-            .expect("public id present");
+    /// The content key of one stored copy, unwrapped with the master key.
+    pub fn content_key(&self, account_id: i64, message_id: i64) -> [u8; 32] {
         let stored = self
             .db
-            .message_by_public_id(account_id, &public_id)
+            .message_by_row_id(account_id, message_id)
             .expect("stored message")
             .expect("stored message present");
         let wrapped = stored.wrapped_key.expect("wrapped content key");
         let aad = format!("account:{account_id}:message:{message_id}");
-        let content_key = self
-            .master_key
+        self.master_key
             .unwrap_content_key(&wrapped, aad.as_bytes())
-            .expect("unwrap");
+            .expect("unwrap")
+    }
+
+    /// Open a sealed message body as text, through the same AAD the engine uses.
+    pub fn open_body(&self, account_id: i64, message_id: i64) -> String {
+        let row = self.store.get_message(message_id).expect("message row");
+        let content_key = self.content_key(account_id, message_id);
+        let aad = format!("account:{account_id}:message:{message_id}");
         let plaintext = pigeon_crypto::open_content(&content_key, &row.sealed_body, aad.as_bytes())
             .expect("open body");
         String::from_utf8(plaintext).expect("body is utf-8")
     }
+
+    /// Attachment metadata of `message_id`, through the API's own read path.
+    pub fn attachments(&self, message_id: i64) -> Vec<pigeon_api::db::AttachmentRow> {
+        self.db
+            .attachments_for(message_id)
+            .expect("attachment rows")
+    }
+
+    /// One attachment row **with its sealed blob**, through the API's own read
+    /// path.
+    ///
+    /// [`TestEnv::attachments`] lists metadata only (the list endpoint never
+    /// loads blobs), so any assertion about ciphertext has to come from here.
+    pub fn attachment_row(
+        &self,
+        message_id: i64,
+        attachment_id: i64,
+    ) -> pigeon_api::db::AttachmentRow {
+        self.db
+            .attachment(message_id, attachment_id)
+            .expect("attachment row")
+            .expect("attachment row present")
+    }
+
+    /// Open one sealed attachment with the copy's content key and the AAD the
+    /// ingest path sealed it under (`aad::attachment`), returning the raw bytes.
+    pub fn open_attachment(&self, account_id: i64, message_id: i64, attachment_id: i64) -> Vec<u8> {
+        let row = self.attachment_row(message_id, attachment_id);
+        let content_key = self.content_key(account_id, message_id);
+        let aad = pigeon_api::aad::attachment(
+            account_id,
+            message_id,
+            row.ordinal as usize,
+            &row.filename,
+        );
+        pigeon_crypto::open_content(&content_key, &row.sealed_content, aad.as_bytes())
+            .expect("open attachment")
+    }
+
+    /// `(attachments_extracted, skipped_parts)` for `message_id`, straight from
+    /// `messages`: neither is exposed through `Storage`, and they are exactly the
+    /// scan bookkeeping an ingest test has to prove (Gitea #150).
+    pub fn attachment_scan_flags(&self, message_id: i64) -> (i64, i64) {
+        let conn = rusqlite::Connection::open(&self.db_path).expect("open db");
+        conn.query_row(
+            "SELECT attachments_extracted, skipped_parts FROM messages WHERE id = ?1",
+            [message_id],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )
+        .expect("attachment scan columns")
+    }
+}
+
+/// Base64-encode `bytes` wrapped at 76 columns: the shape a mail client sends,
+/// and the shape the extractor's tolerant decoder has to undo.
+pub fn base64_body(bytes: &[u8]) -> String {
+    use base64::Engine as _;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    let mut out = String::with_capacity(encoded.len() + encoded.len() / 76 + 1);
+    for (index, chunk) in encoded.as_bytes().chunks(76).enumerate() {
+        if index > 0 {
+            out.push_str("\r\n");
+        }
+        out.push_str(std::str::from_utf8(chunk).expect("base64 is ascii"));
+    }
+    out
 }
 
 /// Start an inbound server on an ephemeral port; returns its address and the

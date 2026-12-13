@@ -588,6 +588,78 @@ async fn attachment_parameters_cannot_inject_mime_headers() {
     assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
 }
 
+/// Gitea #150: an accepted send is already scanned. The outbound path knows its
+/// parts up front and writes them with the message, so the marker must be set —
+/// including for a send with no attachments at all, which is the difference
+/// between "nothing to extract" and "not extracted yet".
+#[tokio::test]
+async fn an_accepted_send_marks_its_attachments_as_extracted() {
+    let app = TestApp::new();
+
+    let mut with_attachment = valid_send();
+    with_attachment["attachments"] = json!([{"filename": "receipt.pdf", "content": "aGVsbG8="}]);
+    let accepted = app
+        .post("/v1/emails", Some(&app.full_key), with_attachment)
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+
+    let accepted = app
+        .post("/v1/emails", Some(&app.full_key), valid_send())
+        .await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+
+    assert_eq!(
+        row_count(
+            &app.path,
+            "SELECT COUNT(*) FROM messages WHERE attachments_extracted = 1"
+        ),
+        2,
+        "both sends are marked scanned, with and without attachments"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM messages"), 2);
+}
+
+/// Gitea #150 S5: the send path knows its parts and writes the media type with
+/// the row. The sealed blob holds bytes, not headers, so nothing else records
+/// what a part is; the type the MIME renderer emits is the one persisted.
+#[tokio::test]
+async fn an_accepted_send_persists_the_attachment_content_type() {
+    let app = TestApp::new();
+    let mut body = valid_send();
+    body["attachments"] = json!([
+        {"filename": "receipt.pdf", "content": "aGVsbG8="},
+        {"filename": "photo.png", "content": "aGVsbG8="},
+    ]);
+    let accepted = app.post("/v1/emails", Some(&app.full_key), body).await;
+    assert_eq!(accepted.status, StatusCode::ACCEPTED, "{:?}", accepted.body);
+
+    let persisted: Vec<(String, String)> = {
+        let conn = raw_connection(&app.path);
+        let mut statement = conn
+            .prepare("SELECT filename, content_type FROM attachments ORDER BY ordinal")
+            .expect("prepare content types");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query content types")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("content types")
+    };
+    assert_eq!(
+        persisted,
+        vec![
+            (
+                "receipt.pdf".to_string(),
+                "application/octet-stream".to_string()
+            ),
+            (
+                "photo.png".to_string(),
+                "application/octet-stream".to_string()
+            ),
+        ],
+        "every part is written with the type the MIME renderer uses"
+    );
+}
+
 #[tokio::test]
 async fn a_replayed_idempotency_key_returns_the_original_id() {
     let app = TestApp::new();
@@ -1766,6 +1838,13 @@ const PLAINTEXT_ATTACHMENT: &[u8] = b"%PDF-1.4 receipt";
 /// pipeline seals them: the attachment shares the message's content key and its
 /// AAD carries the part ordinal and filename. Returns the two public ids.
 fn seed_message_with_attachment(app: &TestApp) -> (String, String) {
+    seed_message_with_typed_attachment(app, "application/octet-stream")
+}
+
+/// The same seed, with the attachment row carrying `content_type`: the tests
+/// that assert the stored media type reaches the download need a value that
+/// differs from the default, so a leak of it cannot pass by coincidence.
+fn seed_message_with_typed_attachment(app: &TestApp, content_type: &str) -> (String, String) {
     let account_id = app.account_id;
     let filename = "receipt.pdf";
     let reserved = app.state.store.reserve_message_id().expect("reserve id");
@@ -1824,8 +1903,10 @@ fn seed_message_with_attachment(app: &TestApp) -> (String, String) {
         .db
         .insert_attachment(
             reserved,
+            0,
             filename,
             PLAINTEXT_ATTACHMENT.len() as i64,
+            content_type,
             &sealed_attachment,
         )
         .expect("insert attachment");
@@ -2072,6 +2153,66 @@ async fn the_default_sealed_read_serves_ciphertext_and_metadata_for_every_read_s
     }
 }
 
+/// Gitea #150 R3: the sealed download is ciphertext, so it stays opaque — the
+/// baseline `application/octet-stream` and no `Content-Disposition` at all. Only
+/// the `decrypt` branch, which holds the plaintext part, names the file and
+/// reports the stored media type. Same attachment, both branches.
+#[tokio::test]
+async fn a_sealed_attachment_download_is_opaque_and_the_decrypted_one_is_named() {
+    let app = TestApp::new();
+    let (message_id, attachment_id) = seed_message_with_typed_attachment(&app, "application/pdf");
+    let url = format!("/v1/messages/{message_id}/attachments/{attachment_id}");
+
+    // Both spellings of the sealed view: the default and the explicit parameter.
+    for query in ["", "?sealed=true"] {
+        let sealed = app.get(&format!("{url}{query}"), Some(&app.full_key)).await;
+        assert_eq!(sealed.status, StatusCode::OK, "{query}: {:?}", sealed.body);
+        assert_eq!(
+            sealed
+                .headers
+                .get(header::CONTENT_TYPE)
+                .and_then(|value| value.to_str().ok()),
+            Some("application/octet-stream"),
+            "{query}: the sealed bytes are ciphertext, so the type is opaque"
+        );
+        assert!(
+            sealed.headers.get(header::CONTENT_DISPOSITION).is_none(),
+            "{query}: the sealed download must not name the part: {:?}",
+            sealed.headers.get(header::CONTENT_DISPOSITION)
+        );
+        assert!(
+            !sealed.raw.is_empty() && sealed.raw != PLAINTEXT_ATTACHMENT,
+            "{query}: the sealed download is ciphertext, not the part"
+        );
+    }
+
+    let decrypted = app
+        .get(&format!("{url}?sealed=false"), Some(&app.full_key))
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    assert_eq!(
+        decrypted.raw, PLAINTEXT_ATTACHMENT,
+        "the decrypted branch returns the stored bytes"
+    );
+    assert_eq!(
+        decrypted
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/pdf"),
+        "the decrypted branch keeps the stored media type"
+    );
+    let disposition = decrypted
+        .headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        disposition.contains("filename=\"receipt.pdf\""),
+        "the decrypted download names the sender's file: {disposition}"
+    );
+}
+
 /// The webmail is a session, not a key: it carries no key row and no scopes
 /// column, so the change must not strand it. A synthesized `full` context still
 /// satisfies `decrypt` (Gitea #74 session note).
@@ -2107,6 +2248,420 @@ async fn a_webmail_session_still_reads_plaintext_on_the_sealed_false_view() {
         .await;
     assert_eq!(attachment.status, StatusCode::OK, "{:?}", attachment.body);
     assert_eq!(attachment.raw, PLAINTEXT_ATTACHMENT);
+}
+
+// ------------------------ historical inbound attachments (Gitea #150 T3)
+
+/// RFC822 document of an already-received message that predates inbound
+/// attachment extraction: the body is sealed with a real attachment part and
+/// `attachments` holds no row for it. This is the shape of the owner's DTE
+/// email — sealed at ingest, never scanned, nothing to download (Gitea #150 S10).
+const HISTORICAL_DOCUMENT: &str = "Received: from mx.example.org by mail.example.com\r\n\
+    Subject: TEXACO MADRESELVA - Documento Tributario Electronico\r\n\
+    Content-Type: multipart/mixed; boundary=\"hist\"\r\n\
+    \r\n\
+    --hist\r\n\
+    Content-Type: text/plain; charset=utf-8\r\n\
+    \r\n\
+    Adjunto su documento tributario.\r\n\
+    --hist\r\n\
+    Content-Type: application/pdf; name=\"documento.pdf\"\r\n\
+    Content-Transfer-Encoding: base64\r\n\
+    Content-Disposition: attachment; filename=\"documento.pdf\"\r\n\
+    \r\n\
+    JVBERi0xLjQgaGlzdG9yaWNhbCBpbnZvaWNl\r\n\
+    --hist--\r\n";
+
+/// The decoded bytes of the part in [`HISTORICAL_DOCUMENT`]: the download has to
+/// return exactly these.
+const HISTORICAL_ATTACHMENT: &[u8] = b"%PDF-1.4 historical invoice";
+
+/// The bookkeeping a scan leaves on the message row, read through the API's own
+/// auxiliary connection: `(attachments_extracted, skipped_parts)`.
+fn attachment_scan(app: &TestApp, message_id: i64) -> (bool, i64) {
+    app.state
+        .db
+        .attachment_scan(message_id)
+        .expect("read the attachment scan")
+        .map(|scan| (scan.extracted, scan.skipped_parts))
+        .expect("the message row")
+}
+
+/// One multipart/mixed document with `count` small parts, used to reach the
+/// part-count cap without allocating a 25 MiB body.
+fn document_with_parts(count: usize) -> String {
+    let mut document = String::from("Content-Type: multipart/mixed; boundary=\"many\"\r\n\r\n");
+    for index in 0..count {
+        document.push_str(&format!(
+            "--many\r\nContent-Type: application/octet-stream\r\n\
+             Content-Transfer-Encoding: base64\r\n\
+             Content-Disposition: attachment; filename=\"part-{index}.bin\"\r\n\r\n{}\r\n",
+            STANDARD.encode([index as u8; 8]),
+        ));
+    }
+    document.push_str("--many--\r\n");
+    document
+}
+
+/// Gitea #150 S10: the owner's mail was received before inbound extraction
+/// existed. Its first `decrypt`-authorized read scans the sealed document,
+/// stores the parts, and the download returns the sender's bytes — while the
+/// stored document stays exactly as it was.
+#[tokio::test]
+async fn a_decrypt_read_lazily_extracts_a_historical_inbound_attachment() {
+    let app = TestApp::new();
+    let (message_id, public_id) = seed_inbound_document(
+        &app,
+        app.account_id,
+        "documento tributario",
+        HISTORICAL_DOCUMENT,
+    );
+
+    // The state the owner's mailbox is in: the document is sealed, the scan
+    // never ran, and there is nothing to download.
+    assert_eq!(attachment_scan(&app, message_id), (false, 0));
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM attachments"),
+        0,
+        "a historical message starts with no attachment rows"
+    );
+
+    let decrypted = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(decrypted.status, StatusCode::OK, "{:?}", decrypted.body);
+    let listed = decrypted.body["attachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attachments must be a list: {:?}", decrypted.body));
+    assert_eq!(listed.len(), 1, "{:?}", decrypted.body);
+    assert_eq!(listed[0]["filename"], "documento.pdf");
+    assert_eq!(
+        listed[0]["size"],
+        HISTORICAL_ATTACHMENT.len() as i64,
+        "the listed size is the decoded size"
+    );
+    assert_eq!(decrypted.body["skipped_parts"], 0);
+    assert_eq!(
+        attachment_scan(&app, message_id),
+        (true, 0),
+        "the scan completes and is recorded"
+    );
+
+    // The download: byte-identical content under the part's own name and type.
+    let aid = listed[0]["id"].as_str().expect("attachment id");
+    let download = app
+        .get(
+            &format!("/v1/messages/{public_id}/attachments/{aid}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::OK, "{:?}", download.body);
+    assert_eq!(download.raw, HISTORICAL_ATTACHMENT);
+    assert_eq!(
+        download
+            .headers
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/pdf"),
+        "the stored media type is the download type"
+    );
+    let disposition = download
+        .headers
+        .get(header::CONTENT_DISPOSITION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    assert!(
+        disposition.contains("filename=\"documento.pdf\""),
+        "the download names the sender's file: {disposition}"
+    );
+
+    // A second read replays the completed scan: same list, same rows.
+    let again = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    assert_eq!(
+        again.body["attachments"].as_array().map(Vec::len),
+        Some(1),
+        "a repeated read must not duplicate the part: {:?}",
+        again.body
+    );
+    assert_eq!(again.body["skipped_parts"], 0);
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM attachments"),
+        1,
+        "the second read wrote no second row"
+    );
+}
+
+/// The sealed view is the default for every scope, and a `read`-only key must
+/// never make the server decrypt a body: a sealed read lists the rows that
+/// exist (none here) and leaves the message unscanned.
+#[tokio::test]
+async fn a_sealed_read_of_a_historical_message_extracts_nothing() {
+    let app = TestApp::new();
+    let (message_id, public_id) = seed_inbound_document(
+        &app,
+        app.account_id,
+        "documento tributario",
+        HISTORICAL_DOCUMENT,
+    );
+    let read_only = app.key_with(&[ApiKeyScope::Read], false);
+
+    let sealed = app
+        .get(&format!("/v1/messages/{public_id}"), Some(&read_only))
+        .await;
+    assert_eq!(sealed.status, StatusCode::OK, "{:?}", sealed.body);
+    assert_eq!(
+        sealed.body["attachments"].as_array().map(Vec::len),
+        Some(0),
+        "nothing is stored yet and nothing is invented: {:?}",
+        sealed.body
+    );
+    assert_eq!(sealed.body["skipped_parts"], 0);
+    assert_eq!(
+        attachment_scan(&app, message_id),
+        (false, 0),
+        "a read-only sealed view must not run the scan"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 0);
+
+    // A key that *holds* `decrypt` still gets a sealed read when it does not ask
+    // for plaintext: extraction follows the parameter, not the credential.
+    let sealed = app
+        .get(&format!("/v1/messages/{public_id}"), Some(&app.full_key))
+        .await;
+    assert_eq!(sealed.status, StatusCode::OK, "{:?}", sealed.body);
+    assert_eq!(sealed.body["attachments"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        attachment_scan(&app, message_id),
+        (false, 0),
+        "only `?sealed=false` authorizes the scan"
+    );
+}
+
+/// `attachments_extracted` marks a completed scan, not "has attachments": a
+/// historical message with no parts is scanned exactly once, so the server does
+/// not reparse it on every read.
+#[tokio::test]
+async fn a_historical_message_without_attachments_is_scanned_once() {
+    let app = TestApp::new();
+    let (message_id, public_id) = seed_inbound_document(
+        &app,
+        app.account_id,
+        "solo texto",
+        "Content-Type: text/plain; charset=utf-8\r\n\r\nno adjuntos\r\n",
+    );
+    assert_eq!(attachment_scan(&app, message_id), (false, 0));
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["attachments"].as_array().map(Vec::len),
+        Some(0),
+        "an empty list, not a missing field: {:?}",
+        view.body
+    );
+    assert_eq!(view.body["skipped_parts"], 0);
+    assert_eq!(
+        attachment_scan(&app, message_id),
+        (true, 0),
+        "a zero-attachment message is scanned too"
+    );
+
+    let again = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(again.status, StatusCode::OK, "{:?}", again.body);
+    assert_eq!(again.body["attachments"].as_array().map(Vec::len), Some(0));
+    assert_eq!(attachment_scan(&app, message_id), (true, 0));
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 0);
+}
+
+/// Gitea #150 S4: past the part-count cap the message is still readable, the
+/// extra part is skipped, logged and counted, and the kept parts keep the
+/// ordinals the sender's document gave them — `skipped_parts` reaches the view.
+#[tokio::test]
+async fn a_historical_message_over_the_part_cap_is_counted_and_never_renumbered() {
+    let app = TestApp::new();
+    let document = document_with_parts(21);
+    let (message_id, public_id) =
+        seed_inbound_document(&app, app.account_id, "many parts", &document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    let listed = view.body["attachments"].as_array().expect("attachments");
+    assert_eq!(listed.len(), 20, "the first 20 parts are kept");
+    assert_eq!(listed[0]["filename"], "part-0.bin");
+    assert_eq!(listed[19]["filename"], "part-19.bin");
+    assert_eq!(
+        view.body["skipped_parts"], 1,
+        "the view says one part was left behind: {:?}",
+        view.body
+    );
+    assert_eq!(attachment_scan(&app, message_id), (true, 1));
+
+    // The rows carry the extractor's own ordinals: the skipped 21st part did not
+    // shift the twenty that were kept, so every sealed blob still opens under the
+    // AAD it was sealed with.
+    let rows = app
+        .state
+        .db
+        .attachments_for(message_id)
+        .expect("stored rows");
+    assert_eq!(rows.len(), 20);
+    assert_eq!(
+        rows.iter().map(|row| row.ordinal).collect::<Vec<_>>(),
+        (0..20).collect::<Vec<_>>(),
+        "ordinals are the document's, never renumbered"
+    );
+
+    // The last kept part still downloads as its own bytes.
+    let aid = listed[19]["id"].as_str().expect("attachment id");
+    let download = app
+        .get(
+            &format!("/v1/messages/{public_id}/attachments/{aid}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(download.status, StatusCode::OK, "{:?}", download.body);
+    assert_eq!(download.raw, vec![19u8; 8]);
+
+    // A repeated read keeps the count and adds nothing.
+    let again = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(again.body["skipped_parts"], 1);
+    assert_eq!(again.body["attachments"].as_array().map(Vec::len), Some(20));
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 20);
+}
+
+/// Ownership is the first gate: another mailbox can neither make the server scan
+/// a foreign document nor download a row it produced.
+#[tokio::test]
+async fn another_account_cannot_extract_or_download_a_historical_attachment() {
+    let app = TestApp::new();
+    let (message_id, public_id) = seed_inbound_document(
+        &app,
+        app.account_id,
+        "documento tributario",
+        HISTORICAL_DOCUMENT,
+    );
+    let other_account = app
+        .state
+        .store
+        .create_account(&EmailAddress::parse("other@example.com").expect("address"))
+        .expect("second account");
+    let (_, other_key) = pigeon_api::keys::issue(
+        &app.state.store,
+        &app.state.db,
+        other_account,
+        "other",
+        &[ApiKeyScope::Full],
+        false,
+    )
+    .expect("other key");
+
+    // A foreign id is a 404, and a 404 never triggers extraction on the row it
+    // names.
+    let refused = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&other_key),
+        )
+        .await;
+    refused.assert_problem(StatusCode::NOT_FOUND, "not-found");
+    assert_eq!(
+        attachment_scan(&app, message_id),
+        (false, 0),
+        "a foreign read must not scan the owner's message"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 0);
+
+    // The owner extracts; the other mailbox still cannot fetch the row.
+    let owner = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    let aid = owner.body["attachments"][0]["id"]
+        .as_str()
+        .expect("attachment id")
+        .to_string();
+    let refused = app
+        .get(
+            &format!("/v1/messages/{public_id}/attachments/{aid}?sealed=false"),
+            Some(&other_key),
+        )
+        .await;
+    refused.assert_problem(StatusCode::NOT_FOUND, "not-found");
+    assert_eq!(
+        row_count(&app.path, "SELECT COUNT(*) FROM attachments"),
+        1,
+        "the refused download left the owner's row alone"
+    );
+}
+
+/// Lazy extraction is inbound-only. Outbound mail is scanned and marked by the
+/// send path; a row whose marker was lost is still not re-parsed into new
+/// attachment rows on a read.
+#[tokio::test]
+async fn an_outbound_message_is_never_lazily_extracted() {
+    let app = TestApp::new();
+    let document = "Content-Type: multipart/mixed; boundary=\"s\"\r\n\r\n\
+        --s\r\n\
+        Content-Type: application/pdf\r\n\
+        Content-Disposition: attachment; filename=\"sent.pdf\"\r\n\
+        \r\n\
+        JVBERi0=\r\n\
+        --s--\r\n";
+    let message_id = seed_stored_outbound(&app.state, app.account_id, "sent", document.as_bytes());
+    // The send path marks its rows scanned; clearing the marker leaves the
+    // direction as the only guard, which is what this test pins.
+    raw_connection(&app.path)
+        .execute(
+            "UPDATE messages SET attachments_extracted = 0 WHERE id = ?1",
+            [message_id],
+        )
+        .expect("clear the scan marker");
+
+    let view = app
+        .get(
+            &format!("/v1/messages/msg_{message_id:08x}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(view.body["attachments"].as_array().map(Vec::len), Some(0));
+    assert_eq!(
+        attachment_scan(&app, message_id),
+        (false, 0),
+        "outbound mail is not scanned by a read"
+    );
+    assert_eq!(row_count(&app.path, "SELECT COUNT(*) FROM attachments"), 0);
 }
 
 /// A received email must read as a message, not as wire format: the inbound

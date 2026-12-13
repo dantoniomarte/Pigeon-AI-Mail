@@ -14,11 +14,12 @@ use pigeon_core::{Direction, EmailAddress};
 use pigeon_crypto::MasterKey;
 use store::{NewMessage, SqliteStorage, Storage};
 
-/// The tool surface: 5 messaging + 28 administration tools.
+/// The tool surface: 8 messaging + 28 administration tools.
 ///
 /// `catchall_pause`/`catchall_resume` and the four `alias_*` tools joined the
-/// surface with sender aliases + the multi-assignee catch-all: the two backup export tools bring the catalog to 35.
-const TOOL_COUNT: usize = 35;
+/// surface with sender aliases + the multi-assignee catch-all: the two backup export
+/// tools and the inbound attachment download (Gitea #150) bring the catalog to 36.
+const TOOL_COUNT: usize = 36;
 
 /// The bootstrap account the tools act as.
 const ACTOR_EMAIL: &str = "admin@pigeon.local";
@@ -180,13 +181,14 @@ fn mcp_initialize_and_protocol() {
     assert_eq!(
         tools.len(),
         TOOL_COUNT,
-        "5 messaging + 30 administration tools"
+        "8 messaging + 28 administration tools"
     );
     for name in [
         // messaging
         "send_email",
         "list_messages",
         "get_message",
+        "download_attachment",
         "create_template",
         "manage_webhooks",
         // organizations

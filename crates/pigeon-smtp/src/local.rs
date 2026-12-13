@@ -12,8 +12,10 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use pigeon_api::aad;
 use pigeon_api::db::ApiDb;
 use pigeon_api::handlers::wkd::INBOUND_E2E;
+use pigeon_api::mime_read::{self, ExtractedAttachment};
 use pigeon_api::webhooks::{WebhookEmitter, WebhookEvent};
 use pigeon_core::types::CatchallAction;
 use pigeon_core::{Direction, EmailAddress};
@@ -175,6 +177,198 @@ pub(crate) struct LocalDocument<'a> {
     pub bytes: &'a [u8],
 }
 
+/// Most attachment parts one received message stores (Gitea #150 S4).
+///
+/// A cap on **stored** parts, not on the message: past it the extra parts are
+/// skipped, counted and logged, and the message is stored like any other. A
+/// message that could otherwise write thousands of rows would make one delivery
+/// unbounded work and one read unbounded JSON.
+pub(crate) const MAX_ATTACHMENT_PARTS: usize = 20;
+
+/// Largest single decoded attachment part stored: 25 MiB.
+pub(crate) const MAX_ATTACHMENT_BYTES: usize = 25 * 1024 * 1024;
+
+/// Largest total decoded attachment bytes stored for one message: 35 MiB.
+pub(crate) const MAX_ATTACHMENT_TOTAL_BYTES: usize = 35 * 1024 * 1024;
+
+/// One attachment part a received message will store, decoded by
+/// [`pigeon_api::mime_read::extract_attachments`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LocalAttachment {
+    /// The extractor's ordinal: a part the size policy drops still consumes its
+    /// number, so the kept parts keep the ordinals the document gave them.
+    ordinal: usize,
+    filename: String,
+    content_type: String,
+    bytes: Vec<u8>,
+}
+
+/// What one document's attachment scan produced.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+struct ScannedAttachments {
+    /// The parts the policy keeps, in document order, with their original
+    /// ordinals.
+    parts: Vec<LocalAttachment>,
+    /// How many parts the policy dropped; recorded as `messages.skipped_parts`.
+    skipped_parts: i64,
+}
+
+/// The caps one scan applies, in decoded bytes.
+///
+/// A struct instead of three loose constants so the policy is one value: tests
+/// drive the same code with tiny caps (the real ones need 25 MiB parts to trip),
+/// and production has exactly one place to read them from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AttachmentCaps {
+    parts: usize,
+    part_bytes: usize,
+    total_bytes: usize,
+}
+
+impl Default for AttachmentCaps {
+    fn default() -> Self {
+        Self {
+            parts: MAX_ATTACHMENT_PARTS,
+            part_bytes: MAX_ATTACHMENT_BYTES,
+            total_bytes: MAX_ATTACHMENT_TOTAL_BYTES,
+        }
+    }
+}
+
+/// Decode the document's attachment parts **once** and apply the size policy.
+///
+/// One scan per document: every account copy is sealed from these same decoded
+/// bytes, under that copy's own message id and content key. The policy never
+/// rejects the message — a part that breaks a cap is skipped and counted, and
+/// the scan logs the tally in one warning (Gitea #150 R3) — and it never
+/// renumbers: the ordinal comes from the extractor and a skipped part keeps its
+/// number to itself.
+fn scan_attachments(document: &[u8]) -> ScannedAttachments {
+    scan_attachments_with(document, AttachmentCaps::default())
+}
+
+fn scan_attachments_with(document: &[u8], caps: AttachmentCaps) -> ScannedAttachments {
+    let mut scan = ScannedAttachments::default();
+    let mut skipped = SkippedParts::default();
+    let mut total_bytes: usize = 0;
+    for ExtractedAttachment {
+        ordinal,
+        filename,
+        content_type,
+        bytes,
+    } in mime_read::extract_attachments(document)
+    {
+        let size = bytes.len();
+        if let Some(reason) = skip_reason(scan.parts.len(), total_bytes, size, caps) {
+            skipped.record(reason);
+            continue;
+        }
+        total_bytes += size;
+        scan.parts.push(LocalAttachment {
+            ordinal,
+            filename,
+            content_type,
+            bytes,
+        });
+    }
+    // One warning per scan, not one per dropped part: a message with many small
+    // parts over the count cap is a single delivery, so it is a single line.
+    if !skipped.is_empty() {
+        tracing::warn!(
+            skipped = skipped.total(),
+            reasons = %skipped.reasons(),
+            "inbound attachment parts skipped by the size policy; the message is stored without them"
+        );
+    }
+    scan.skipped_parts = skipped.total();
+    scan
+}
+
+/// Which cap dropped a part.
+///
+/// A named value rather than the reason string so [`SkippedParts`] can count
+/// them exhaustively: a new cap cannot be added without a counter for it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SkipReason {
+    PartCount,
+    PartBytes,
+    TotalBytes,
+}
+
+impl SkipReason {
+    /// The label the scan's summary warning carries.
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::PartCount => "part count cap",
+            Self::PartBytes => "per-part size cap",
+            Self::TotalBytes => "total size cap",
+        }
+    }
+}
+
+/// What one scan's size policy dropped, counted per cap.
+///
+/// One counter per cap instead of one log line per part: the scan reports the
+/// tally once, so a document that trips a cap on every part still writes a
+/// single warning. The total is what `messages.skipped_parts` records.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+struct SkippedParts {
+    part_count: usize,
+    part_bytes: usize,
+    total_bytes: usize,
+}
+
+impl SkippedParts {
+    fn record(&mut self, reason: SkipReason) {
+        match reason {
+            SkipReason::PartCount => self.part_count += 1,
+            SkipReason::PartBytes => self.part_bytes += 1,
+            SkipReason::TotalBytes => self.total_bytes += 1,
+        }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.part_count + self.part_bytes + self.total_bytes == 0
+    }
+
+    /// Every part the policy dropped, across all caps.
+    fn total(&self) -> i64 {
+        (self.part_count + self.part_bytes + self.total_bytes) as i64
+    }
+
+    /// The caps that fired, one `label (count)` per cap, in policy order.
+    fn reasons(&self) -> String {
+        let mut reasons = Vec::new();
+        for (count, reason) in [
+            (self.part_count, SkipReason::PartCount),
+            (self.part_bytes, SkipReason::PartBytes),
+            (self.total_bytes, SkipReason::TotalBytes),
+        ] {
+            if count > 0 {
+                reasons.push(format!("{} ({count})", reason.as_str()));
+            }
+        }
+        reasons.join(", ")
+    }
+}
+
+/// Why the size policy drops a part, or `None` when it fits.
+///
+/// `kept` is how many parts are already accepted and `total` the decoded bytes
+/// they hold, so the decision is a pure function of the scan state and is tested
+/// at every boundary without allocating 25 MiB to prove an off-by-one.
+fn skip_reason(kept: usize, total: usize, size: usize, caps: AttachmentCaps) -> Option<SkipReason> {
+    if kept >= caps.parts {
+        Some(SkipReason::PartCount)
+    } else if size > caps.part_bytes {
+        Some(SkipReason::PartBytes)
+    } else if total.saturating_add(size) > caps.total_bytes {
+        Some(SkipReason::TotalBytes)
+    } else {
+        None
+    }
+}
+
 /// What makes a local-delivery **retry** idempotent, and where the per-domain
 /// terminal record is written.
 ///
@@ -259,6 +453,10 @@ pub(crate) fn store_local_copies(
     // dedup addresses case-insensitively.
     let header_to = header_recipients(parsed.addresses("To"));
     let header_cc = header_recipients(parsed.addresses("Cc"));
+    // One attachment scan per document (Gitea #150): the parts are decoded once
+    // and the size policy is applied once, while every account copy seals its
+    // own blobs under its own message id and content key further down.
+    let attachments = scan_attachments(bytes);
 
     let mut per_account: BTreeMap<(i64, Option<String>), Vec<&LocalCopy>> = BTreeMap::new();
     for copy in copies {
@@ -305,7 +503,7 @@ pub(crate) fn store_local_copies(
             delivered_for.clone(),
             lang.as_deref(),
         )?;
-        if copy.wrapped_key.is_none() {
+        if copy.keys.is_none() {
             // The key replayed: an earlier attempt of this job already wrote this
             // group's message row.
             if db
@@ -326,6 +524,10 @@ pub(crate) fn store_local_copies(
             // the wrapped content key did not. That body is sealed under *its* id
             // and its content key is gone, so the copy can never be opened — drop
             // it and write the group again (the key is free once the row is gone).
+            // Any attachment rows the dead attempt wrote belong to the row that is
+            // about to disappear, so they are removed first instead of relying on
+            // the FK cascade alone.
+            db.delete_attachments(copy.message_id)?;
             store
                 .delete_message(copy.message_id)
                 .map_err(SmtpError::from)?;
@@ -341,17 +543,47 @@ pub(crate) fn store_local_copies(
                 delivered_for,
                 lang.as_deref(),
             )?;
-            if copy.wrapped_key.is_none() {
+            if copy.keys.is_none() {
                 return Err(SmtpError::Protocol(format!(
                     "local copy for account {account_id} replayed twice: the group cannot be \
                      completed without duplicating it"
                 )));
             }
         }
-        let Some(wrapped_key) = copy.wrapped_key else {
+        let Some(keys) = copy.keys else {
             unreachable!("both branches above guarantee a fresh insert");
         };
         let stored_id = copy.message_id;
+
+        // Seal this copy's parts under its own id and content key: the AAD binds
+        // account, message, ordinal and filename, so two copies of one document
+        // never share a sealed blob and no blob opens as another copy's. Written
+        // after the message row (the AAD needs its id) and before the lifecycle
+        // row, so a copy is never "complete" with its parts still missing.
+        for part in &attachments.parts {
+            let attachment_aad =
+                aad::attachment(account_id, stored_id, part.ordinal, &part.filename);
+            let sealed = pigeon_crypto::seal_content(
+                &keys.content_key,
+                &part.bytes,
+                attachment_aad.as_bytes(),
+            )
+            .map_err(store::StoreError::from)?;
+            db.insert_attachment(
+                stored_id,
+                part.ordinal as i64,
+                &part.filename,
+                part.bytes.len() as i64,
+                &part.content_type,
+                &sealed,
+            )?;
+        }
+        // The scan is complete for this copy: every part it keeps is written
+        // above and `skipped_parts` counts what the policy dropped. Marked before
+        // the lifecycle row so a copy that counts as complete can never lack the
+        // marker — which is what keeps a later lazy extraction from rescanning
+        // the document and duplicating these rows.
+        db.record_attachment_scan(stored_id, attachments.skipped_parts)?;
 
         // The wrapped content key lives in `api_messages` (the API's read path
         // opens bodies from there). Without this row the body would be
@@ -375,7 +607,7 @@ pub(crate) fn store_local_copies(
             // semantics to an inbound accept, transport differences aside
             // (local delivery never crosses a network at all).
             e2e: INBOUND_E2E.as_str().to_string(),
-            wrapped_key,
+            wrapped_key: keys.wrapped_key,
         })?;
 
         // Recorded on the row so a mailbox owner can tell "this arrived because I
@@ -400,15 +632,25 @@ pub(crate) fn store_local_copies(
     Ok(stored_ids)
 }
 
-/// One stored copy: the row id that now holds the body, and the content key to
-/// store for it.
+/// One stored copy: the row id that now holds the body, and the keys this call
+/// sealed it with.
 struct SealedCopy {
     message_id: i64,
-    /// `Some` when this call wrote the row. `None` means the idempotency key
-    /// replayed an existing row: the body on disk was sealed under **that** row's
-    /// id by the attempt that wrote it, and its content key belongs to that
+    /// `Some` when this call wrote the row, carrying the keys it sealed the
+    /// document (and every attachment of this copy) under. `None` means the
+    /// idempotency key replayed an existing row: the body on disk was sealed under
+    /// **that** row's id by the attempt that wrote it, and its keys belong to that
     /// attempt, not to this one.
-    wrapped_key: Option<Vec<u8>>,
+    keys: Option<SealedKeys>,
+}
+
+/// The keys a fresh local copy was sealed with.
+struct SealedKeys {
+    /// Wrapped content key, stored in `api_messages` (the read path opens bodies
+    /// from there).
+    wrapped_key: Vec<u8>,
+    /// The content key itself, needed to seal this copy's attachment blobs.
+    content_key: [u8; 32],
 }
 
 /// Reserve an id, seal `document` under it and insert the message row.
@@ -455,7 +697,10 @@ fn insert_sealed_copy(
         .map_err(SmtpError::from)?;
     Ok(SealedCopy {
         message_id: stored_id,
-        wrapped_key: (stored_id == message_id).then_some(wrapped_key),
+        keys: (stored_id == message_id).then_some(SealedKeys {
+            wrapped_key,
+            content_key,
+        }),
     })
 }
 
@@ -546,8 +791,161 @@ mod tests {
     use pigeon_core::EmailAddress;
     use store::{SqliteStorage, Storage};
 
-    use super::header_recipients;
+    use super::{
+        header_recipients, scan_attachments_with, skip_reason, AttachmentCaps, SkipReason,
+        SkippedParts,
+    };
     use crate::server::MAX_RECIPIENTS;
+
+    /// A `multipart/mixed` document with one `application/octet-stream` part per
+    /// payload, each with its own filename, in document order.
+    fn document_with_parts(payloads: &[&[u8]]) -> Vec<u8> {
+        let mut document = String::from(
+            "From: dana@example.org\r\nTo: carol@example.com\r\nSubject: parts\r\n\
+             MIME-Version: 1.0\r\nContent-Type: multipart/mixed; boundary=\"b\"\r\n\r\n",
+        );
+        for (index, payload) in payloads.iter().enumerate() {
+            document.push_str(&format!(
+                "--b\r\nContent-Type: application/octet-stream\r\n\
+                 Content-Disposition: attachment; filename=\"p{index}.bin\"\r\n\r\n"
+            ));
+            document.push_str(std::str::from_utf8(payload).expect("ascii payload"));
+            document.push_str("\r\n");
+        }
+        document.push_str("--b--\r\n");
+        document.into_bytes()
+    }
+
+    #[test]
+    fn the_size_policy_keeps_a_part_exactly_at_each_cap_and_skips_one_over() {
+        // Gitea #150 R3 boundaries, driven through tiny caps: the real ones need a
+        // 25 MiB part to trip, so the off-by-one lives here instead of in a test
+        // that allocates a 25 MiB fixture to prove `>` and not `>=`.
+        let caps = AttachmentCaps {
+            parts: 2,
+            part_bytes: 10,
+            total_bytes: 15,
+        };
+
+        assert_eq!(skip_reason(0, 0, 1, caps), None);
+        assert_eq!(
+            skip_reason(1, 0, 1, caps),
+            None,
+            "the last part under the count cap fits"
+        );
+        assert_eq!(
+            skip_reason(2, 0, 1, caps),
+            Some(SkipReason::PartCount),
+            "the cap is the count of stored parts, so the 3rd of a 2-part cap skips"
+        );
+
+        assert_eq!(
+            skip_reason(0, 0, 10, caps),
+            None,
+            "a part exactly at the per-part cap fits"
+        );
+        assert_eq!(skip_reason(0, 0, 11, caps), Some(SkipReason::PartBytes));
+
+        assert_eq!(
+            skip_reason(1, 5, 10, caps),
+            None,
+            "a part that lands the total exactly on the cap fits"
+        );
+        assert_eq!(
+            skip_reason(1, 6, 10, caps),
+            Some(SkipReason::TotalBytes),
+            "a part that fits on its own still skips when the running total overflows"
+        );
+    }
+
+    #[test]
+    fn a_skipped_part_keeps_its_ordinal_and_its_siblings_keep_theirs() {
+        // Gitea #150: the ordinal comes from the extractor, so dropping a part
+        // must leave a hole instead of renumbering the parts after it — the
+        // ordinal is bound into the seal AAD and into the download path.
+        let document = document_with_parts(&[b"aa", b"xxxxxxxx", b"bb"]);
+        let scan = scan_attachments_with(
+            &document,
+            AttachmentCaps {
+                parts: 20,
+                part_bytes: 4,
+                total_bytes: 1024,
+            },
+        );
+
+        assert_eq!(
+            scan.parts
+                .iter()
+                .map(|part| (part.ordinal, part.filename.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "p0.bin"), (2, "p2.bin")],
+            "the oversized middle part leaves ordinal 1 unused"
+        );
+        assert_eq!(scan.parts[1].bytes, b"bb".to_vec());
+        assert_eq!(scan.skipped_parts, 1);
+    }
+
+    #[test]
+    fn the_total_cap_counts_across_parts_not_just_one_at_a_time() {
+        // A per-part cap alone would let 20 parts of 24 MiB through (480 MiB), so
+        // the running total is what makes the policy bounded. A skipped part also
+        // never contributes bytes to it.
+        let document = document_with_parts(&[b"aaaa", b"bbbb", b"cccc"]);
+        let scan = scan_attachments_with(
+            &document,
+            AttachmentCaps {
+                parts: 20,
+                part_bytes: 1024,
+                total_bytes: 10,
+            },
+        );
+
+        assert_eq!(
+            scan.parts
+                .iter()
+                .map(|part| part.ordinal)
+                .collect::<Vec<_>>(),
+            vec![0, 1],
+            "two parts fit inside 10 bytes, the third does not"
+        );
+        assert_eq!(
+            scan.skipped_parts, 1,
+            "a part the total cap drops is still counted"
+        );
+    }
+
+    #[test]
+    fn skipped_parts_are_summarized_once_per_scan() {
+        // The scan logs once, with the count and the caps that fired: a message
+        // with many small parts over the count cap used to emit one warning per
+        // dropped part. No tracing capture fixture exists in this crate, so this
+        // pins the aggregate the one log line is built from.
+        let mut skipped = SkippedParts::default();
+        assert!(skipped.is_empty());
+        assert_eq!(skipped.reasons(), "", "nothing dropped, nothing to name");
+        for _ in 0..9 {
+            skipped.record(SkipReason::PartCount);
+        }
+        skipped.record(SkipReason::TotalBytes);
+        assert!(!skipped.is_empty());
+        assert_eq!(skipped.total(), 10);
+        assert_eq!(
+            skipped.reasons(),
+            "part count cap (9), total size cap (1)",
+            "one summary names every cap that fired and how many parts it dropped"
+        );
+    }
+
+    #[test]
+    fn the_default_caps_are_the_documented_size_policy() {
+        // Pinned as literals on purpose: a quiet bump of one of these constants
+        // changes what a deployment stores per message, so it has to be a
+        // deliberate edit that also touches this assertion.
+        let caps = AttachmentCaps::default();
+        assert_eq!(caps.parts, 20);
+        assert_eq!(caps.part_bytes, 25 * 1024 * 1024);
+        assert_eq!(caps.total_bytes, 35 * 1024 * 1024);
+    }
 
     #[test]
     fn header_recipients_are_normalized_and_none_when_absent() {

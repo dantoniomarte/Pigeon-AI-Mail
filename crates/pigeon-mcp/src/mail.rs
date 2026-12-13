@@ -10,6 +10,7 @@
 //! store's `set_message_folder`/`set_message_read` take a bare row id.
 
 use base64::Engine as _;
+use pigeon_api::db::ApiDb;
 use pigeon_core::types::MessageFolder;
 use store::{DraftRow, MessageRow, NewDraft, Storage, StoreError};
 
@@ -189,13 +190,13 @@ pub fn export_message(args: &serde_json::Value, state: &McpState) -> Result<Stri
     // send → export flow uses the id the caller already holds (same
     // resolution get_message uses).
     let row_id = resolve_message_row(state, &actor, aux::required_str(args, "id")?)?;
-    let (message, document) = decrypt_owned_message(state, &actor, row_id)?;
-    let eml = String::from_utf8_lossy(&document).into_owned();
+    let opened = decrypt_owned_message(state, &actor, row_id)?;
+    let eml = String::from_utf8_lossy(&opened.document).into_owned();
     aux::audit(state, "message.export", &aux::message_public_id(row_id));
     Ok(serde_json::json!({
-        "id": aux::message_public_id(message.id),
+        "id": aux::message_public_id(opened.message.id),
         "format": "rfc822",
-        "bytes": document.len(),
+        "bytes": opened.document.len(),
         "eml": eml,
     })
     .to_string())
@@ -387,12 +388,26 @@ pub fn mark_read(args: &serde_json::Value, state: &McpState) -> Result<String, S
 /// ([`pigeon_api::mime_read::split_parts`]) — the same conversion the HTTP
 /// `?sealed=false` view applies. A part the document does not carry is omitted
 /// rather than sent as an empty string.
+///
+/// Attachments follow the HTTP detail read (Gitea #150 S6/S10): the stored rows
+/// are listed with the metadata a download needs, `skipped_parts` says whether
+/// the size policy dropped any, and a **historical** inbound message — sealed
+/// before inbound extraction existed — is scanned right here, on this
+/// authorized read, so the owner's existing mail becomes downloadable without a
+/// migration.
 pub fn get_message(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
     let actor = aux::actor(state)?;
     let raw_id = aux::required_str(args, "id")?;
     let row_id = resolve_message_row(state, &actor, raw_id)?;
-    let (message, document) = decrypt_owned_message(state, &actor, row_id)?;
-    let (text, html) = pigeon_api::mime_read::split_parts(&document);
+    let api_db = aux::api_db(state)?;
+    let opened = decrypt_owned_message(state, &actor, row_id)?;
+    let (text, html) = pigeon_api::mime_read::split_parts(&opened.document);
+    // Before the list is built: a historical message's first read is the one
+    // that stores its parts, so the caller sees them in this same response.
+    lazy_extract_attachments(&api_db, &actor, &opened);
+    let attachments = attachment_metadata(&api_db, opened.message.id)?;
+    let skipped_parts = skipped_parts(&api_db, opened.message.id)?;
+    let message = opened.message;
     let mut view = serde_json::json!({
         "id": aux::message_public_id(message.id),
         "from": message.from_addr.to_string(),
@@ -402,6 +417,8 @@ pub fn get_message(args: &serde_json::Value, state: &McpState) -> Result<String,
         "folder": message.folder.as_str(),
         "read": message.read_at.is_some(),
         "created_at": message.created_at,
+        "attachments": attachments,
+        "skipped_parts": skipped_parts,
     });
     if let Some(object) = view.as_object_mut() {
         if let Some(text) = text {
@@ -412,6 +429,71 @@ pub fn get_message(args: &serde_json::Value, state: &McpState) -> Result<String,
         }
     }
     Ok(view.to_string())
+}
+
+/// `download_attachment` — one stored attachment of an owned message, as base64.
+///
+/// The message is opened with the same sequence [`get_message`] uses, so the key
+/// that reads the body is exactly the key that fetches its parts: ownership is
+/// proved first (a foreign id never reaches the master key), then the content
+/// key opens both the document and every attachment blob stored under the
+/// message's own AAD. A historical inbound message is extracted on this read too
+/// — the same switch `get_message` flips — so an agent that already holds an
+/// `atc_…` id from an earlier listing can fetch it directly.
+///
+/// The payload travels base64 inside the JSON result because MCP text content is
+/// UTF-8: the bytes are the sender's own, and the metadata (`filename`,
+/// `content_type`, `size`) is the row's, so a client can save the file under its
+/// real name and type. The sealed envelope is never returned.
+pub fn download_attachment(args: &serde_json::Value, state: &McpState) -> Result<String, String> {
+    let actor = aux::actor(state)?;
+    // `message_id` is the documented name; `id` is accepted because that is the
+    // field `get_message` answers with, so a caller can pass its result through.
+    let raw_message_id = aux::optional_str(args, "message_id")
+        .or_else(|| aux::optional_str(args, "id"))
+        .ok_or_else(|| {
+            "missing `message_id` (the `id` get_message returned is accepted too)".to_string()
+        })?;
+    let raw_attachment_id = aux::required_str(args, "attachment_id")?;
+    let attachment_id = attachment_row_id(raw_attachment_id)?;
+    let row_id = resolve_message_row(state, &actor, raw_message_id)?;
+    let api_db = aux::api_db(state)?;
+    let opened = decrypt_owned_message(state, &actor, row_id)?;
+    lazy_extract_attachments(&api_db, &actor, &opened);
+    let Some(attachment) = api_db
+        .attachment(opened.message.id, attachment_id)
+        .map_err(|error| aux::store_error("could not read the attachment", error))?
+    else {
+        return Err(format!(
+            "attachment {raw_attachment_id} not found on message {}",
+            aux::message_public_id(opened.message.id)
+        ));
+    };
+    // The AAD the row was sealed under: account, message, ordinal, filename. The
+    // ordinal is the effective one, so a row written before `0023` opens too.
+    let attachment_aad = pigeon_api::aad::attachment(
+        actor.account_id,
+        opened.message.id,
+        attachment.ordinal.max(0) as usize,
+        &attachment.filename,
+    );
+    let bytes = pigeon_crypto::open_content(
+        &opened.content_key,
+        &attachment.sealed_content,
+        attachment_aad.as_bytes(),
+    )
+    .map_err(|error| format!("could not open the attachment: {error}"))?;
+    let content_type = attachment_content_type(&attachment.content_type);
+    Ok(serde_json::json!({
+        "message_id": aux::message_public_id(opened.message.id),
+        "attachment_id": attachment.public_id,
+        "filename": attachment.filename,
+        "content_type": content_type,
+        "size": bytes.len(),
+        "encoding": "base64",
+        "base64": base64::engine::general_purpose::STANDARD.encode(&bytes),
+    })
+    .to_string())
 }
 
 /// Resolve a caller-supplied id to the row it names.
@@ -438,17 +520,29 @@ fn resolve_message_row(state: &McpState, actor: &aux::Actor, raw_id: &str) -> Re
     aux::message_row_id(raw_id)
 }
 
+/// One owned message, opened: the row, its plaintext document and the content
+/// key that opens both the body and every attachment blob stored for it.
+pub struct OpenedMessage {
+    pub message: MessageRow,
+    pub document: Vec<u8>,
+    /// The unwrapped content key. Kept because the attachment rows are sealed
+    /// under it: a second unwrap for the same read would pay the master-key
+    /// work twice and could disagree with the key the body was opened with.
+    pub content_key: [u8; 32],
+}
+
 /// Resolve, prove ownership, and decrypt one stored message.
 ///
-/// The one wiring behind both body-reading tools: the ownership check runs
+/// The one wiring behind every body-reading tool: the ownership check runs
 /// first (a foreign id must never reach the master key), then the lifecycle row
 /// supplies the wrapped content key, and the sealed document is opened with the
-/// message's own associated data. Returns the row and the plaintext document.
+/// message's own associated data. Returns the row, the plaintext document and
+/// the key, so attachment reads reuse the one unwrap this read already paid.
 pub fn decrypt_owned_message(
     state: &McpState,
     actor: &aux::Actor,
     row_id: i64,
-) -> Result<(MessageRow, Vec<u8>), String> {
+) -> Result<OpenedMessage, String> {
     let message = owned_message(state, actor, row_id)?;
     let aad = format!("account:{}:message:{}", actor.account_id, message.id);
     let stored = aux::api_db(state)?
@@ -474,10 +568,112 @@ pub fn decrypt_owned_message(
         .map_err(|error| format!("could not unwrap the content key: {error}"))?;
     let document = pigeon_crypto::open_content(&key, &stored.sealed_body, aad.as_bytes())
         .map_err(|error| format!("could not open the message body: {error}"))?;
-    Ok((message, document))
+    Ok(OpenedMessage {
+        message,
+        document,
+        content_key: key,
+    })
 }
 
 // ---------------------------------------------------------------- helpers
+
+/// Extract and store the attachments of a **historical** inbound message.
+///
+/// The MCP mirror of the HTTP detail read's lazy extraction (Gitea #150 S10),
+/// through the same shared helper: a message that arrived before inbound
+/// extraction existed has its document sealed and no rows, so the first
+/// `decrypt`-authorized read runs the scan here. Outbound mail was scanned by the
+/// send path that wrote it, and a message whose scan already completed costs one
+/// marker query — [`pigeon_api::attachments::extract_missing`] never re-parses
+/// it, so repeated reads cannot duplicate a part.
+///
+/// Failure is not fatal to the read: the attachment list stays as it was and the
+/// body is still returned, and the next authorized read retries. Denying an
+/// agent its mail because a part could not be stored would be the worse outcome.
+fn lazy_extract_attachments(api_db: &ApiDb, actor: &aux::Actor, opened: &OpenedMessage) {
+    if opened.message.direction != pigeon_core::Direction::In {
+        return;
+    }
+    match pigeon_api::attachments::extract_missing(
+        api_db,
+        actor.account_id,
+        opened.message.id,
+        &opened.content_key,
+        &opened.document,
+    ) {
+        Ok(outcome) if outcome.scanned => tracing::debug!(
+            message_id = opened.message.id,
+            stored = outcome.stored,
+            skipped_parts = outcome.skipped_parts,
+            "lazily extracted the attachments of a historical inbound message"
+        ),
+        Ok(_) => {}
+        Err(error) => tracing::warn!(
+            %error,
+            message_id = opened.message.id,
+            "could not lazily extract the attachments; the read continues without them"
+        ),
+    }
+}
+
+/// The stored parts of one message, as the metadata a download needs.
+///
+/// `ordinal` is the effective one (the value the blob's AAD binds), so a client
+/// that lists and then downloads refers to the same position the row was sealed
+/// under.
+fn attachment_metadata(api_db: &ApiDb, message_id: i64) -> Result<Vec<serde_json::Value>, String> {
+    let rows = api_db
+        .attachments_for(message_id)
+        .map_err(|error| aux::store_error("could not list the attachments", error))?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            serde_json::json!({
+                "id": row.public_id,
+                "filename": row.filename,
+                "size": row.size,
+                "content_type": attachment_content_type(&row.content_type),
+                "ordinal": row.ordinal,
+            })
+        })
+        .collect())
+}
+
+/// Parts the size policy dropped from one message, as a previous scan recorded
+/// them (Gitea #150 R3). An unscanned message has dropped nothing, so `0` is the
+/// truthful answer there too.
+fn skipped_parts(api_db: &ApiDb, message_id: i64) -> Result<i64, String> {
+    Ok(api_db
+        .attachment_scan(message_id)
+        .map_err(|error| aux::store_error("could not read the attachment scan", error))?
+        .map(|scan| scan.skipped_parts)
+        .unwrap_or(0))
+}
+
+/// The media type to report for a stored part.
+///
+/// A row written before `attachments.content_type` existed carries the
+/// migration's default; a blank value is treated the same way, because the type
+/// a reader had to assume for it is the only honest answer.
+fn attachment_content_type(stored: &str) -> String {
+    if stored.trim().is_empty() {
+        pigeon_api::db::DEFAULT_ATTACHMENT_CONTENT_TYPE.to_string()
+    } else {
+        stored.to_string()
+    }
+}
+
+/// Resolve an `atc_…` id to the row id the database uses.
+fn attachment_row_id(raw: &str) -> Result<i64, String> {
+    let trimmed = raw.trim();
+    if !pigeon_api::ids::is_well_formed(trimmed, pigeon_api::ids::ATC) {
+        return Err(format!(
+            "{raw:?} is not an attachment id (expected atc_… as get_message lists it)"
+        ));
+    }
+    i64::from_str_radix(&trimmed[pigeon_api::ids::ATC.len()..], 16)
+        .map_err(|_| format!("{raw:?} is not an attachment id"))
+}
 
 /// Load a message and prove it belongs to the acting account.
 fn owned_message(state: &McpState, actor: &aux::Actor, row_id: i64) -> Result<MessageRow, String> {

@@ -538,6 +538,7 @@ paths:
           $ref: '#/components/responses/RateLimited'
       x-scopes:
       - read
+      - decrypt
     patch:
       tags:
       - receive
@@ -697,12 +698,32 @@ paths:
       tags:
       - receive
       summary: Download one attachment (sealed blob by default; decrypted requires scope decrypt)
+      description: 'Attachment bytes. The default sealed form returns the ciphertext for scope
+        `read`; `?sealed=false` returns the part the sender attached — byte-identical content,
+        the stored media type in `Content-Type` (`application/octet-stream` for a row written
+        before the type was recorded) and the stored filename in `Content-Disposition` (`filename`
+        plus RFC 5987 `filename*`) — and requires scope `decrypt` in addition to the route''s
+        `read`.
+
+        Attachment *metadata* (the `attachments[]` list on the message view) is a `read` surface,
+        but a historical inbound message has no rows until a `decrypt`-authorized
+        `GET /v1/messages/{id}?sealed=false` extracts them, so a download of such a message
+        answers `404` until that read has run. Rows are never copied between messages or
+        accounts: each part is sealed under its own message''s content key and AAD.
+
+        '
       operationId: getMessageAttachment
       security:
       - bearerKey: []
       responses:
         '200':
-          description: Attachment bytes (application/octet-stream)
+          description: Attachment bytes (the stored media type; application/octet-stream for
+            a legacy row)
+          headers:
+            Content-Disposition:
+              schema:
+                type: string
+              description: '`attachment; filename="<ascii fallback>"; filename*=UTF-8''''<percent-encoded name>`'
           content:
             application/octet-stream:
               schema:
@@ -716,6 +737,7 @@ paths:
           $ref: '#/components/responses/Problem'
       x-scopes:
       - read
+      - decrypt
   /v1/templates:
     get:
       tags:
@@ -3301,6 +3323,15 @@ components:
               size:
                 type: integer
           description: attachment ids discoverable while content stays sealed
+        skipped_parts:
+          type: integer
+          minimum: 0
+          description: 'Parts the inbound size policy dropped from this message (20 parts, 25 MiB
+            per part, 35 MiB decoded total). The message is always stored; a part over a cap
+            is skipped and logged, and this counter says the message arrived incomplete. `0`
+            means nothing was dropped — including on a message whose attachment scan has not
+            run yet, because the count describes a scan rather than predicting one. A sealed
+            read never decrypts or extracts: it reports the count a previous scan recorded.'
     DecryptedMessageView:
       type: object
       additionalProperties: false
@@ -3368,6 +3399,12 @@ components:
                 type: string
               size:
                 type: integer
+        skipped_parts:
+          type: integer
+          minimum: 0
+          description: Parts the inbound size policy dropped from this message. See
+            SealedMessageView.skipped_parts. This read is also the one that backfills a
+            historical message, so its answer already reflects the parts it stored.
         auth:
           $ref: '#/components/schemas/AuthVerdict'
     AuthVerdict:

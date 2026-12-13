@@ -3717,6 +3717,211 @@ fn migration_0022_adds_the_invitation_prefix_and_legacy_tokens_still_redeem() {
 }
 
 #[test]
+fn migration_0023_backfills_attachment_ordinals_and_defaults_skipped_parts() {
+    // A database created by an earlier build: migrations `0001`-`0022` applied,
+    // with attachment rows written before the ordinal column existed. Their
+    // ordinal was derived at read time from the row id, and it is part of the AAD
+    // the blob was sealed under, so the upgrade has to store exactly that
+    // derivation or every legacy attachment stops opening (Gitea #150 S2/S3).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("legacy.db");
+    let conn = rusqlite::Connection::open(&path).expect("open legacy db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _migrations (
+            id   INTEGER PRIMARY KEY,
+            name TEXT UNIQUE NOT NULL
+        )",
+    )
+    .expect("_migrations");
+    // `MIGRATIONS[22]` is `0023`; everything before it is the pre-upgrade shape.
+    for (index, sql) in MIGRATIONS.iter().enumerate().take(22) {
+        conn.execute_batch(sql).expect("apply pre-0023 migration");
+        conn.execute(
+            "INSERT INTO _migrations (id, name) VALUES (?1, ?2)",
+            params![(index + 1) as i64, format!("m{:04}", index + 1)],
+        )
+        .expect("record pre-0023 migration");
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, email_norm)
+              VALUES (1, 'owner@example.com', 'owner@example.com');
+         INSERT INTO messages
+             (id, account_id, direction, from_addr, to_addrs, subject, sealed_body)
+              VALUES (1, 1, 'in', 'peer@example.net', '[\"owner@example.com\"]', 'a', x'00'),
+                     (2, 1, 'in', 'peer@example.net', '[\"owner@example.com\"]', 'b', x'00'),
+                     -- Outbound: written by the send path together with its parts.
+                     (3, 1, 'out', 'owner@example.com', '[\"peer@example.net\"]', 'c', x'00');
+         -- Two messages, so the derivation has to be scoped per message: the
+         -- first row of message 2 is ordinal 0 although three rows precede it.
+         INSERT INTO attachments (id, message_id, filename, size, sealed_content)
+              VALUES (10, 1, 'first.bin', 1, x'00'),
+                     (11, 1, 'second.bin', 2, x'00'),
+                     (12, 1, 'third.bin', 3, x'00'),
+                     (20, 2, 'other.bin', 4, x'00');",
+    )
+    .expect("legacy rows");
+    assert_eq!(
+        count_raw(
+            &conn,
+            "SELECT COUNT(*) FROM pragma_table_info('attachments') WHERE name = 'ordinal'"
+        ),
+        0,
+        "the pre-0023 shape has no ordinal column"
+    );
+    assert_eq!(
+        count_raw(
+            &conn,
+            "SELECT COUNT(*) FROM pragma_table_info('attachments') WHERE name = 'content_type'"
+        ),
+        0,
+        "the pre-0023 shape has no content_type column"
+    );
+
+    // The upgrade itself: exactly the `0023` batch, recorded the way the runner
+    // records it.
+    let migration_0023 = MIGRATIONS.get(22).expect("0023 is the next migration");
+    conn.execute_batch(migration_0023).expect("apply 0023");
+    conn.execute(
+        "INSERT INTO _migrations (id, name) VALUES (23, 'm0023')",
+        [],
+    )
+    .expect("record 0023");
+    drop(conn);
+
+    // The upgraded file opens through the normal store, with the column, the
+    // partial unique index and the received-message counter.
+    let storage = SqliteStorage::open(&path).expect("open upgraded db");
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_table_info('attachments') WHERE name = 'ordinal'"
+        ),
+        1,
+        "`0023` adds the ordinal column"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_table_info('attachments') WHERE name = 'content_type'"
+        ),
+        1,
+        "`0023` adds the attachment content type"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_index_list('attachments') \
+              WHERE name = 'idx_attachments_message_ordinal' AND partial = 1"
+        ),
+        1,
+        "the ordinal uniqueness index exists and is partial"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_table_info('messages') WHERE name = 'skipped_parts'"
+        ),
+        1,
+        "`0023` adds the received-message skipped-part counter"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM pragma_table_info('messages') \
+              WHERE name = 'attachments_extracted'"
+        ),
+        1,
+        "`0023` adds the lazy attachment-extraction marker"
+    );
+
+    // The backfill reproduces the derivation the read path used: the nth row of a
+    // message, in id order, is ordinal n - 1.
+    let ordinals: Vec<(i64, i64)> = {
+        let conn = storage.raw_conn();
+        let mut statement = conn
+            .prepare("SELECT id, ordinal FROM attachments ORDER BY id")
+            .expect("prepare ordinals");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query ordinals")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("ordinals")
+    };
+    assert_eq!(
+        ordinals,
+        vec![(10, 0), (11, 1), (12, 2), (20, 0)],
+        "the backfill is per message and follows row id order"
+    );
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM attachments WHERE ordinal IS NULL"
+        ),
+        0,
+        "every legacy row is backfilled, so no read has to use the fallback"
+    );
+
+    // The content type is metadata nothing recorded before `0023`, and every
+    // legacy part was rendered as `application/octet-stream`: the default is the
+    // one truthful value, so no legacy row claims a type it never had
+    // (Gitea #150 S5).
+    let content_types: Vec<(i64, String)> = {
+        let conn = storage.raw_conn();
+        let mut statement = conn
+            .prepare("SELECT id, content_type FROM attachments ORDER BY id")
+            .expect("prepare content types");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query content types")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("content types")
+    };
+    assert_eq!(
+        content_types,
+        vec![
+            (10, "application/octet-stream".to_string()),
+            (11, "application/octet-stream".to_string()),
+            (12, "application/octet-stream".to_string()),
+            (20, "application/octet-stream".to_string()),
+        ],
+        "legacy rows get the default content type"
+    );
+
+    // `skipped_parts` defaults to 0 on every message stored before the upgrade;
+    // nothing was dropped, and the size policy only exists from here on.
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM messages WHERE skipped_parts <> 0"
+        ),
+        0,
+        "pre-0023 messages claim no skipped part"
+    );
+
+    // `attachments_extracted` is a *completed scan* marker, and its backfill can
+    // tell the two directions apart (`direction` has been NOT NULL with a CHECK
+    // since `0001`): an outbound message was stored together with its parts by
+    // the send path, an inbound one has not been scanned yet and keeps the
+    // default for the lazy extraction.
+    let markers: Vec<(i64, i64)> = {
+        let conn = storage.raw_conn();
+        let mut statement = conn
+            .prepare("SELECT id, attachments_extracted FROM messages ORDER BY id")
+            .expect("prepare markers");
+        statement
+            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+            .expect("query markers")
+            .collect::<rusqlite::Result<Vec<_>>>()
+            .expect("markers")
+    };
+    assert_eq!(
+        markers,
+        vec![(1, 0), (2, 0), (3, 1)],
+        "outbound rows are marked scanned; inbound rows wait for lazy extraction"
+    );
+}
+
+#[test]
 fn expired_invitations_are_never_redeemable() {
     let fixture = fixture();
     let org_id = fixture.storage.create_org("Acme").expect("org");

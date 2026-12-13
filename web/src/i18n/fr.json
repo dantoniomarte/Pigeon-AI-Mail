@@ -96,6 +96,8 @@
     "attachmentConfirmDownload": "Confirmer le téléchargement de {{filename}}",
     "attachmentProgress": "Téléchargement — {{percent}} %",
     "attachmentProgressSize": "Téléchargement — {{size}}",
+    "attachmentsSkipped_one": "{{count}} pièce jointe n'a pas été conservée : le message dépasse la limite de pièces jointes.",
+    "attachmentsSkipped_other": "{{count}} pièces jointes n'ont pas été conservées : le message dépasse la limite de pièces jointes.",
     "authTitle": "Authentification",
     "spf": "SPF",
     "dkim": "DKIM",

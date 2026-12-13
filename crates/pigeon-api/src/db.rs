@@ -191,7 +191,51 @@ pub struct AttachmentRow {
     pub size: i64,
     /// 0-based position of the part in its message (the AAD binds it).
     pub ordinal: i64,
+    /// The part's media type (Gitea #150 S5). The sealed blob holds bytes, not
+    /// headers, so this is the only record of what the part is.
+    pub content_type: String,
     pub sealed_content: Vec<u8>,
+}
+
+/// A message's attachment scan bookkeeping (`0023`, Gitea #150).
+///
+/// Read as one value because the two halves answer one question: "has a scan
+/// already run over this document, and did it drop anything?" A lazy extraction
+/// must not re-parse a scanned message, and a reader must be able to say the
+/// message arrived incomplete.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttachmentScan {
+    /// Whether an attachment scan ran to completion. A message with zero
+    /// attachments is scanned too: this is a completed-scan marker, not a "has
+    /// attachments" flag.
+    pub extracted: bool,
+    /// Parts the size policy dropped (Gitea #150 R3).
+    pub skipped_parts: i64,
+}
+
+/// The content type a part gets when the writer has nothing better to say.
+///
+/// It matches the default of `0023`'s `attachments.content_type` and the type
+/// the outbound MIME renderer uses for every part, so a row written without a
+/// declared type still describes itself truthfully.
+pub const DEFAULT_ATTACHMENT_CONTENT_TYPE: &str = "application/octet-stream";
+
+/// One attachment row a lazy extraction writes (`0023`, Gitea #150).
+///
+/// Borrowed on purpose: the scan already holds the decoded bytes and the sealed
+/// envelope of every part, and cloning them into owned fields would double the
+/// peak memory of a message whose parts may be 35 MiB decoded in total.
+#[derive(Debug, Clone, Copy)]
+pub struct NewAttachmentRow<'a> {
+    /// Position in the message's attachment sequence (never renumbered).
+    pub ordinal: i64,
+    pub filename: &'a str,
+    /// Decoded byte length, which is what a reader lists.
+    pub size: i64,
+    /// The part's media type, stored because the sealed blob cannot carry it.
+    pub content_type: &'a str,
+    /// The part body sealed under `aad::attachment` for this row.
+    pub sealed_content: &'a [u8],
 }
 
 /// One template row.
@@ -825,7 +869,48 @@ impl ApiDb {
     // ----------------------------------------------------------- attachments
 
     /// Store one sealed attachment blob; returns the row id.
+    ///
+    /// `ordinal` is the part's position in its message and it is part of the
+    /// AAD the blob was sealed under (`aad::attachment`), so it is stored with
+    /// the row instead of being re-derived from the row id: inbound extraction
+    /// numbers the parts as it parses them, and a part skipped by the size
+    /// policy still consumes its number (Gitea #150).
+    ///
+    /// `content_type` is the part's own media type, stored because the sealed
+    /// blob cannot carry it (Gitea #150 S5).
     pub fn insert_attachment(
+        &self,
+        message_id: i64,
+        ordinal: i64,
+        filename: &str,
+        size: i64,
+        content_type: &str,
+        sealed_content: &[u8],
+    ) -> store::Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO attachments (message_id, ordinal, filename, size, content_type, sealed_content)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                message_id,
+                ordinal,
+                filename,
+                size,
+                content_type,
+                sealed_content
+            ],
+        )?;
+        Ok(conn.last_insert_rowid())
+    }
+
+    /// Insert an attachment row the way a pre-`0023` writer did: no ordinal, no
+    /// content type.
+    ///
+    /// Test-only: nothing in the shipped code may write such a row, but the rows
+    /// an upgraded database still holds are exactly this shape, and the lazy
+    /// extraction has to behave on them (Gitea #150).
+    #[cfg(test)]
+    pub(crate) fn insert_legacy_attachment(
         &self,
         message_id: i64,
         filename: &str,
@@ -839,6 +924,66 @@ impl ApiDb {
             params![message_id, filename, size, sealed_content],
         )?;
         Ok(conn.last_insert_rowid())
+    }
+
+    /// Record that a message's attachment scan is complete.
+    ///
+    /// `messages.attachments_extracted` is a *completed scan* marker, not a
+    /// "has attachments" flag (Gitea #150): a message with no parts is scanned
+    /// just as much as one with five. The outbound send path knows its parts up
+    /// front and writes them with the message, so it marks the row as soon as
+    /// they are written; inbound rows are marked by the lazy extraction that
+    /// reads their sealed document.
+    pub fn mark_attachments_extracted(&self, message_id: i64) -> store::Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE messages SET attachments_extracted = 1 WHERE id = ?1",
+            [message_id],
+        )?)
+    }
+
+    /// Record a completed inbound attachment scan and its skipped-part count.
+    ///
+    /// The pair a scan produces, written together so the two can never describe
+    /// different scans: `attachments_extracted` says the scan ran to completion
+    /// (a message with zero attachments is scanned just as much as one with
+    /// five), and `skipped_parts` says how many parts the size policy dropped
+    /// (Gitea #150 R3). The outbound send path knows every part up front and has
+    /// no policy to apply, so it keeps using
+    /// [`Self::mark_attachments_extracted`].
+    pub fn record_attachment_scan(
+        &self,
+        message_id: i64,
+        skipped_parts: i64,
+    ) -> store::Result<usize> {
+        let conn = self.lock();
+        Ok(conn.execute(
+            "UPDATE messages SET attachments_extracted = 1, skipped_parts = ?2 WHERE id = ?1",
+            params![message_id, skipped_parts],
+        )?)
+    }
+
+    /// The attachment scan bookkeeping of one message, or `None` when the row is
+    /// gone.
+    ///
+    /// This is the question a lazy extraction has to ask before it parses a
+    /// stored document again ("has a scan already completed, and did it drop
+    /// anything?"), so it is read as one value instead of two lookups that could
+    /// disagree.
+    pub fn attachment_scan(&self, message_id: i64) -> store::Result<Option<AttachmentScan>> {
+        let conn = self.lock();
+        Ok(conn
+            .query_row(
+                "SELECT attachments_extracted, skipped_parts FROM messages WHERE id = ?1",
+                [message_id],
+                |row| {
+                    Ok(AttachmentScan {
+                        extracted: row.get::<_, i64>(0)? == 1,
+                        skipped_parts: row.get(1)?,
+                    })
+                },
+            )
+            .optional()?)
     }
 
     /// Drop every attachment of a message; returns how many rows were removed.
@@ -856,13 +1001,21 @@ impl ApiDb {
     }
 
     /// Attachments of a message, metadata only (no blobs).
+    ///
+    /// Ordered by the **effective ordinal**: the stored value, or — for a row
+    /// written before `0023` — the legacy id-derived one (count of same-message
+    /// rows with a smaller id). A listing and a download therefore agree on the
+    /// same position, which is what the AAD binds.
     pub fn attachments_for(&self, message_id: i64) -> store::Result<Vec<AttachmentRow>> {
         let conn = self.lock();
         let mut statement = conn.prepare(
-            "SELECT a.id, a.filename, a.size,
-                    (SELECT COUNT(*) FROM attachments b
-                      WHERE b.message_id = a.message_id AND b.id < a.id)
-               FROM attachments a WHERE a.message_id = ?1 ORDER BY a.id",
+            "SELECT a.id, a.filename, a.size, a.content_type,
+                    COALESCE(a.ordinal,
+                             (SELECT COUNT(*) FROM attachments b
+                               WHERE b.message_id = a.message_id AND b.id < a.id))
+                      AS effective_ordinal
+               FROM attachments a WHERE a.message_id = ?1
+              ORDER BY effective_ordinal, a.id",
         )?;
         let rows = statement
             .query_map([message_id], |row| {
@@ -872,7 +1025,8 @@ impl ApiDb {
                     public_id: crate::ids::derived(crate::ids::ATC, id),
                     filename: row.get(1)?,
                     size: row.get(2)?,
-                    ordinal: row.get(3)?,
+                    content_type: row.get(3)?,
+                    ordinal: row.get(4)?,
                     sealed_content: Vec::new(),
                 })
             })?
@@ -881,6 +1035,9 @@ impl ApiDb {
     }
 
     /// One attachment, blob included.
+    ///
+    /// `ordinal` is the same effective ordinal [`Self::attachments_for`] lists,
+    /// because it is the value the download path binds into the AAD.
     pub fn attachment(
         &self,
         message_id: i64,
@@ -889,9 +1046,10 @@ impl ApiDb {
         let conn = self.lock();
         Ok(conn
             .query_row(
-                "SELECT a.id, a.filename, a.size, a.sealed_content,
-                        (SELECT COUNT(*) FROM attachments b
-                          WHERE b.message_id = a.message_id AND b.id < a.id)
+                "SELECT a.id, a.filename, a.size, a.content_type, a.sealed_content,
+                        COALESCE(a.ordinal,
+                                 (SELECT COUNT(*) FROM attachments b
+                                   WHERE b.message_id = a.message_id AND b.id < a.id))
                    FROM attachments a
                   WHERE a.message_id = ?1 AND a.id = ?2",
                 params![message_id, attachment_id],
@@ -902,12 +1060,76 @@ impl ApiDb {
                         public_id: crate::ids::derived(crate::ids::ATC, id),
                         filename: row.get(1)?,
                         size: row.get(2)?,
-                        sealed_content: row.get(3)?,
-                        ordinal: row.get(4)?,
+                        content_type: row.get(3)?,
+                        sealed_content: row.get(4)?,
+                        ordinal: row.get(5)?,
                     })
                 },
             )
             .optional()?)
+    }
+
+    /// Persist one completed lazy extraction: the rows, the completion marker and
+    /// the skipped count, in one transaction.
+    ///
+    /// Idempotent by construction (Gitea #150 S10): the rows go in with
+    /// `ON CONFLICT (message_id, ordinal) DO NOTHING` against `0023`'s partial
+    /// unique index, and nothing is written at all when the message is already
+    /// marked scanned — the completed scan owns the rows and the count. Two
+    /// readers that decrypt the same historical message at the same time
+    /// therefore produce one row set: whoever commits first owns it, and the
+    /// other sees `0` inserts while its own read still lists those rows.
+    ///
+    /// `BEGIN IMMEDIATE`, not the default deferred: the marker read and the
+    /// writes decide together, and a deferred transaction that upgraded late
+    /// could fail with `SQLITE_BUSY` after doing the work.
+    ///
+    /// Returns how many rows this call inserted.
+    pub fn store_attachment_scan(
+        &self,
+        message_id: i64,
+        parts: &[NewAttachmentRow<'_>],
+        skipped_parts: i64,
+    ) -> store::Result<usize> {
+        let mut conn = self.lock();
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let extracted: Option<i64> = tx
+            .query_row(
+                "SELECT attachments_extracted FROM messages WHERE id = ?1",
+                [message_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        // Row gone (`None`) or already scanned (`Some(1)`): there is nothing to
+        // record, and the marker that is already there is the truth.
+        if extracted != Some(0) {
+            return Ok(0);
+        }
+        let mut inserted = 0usize;
+        {
+            let mut statement = tx.prepare(
+                "INSERT INTO attachments
+                    (message_id, ordinal, filename, size, content_type, sealed_content)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+                 ON CONFLICT (message_id, ordinal) WHERE ordinal IS NOT NULL DO NOTHING",
+            )?;
+            for part in parts {
+                inserted += statement.execute(params![
+                    message_id,
+                    part.ordinal,
+                    part.filename,
+                    part.size,
+                    part.content_type,
+                    part.sealed_content
+                ])?;
+            }
+        }
+        tx.execute(
+            "UPDATE messages SET attachments_extracted = 1, skipped_parts = ?2 WHERE id = ?1",
+            params![message_id, skipped_parts],
+        )?;
+        tx.commit()?;
+        Ok(inserted)
     }
 
     // ------------------------------------------------------------- templates
@@ -1991,6 +2213,264 @@ mod tests {
         assert!(decode_list("not json").is_empty());
         assert!(decode_list("{}").is_empty());
         assert!(decode_list("[]").is_empty());
+    }
+
+    /// Insert one inbound message row directly: the attachment tests only need
+    /// a parent id for the foreign key.
+    fn seed_message(db: &ApiDb, account_id: i64) -> i64 {
+        let conn = db.lock();
+        conn.execute(
+            "INSERT INTO messages (account_id, direction, from_addr, to_addrs, subject, sealed_body)
+             VALUES (?1, 'in', 'peer@example.net', '[\"owner@example.com\"]', 'hi', x'00')",
+            [account_id],
+        )
+        .expect("insert message");
+        conn.last_insert_rowid()
+    }
+
+    #[test]
+    fn attachments_are_read_by_their_stored_ordinal() {
+        // Gitea #150 S3: the ordinal is part of the AAD the blob was sealed under,
+        // so a read has to take it from the row instead of re-deriving it from the
+        // insertion order. Inbound extraction numbers the parts as it parses them,
+        // and a part dropped by the size policy still consumes its number.
+        let (_dir, db) = fixture();
+        let message_id = seed_message(&db, 1);
+
+        // Deliberately out of order: ordinal 1 is written first, ordinal 0 second.
+        db.insert_attachment(
+            message_id,
+            1,
+            "second.bin",
+            2,
+            DEFAULT_ATTACHMENT_CONTENT_TYPE,
+            b"sealed-two",
+        )
+        .expect("insert second");
+        db.insert_attachment(
+            message_id,
+            0,
+            "first.bin",
+            1,
+            DEFAULT_ATTACHMENT_CONTENT_TYPE,
+            b"sealed-one",
+        )
+        .expect("insert first");
+
+        let rows = db.attachments_for(message_id).expect("list");
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.filename.as_str(), row.ordinal))
+                .collect::<Vec<_>>(),
+            vec![("first.bin", 0), ("second.bin", 1)],
+            "the listing follows the stored ordinal, not the row id"
+        );
+
+        // The download path returns the same value it binds into the AAD.
+        let second = db
+            .attachment(message_id, rows[1].attachment_id)
+            .expect("read")
+            .expect("row exists");
+        assert_eq!(second.filename, "second.bin");
+        assert_eq!(second.ordinal, 1);
+    }
+
+    #[test]
+    fn attachment_content_type_round_trips() {
+        // Gitea #150 S5: the sealed blob holds bytes, not headers, so the part's
+        // media type is stored with the row and both reads return it unchanged.
+        let (_dir, db) = fixture();
+        let message_id = seed_message(&db, 1);
+        db.insert_attachment(
+            message_id,
+            0,
+            "report.pdf",
+            9,
+            "application/pdf",
+            b"sealed-pdf",
+        )
+        .expect("insert typed attachment");
+        db.insert_attachment(
+            message_id,
+            1,
+            "blob.bin",
+            4,
+            "application/x-custom",
+            b"sealed-bin",
+        )
+        .expect("insert second typed attachment");
+
+        let rows = db.attachments_for(message_id).expect("list");
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.filename.as_str(), row.content_type.as_str()))
+                .collect::<Vec<_>>(),
+            vec![
+                ("report.pdf", "application/pdf"),
+                ("blob.bin", "application/x-custom")
+            ],
+            "the listing returns the stored content type of every part"
+        );
+
+        let blob = db
+            .attachment(message_id, rows[1].attachment_id)
+            .expect("read")
+            .expect("row exists");
+        assert_eq!(blob.content_type, "application/x-custom");
+    }
+
+    #[test]
+    fn an_attachment_scan_records_completion_and_skipped_parts_together() {
+        // Gitea #150: the marker and the skip count are one scan result, written
+        // by one statement, so a reader can never see "scanned" with a stale
+        // count. `skipped_parts` is a fact about *this* scan, not a counter to
+        // accumulate into.
+        let (_dir, db) = fixture();
+        let message_id = seed_message(&db, 1);
+        assert_eq!(
+            db.attachment_scan(message_id).expect("read scan"),
+            Some(AttachmentScan {
+                extracted: false,
+                skipped_parts: 0
+            }),
+            "a freshly received row waits for its scan"
+        );
+
+        db.record_attachment_scan(message_id, 2)
+            .expect("record scan");
+        assert_eq!(
+            db.attachment_scan(message_id).expect("read scan"),
+            Some(AttachmentScan {
+                extracted: true,
+                skipped_parts: 2
+            }),
+            "a completed scan that dropped two parts says both"
+        );
+
+        db.record_attachment_scan(message_id, 0)
+            .expect("record scan again");
+        assert_eq!(
+            db.attachment_scan(message_id).expect("read scan"),
+            Some(AttachmentScan {
+                extracted: true,
+                skipped_parts: 0
+            }),
+            "a later scan overwrites the count instead of adding to it"
+        );
+
+        assert_eq!(
+            db.attachment_scan(message_id + 999).expect("read missing"),
+            None,
+            "an absent message has no scan to report"
+        );
+    }
+
+    #[test]
+    fn a_completed_scan_owns_its_rows_and_count() {
+        // Gitea #150 S10: two readers can decrypt the same historical message at
+        // the same time. The one that commits first records the scan; the other
+        // must write nothing, so its (necessarily) identical rows never replace
+        // the stored ones and the count keeps describing one scan.
+        let (_dir, db) = fixture();
+        let message_id = seed_message(&db, 1);
+        let part = NewAttachmentRow {
+            ordinal: 0,
+            filename: "winner.bin",
+            size: 3,
+            content_type: "application/octet-stream",
+            sealed_content: b"sealed-winner",
+        };
+
+        assert_eq!(
+            db.store_attachment_scan(message_id, &[part], 1)
+                .expect("first scan"),
+            1
+        );
+        let loser = NewAttachmentRow {
+            filename: "loser.bin",
+            ..part
+        };
+        assert_eq!(
+            db.store_attachment_scan(message_id, &[loser], 9)
+                .expect("replayed scan"),
+            0,
+            "a completed scan is not written again"
+        );
+        let rows = db.attachments_for(message_id).expect("rows");
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].filename, "winner.bin");
+        assert_eq!(
+            db.attachment_scan(message_id).expect("read scan"),
+            Some(AttachmentScan {
+                extracted: true,
+                skipped_parts: 1
+            }),
+            "the stored count is the one the first scan recorded"
+        );
+
+        // The same call on a message that is gone writes nothing and is not an
+        // error: the row was deleted between the read and the write.
+        assert_eq!(
+            db.store_attachment_scan(message_id + 999, &[part], 0)
+                .expect("missing row"),
+            0
+        );
+    }
+
+    #[test]
+    fn a_pre_0023_attachment_keeps_its_id_derived_ordinal() {
+        // A row written before the ordinal column existed stores NULL. The read
+        // path falls back to the derivation the old code used (count of
+        // same-message rows with a smaller id), so the legacy blob keeps the AAD
+        // it was sealed under and stays readable next to newer rows.
+        let (_dir, db) = fixture();
+        let message_id = seed_message(&db, 1);
+        db.insert_attachment(
+            message_id,
+            0,
+            "first.bin",
+            1,
+            DEFAULT_ATTACHMENT_CONTENT_TYPE,
+            b"sealed-one",
+        )
+        .expect("insert first");
+        db.insert_attachment(
+            message_id,
+            1,
+            "second.bin",
+            2,
+            DEFAULT_ATTACHMENT_CONTENT_TYPE,
+            b"sealed-two",
+        )
+        .expect("insert second");
+        let legacy_id = {
+            let conn = db.lock();
+            conn.execute(
+                "INSERT INTO attachments (message_id, filename, size, sealed_content)
+                 VALUES (?1, 'legacy.bin', 3, x'00')",
+                [message_id],
+            )
+            .expect("insert legacy row");
+            conn.last_insert_rowid()
+        };
+
+        let rows = db.attachments_for(message_id).expect("list legacy");
+        assert_eq!(
+            rows.iter()
+                .map(|row| (row.filename.as_str(), row.ordinal))
+                .collect::<Vec<_>>(),
+            vec![("first.bin", 0), ("second.bin", 1), ("legacy.bin", 2)],
+            "a NULL ordinal keeps the id-derived value and stays readable"
+        );
+        let legacy = db
+            .attachment(message_id, legacy_id)
+            .expect("read legacy")
+            .expect("row exists");
+        assert_eq!(legacy.ordinal, 2);
+        assert_eq!(
+            legacy.content_type, DEFAULT_ATTACHMENT_CONTENT_TYPE,
+            "a row written without a content type gets the column default"
+        );
     }
 
     #[test]

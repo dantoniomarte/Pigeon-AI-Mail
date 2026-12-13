@@ -14,13 +14,14 @@ Errors are RFC 7807 `application/problem+json`
 (`{"type","title","status","detail"}`). Full contract:
 [`../../openapi.yaml`](../../openapi.yaml) · [`../../docs/API.md`](../../docs/API.md).
 
-## Tool → endpoint map (all 25)
+## Tool → endpoint map
 
 | MCP tool | HTTP |
 |---|---|
 | `send_email` | `POST /v1/emails` |
 | `list_messages` | `GET /v1/messages?folder=inbox` |
 | `get_message` | `GET /v1/messages/{id}` (`?sealed=false` needs `decrypt` on top of `read`) |
+| `download_attachment` | `GET /v1/messages/{id}/attachments/{aid}?sealed=false` (needs `decrypt`) |
 | `create_template` | `POST /v1/templates` |
 | `manage_webhooks` | `GET`/`POST /v1/webhooks`, `DELETE /v1/webhooks/{id}` |
 | `org_create` | `POST /v1/orgs` |
@@ -63,6 +64,11 @@ curl -sS -H "$H_AUTH" "$PIGEON_URL/v1/messages?folder=inbox&limit=20"
 
 # read one message (sealed view; add ?sealed=false with a read+decrypt key for plaintext)
 curl -sS -H "$H_AUTH" "$PIGEON_URL/v1/messages/msg_00000001"
+
+# download an inbound attachment (decrypted bytes, sender's filename and type);
+# the atc_ id comes from the message's attachments[]
+curl -sS -H "$H_AUTH" -OJ \
+  "$PIGEON_URL/v1/messages/msg_00000001/attachments/atc_00000001?sealed=false"
 
 # lifecycle of a send
 curl -sS -H "$H_AUTH" "$PIGEON_URL/v1/emails/eml_9f2a44c1"

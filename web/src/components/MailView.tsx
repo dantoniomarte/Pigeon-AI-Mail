@@ -714,6 +714,10 @@ export default function MailView({
         : (message.attachments ?? []).find((attachment) => attachment.id === attachmentProgress.id) ?? null;
     const liveProgressLabel =
       liveAttachment === null ? '' : (attachmentProgressLabel(liveAttachment) ?? '');
+    // Gitea #150 S4: parts the inbound size policy dropped. The count is a
+    // property of the message, not an event, so the note below is a plain
+    // paragraph in the reading order — no alert, no live region.
+    const skippedParts = message.skipped_parts ?? 0;
 
     return (
       <div className="reader__document">
@@ -870,12 +874,21 @@ export default function MailView({
           )}
         </div>
 
-        {message.attachments !== undefined && message.attachments.length > 0 ? (
+        {/* The section opens on either signal: rows to download, or parts the
+            size policy dropped. When every part was skipped there is nothing
+            left to click, and silence is exactly when the user would wonder
+            where the attachment went (Gitea #150 S4). */}
+        {skippedParts > 0 || (message.attachments !== undefined && message.attachments.length > 0) ? (
           <div className="reader__attachments">
             <h2 className="reader__section-title">
               <Paperclip size={14} aria-hidden="true" />
               {t('mail.attachments')}
             </h2>
+            {/* A skipped part never arrived, so it is not a failed download and
+                must not borrow the error note's `role="alert"`. */}
+            {skippedParts > 0 ? (
+              <p className="reader__note">{t('mail.attachmentsSkipped', { count: skippedParts })}</p>
+            ) : null}
             {attachmentError !== null ? (
               <p className="reader__note" role="alert">
                 {attachmentError}
@@ -889,7 +902,7 @@ export default function MailView({
               {liveProgressLabel}
             </p>
             <ul className="attachment-list">
-              {message.attachments.map((attachment) => {
+              {(message.attachments ?? []).map((attachment) => {
                 const confirming = confirmingAttachment === attachment.id && downloadingAttachment === null;
                 const progressLabel = attachmentProgressLabel(attachment);
                 const rowLabel = t('mail.downloadAttachment', { filename: attachment.filename });

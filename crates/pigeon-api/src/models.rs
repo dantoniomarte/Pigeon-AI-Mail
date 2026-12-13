@@ -1057,9 +1057,19 @@ pub struct SealedMessageView {
     /// Attachments discoverable while content stays sealed.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<MessageAttachmentView>>,
+    /// Parts the size policy dropped from this message (Gitea #150 R3).
+    ///
+    /// The message is always stored — a part over the cap is skipped, not a
+    /// reason to lose the mail — so this is how a reader learns it arrived
+    /// incomplete instead of wondering about an attachment that is silently
+    /// absent. `0` when nothing was dropped, which includes every message whose
+    /// scan has not run yet: the count describes a scan, it does not predict one.
+    pub skipped_parts: i64,
 }
 
-/// `DecryptedMessageView` — plaintext, scope `full` only.
+/// `DecryptedMessageView` — plaintext, scope `decrypt` (a tier of its own, not
+/// another meaning of `full`): `?sealed=false` on the message route is refused
+/// with `403` for a key that only holds `read`.
 #[derive(Debug, Clone, Serialize)]
 pub struct DecryptedMessageView {
     /// Public message id.
@@ -1098,6 +1108,10 @@ pub struct DecryptedMessageView {
     /// Attachments.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub attachments: Option<Vec<MessageAttachmentView>>,
+    /// Parts the size policy dropped from this message (Gitea #150 R3). See
+    /// [`SealedMessageView::skipped_parts`]. A historical message reports `0`
+    /// until the read that extracts it records the count.
+    pub skipped_parts: i64,
     /// Authentication verdicts.
     pub auth: AuthVerdict,
     /// Whether the message has been read. The reader's mark-read toggle needs

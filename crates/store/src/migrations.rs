@@ -219,6 +219,35 @@ use crate::error::Result;
 /// The column is **nullable on purpose**: rows written before this migration
 /// keep `NULL` and redeem through a bounded fallback scan, which disappears as
 /// those rows expire or are accepted, and a re-invitation writes the new prefix.
+/// `0023` adds `attachments.ordinal`, `messages.skipped_parts` and
+/// `messages.attachments_extracted` (Gitea #150).
+///
+/// `ordinal` is the attachment's position in its message and it is **part of the
+/// sealed blob's AAD**, so the value a row was sealed under has to be stored
+/// instead of re-derived from the row id: inbound extraction numbers the parts
+/// as it parses them, and a part dropped by the size policy still consumes its
+/// number. The column is nullable and the migration backfills it with exactly
+/// the derivation the read path used until now (count of same-message rows with
+/// a smaller id), so every blob written before this migration keeps opening. A
+/// partial unique index stops one message from claiming one ordinal twice.
+///
+/// `skipped_parts` is the count of parts the size policy dropped from a received
+/// message: store the message, skip the oversized part, and let the view say
+/// something was left behind. Every row stored so far dropped nothing.
+///
+/// `content_type` is the part's own media type (Gitea #150 S5). It has to be
+/// stored with the row because the bytes are sealed without it: a reader that
+/// wanted the type would otherwise have to assume one. Nothing recorded it
+/// before this migration and every part rendered so far went out as
+/// `application/octet-stream`, so that is the default and the only truthful
+/// value for a legacy row.
+///
+/// `attachments_extracted` is the marker for a **completed** attachment scan,
+/// which is what lets a message with zero attachments be distinguished from one
+/// that was never scanned. Outbound messages are written together with their
+/// parts by the send path, so the upgrade backfills them as scanned; inbound
+/// rows keep the default and wait for lazy extraction over their sealed
+/// document.
 pub const MIGRATIONS: &[&str] = &[
     // ---------------------------------------------------------------- 0001
     r#"
@@ -785,6 +814,65 @@ ALTER TABLE invitations ADD COLUMN token_prefix TEXT NULL;
 CREATE INDEX IF NOT EXISTS idx_invitations_prefix
     ON invitations (token_prefix)
  WHERE accepted_at IS NULL;
+"#,
+    // ---------------------------------------------------------------- 0023
+    r#"
+-- The attachment's position in its message (Gitea #150).
+--
+-- The ordinal is part of the attachment AAD
+-- (`account:{account}:message:{message}:attachment:{ordinal}:{filename}`), so the
+-- value a row was sealed under must be stored with the row: deriving it at read
+-- time from the row id breaks as soon as rows arrive out of insertion order,
+-- which is exactly what inbound MIME extraction does (a part dropped by the size
+-- policy still consumes its ordinal).
+--
+-- Nullable on purpose: rows written before this migration keep NULL, and the
+-- read path falls back to the historic derivation so every legacy blob keeps
+-- opening. The backfill below writes that same value, so after the upgrade no
+-- row needs the fallback.
+ALTER TABLE attachments ADD COLUMN ordinal INTEGER NULL;
+
+-- The part's own media type (Gitea #150 S5).
+--
+-- The sealed blob holds bytes, not headers, so the type has to travel with the
+-- row or a reader has to guess one. Legacy rows are backfilled by the default:
+-- every part rendered before this column existed was sent as
+-- `application/octet-stream`, which is therefore the truthful value for them.
+ALTER TABLE attachments
+    ADD COLUMN content_type TEXT NOT NULL DEFAULT 'application/octet-stream';
+
+-- The historic derivation, verbatim: the nth row of a message, in id order, is
+-- ordinal n - 1. None of these rows has a stored ordinal yet, so the count is
+-- taken over all the message's rows and is unique by construction.
+UPDATE attachments
+   SET ordinal = (
+        SELECT COUNT(*)
+          FROM attachments b
+         WHERE b.message_id = attachments.message_id
+           AND b.id < attachments.id
+   )
+ WHERE ordinal IS NULL;
+
+-- One part has one position: two rows of a message must never claim the same
+-- ordinal, because they would be interchangeable under the AAD. Partial on the
+-- written rows so a hand-written NULL row never collides.
+CREATE UNIQUE INDEX IF NOT EXISTS idx_attachments_message_ordinal
+    ON attachments (message_id, ordinal)
+ WHERE ordinal IS NOT NULL;
+
+-- Parts the size policy dropped (Gitea #150 R3): the message is always stored,
+-- an oversized part is skipped and counted here so the view can say something
+-- was left behind. Zero is the truthful value for every row stored so far.
+ALTER TABLE messages ADD COLUMN skipped_parts INTEGER NOT NULL DEFAULT 0;
+
+-- A completed attachment scan (Gitea #150): 1 means "extraction ran, and any
+-- parts it found are stored", which is what tells a message with no attachments
+-- apart from one never scanned. Outbound messages are written together with
+-- their parts by the send path, so every existing outbound row is scanned;
+-- inbound rows wait for lazy extraction over their sealed document.
+ALTER TABLE messages ADD COLUMN attachments_extracted INTEGER NOT NULL DEFAULT 0;
+
+UPDATE messages SET attachments_extracted = 1 WHERE direction = 'out';
 "#,
 ];
 

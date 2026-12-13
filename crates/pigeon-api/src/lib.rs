@@ -38,6 +38,7 @@
 #![forbid(unsafe_code)]
 
 pub mod aad;
+pub mod attachments;
 pub mod auth;
 pub mod base32;
 pub mod db;

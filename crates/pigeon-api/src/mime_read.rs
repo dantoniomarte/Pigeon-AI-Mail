@@ -9,10 +9,13 @@
 //! charset when it is trivially decodable (UTF-8, ISO-8859-1).
 //!
 //! Deliberately minimal, like the SMTP-side parser: no `mail-parser`
-//! dependency, no re-encoding, no attachment extraction. Embedded parts that
-//! are not text are ignored — and nothing is lost, because the stored
-//! document stays sealed verbatim; this module only shapes what a reader
-//! sees.
+//! dependency, no re-encoding. [`extract_parts`] shapes the body a reader sees;
+//! [`extract_attachments`] decodes the parts a reader can download, numbered in
+//! the order the sender wrote them. Those parts are stored for received mail —
+//! at ingest for every new copy, and by [`crate::attachments`] for messages that
+//! arrived before extraction existed — under the size policy that module owns.
+//! Nothing is lost either way, because the stored document stays sealed
+//! verbatim.
 
 /// First `text/plain` and first `text/html` part of an RFC822 document.
 ///
@@ -23,6 +26,58 @@ pub fn extract_parts(document: &[u8]) -> (Option<String>, Option<String>) {
     let mut found = Found::default();
     walk(split_entity(document), 0, &mut found);
     (found.text, found.html)
+}
+
+/// One attachment part extracted from an RFC822 document.
+///
+/// `ordinal` is the part's position in the document's attachment sequence,
+/// numbered from 0 in depth-first order. It is the value the storage layer
+/// seals the blob under (`aad::attachment`), so the parser assigns it and
+/// nothing re-derives it from insertion order: a part the size policy later
+/// drops still consumes its number and its siblings keep theirs (Gitea #150).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExtractedAttachment {
+    /// Position in this document's attachment sequence, starting at 0.
+    pub ordinal: usize,
+    /// Decoded `Content-Disposition: filename` or `Content-Type: name`, with
+    /// RFC 2047 encoded-words decoded and any path component removed.
+    pub filename: String,
+    /// The part's media type, lowercased and without parameters.
+    pub content_type: String,
+    /// Decoded part body: Content-Transfer-Encoding applied, the structural
+    /// CRLF in front of the boundary removed, every other byte preserved.
+    pub bytes: Vec<u8>,
+}
+
+/// Attachment parts of an RFC822 document, in deterministic depth-first order.
+///
+/// The walk mirrors [`extract_parts`]: `multipart/*` containers are descended
+/// into, while `message/rfc822` contributes the embedded message as one
+/// attachment (its own parts live inside the file the reader downloads, so
+/// they are not listed again). A `text/plain` or `text/html` part is only an
+/// attachment when `Content-Disposition` says `attachment`; every other leaf
+/// part is one, inline images with a `Content-ID` included.
+///
+/// PGP/MIME stays out of the list: `multipart/encrypted` is not descended into
+/// (its parts are a version marker and the armor), and
+/// `application/pgp-signature` / `application/pgp-encrypted` parts are skipped
+/// unless the sender explicitly marked them as attachments.
+///
+/// Binary contract: the CRLF that belongs to the boundary delimiter is removed
+/// before transfer decoding, and no payload byte is trimmed after it. Bytes
+/// served from these parts are the bytes the sender attached.
+///
+/// The size policy belongs to the caller: [`crate::attachments::scan_document`]
+/// keeps what fits under the caps and counts what it drops, and the ordinals
+/// assigned here are the ones a kept part keeps — a dropped part still consumes
+/// its number, so nothing is renumbered after the fact.
+pub fn extract_attachments(document: &[u8]) -> Vec<ExtractedAttachment> {
+    let mut parts = Vec::new();
+    collect_attachments(split_entity(document), 0, &mut parts);
+    for (ordinal, part) in parts.iter_mut().enumerate() {
+        part.ordinal = ordinal;
+    }
+    parts
 }
 
 /// Split a decrypted stored document into the `body_text` / `body_html` pair.
@@ -166,10 +221,36 @@ fn header_value<'a>(headers: &'a [(String, String)], name: &str) -> Option<&'a s
         .map(|(_, value)| value.as_str())
 }
 
-/// The `type/subtype` of a Content-Type value, lowercased, plus its
-/// parameters (keys lowercased, quotes stripped).
+/// The `type/subtype` of a Content-Type (or the kind of a Content-Disposition)
+/// value, lowercased, plus its parameters (keys lowercased, quotes stripped,
+/// quoted-pair backslashes resolved).
+///
+/// Parameters are scanned instead of split on every `;`: a quoted filename may
+/// contain one (`filename="report; final.pdf"`), and cutting it there would
+/// store half a name.
 fn parse_content_type(value: &str) -> (String, Vec<(String, String)>) {
-    let mut segments = value.split(';');
+    let mut segments: Vec<&str> = Vec::new();
+    let mut start = 0usize;
+    let mut quoted = false;
+    let mut escaped = false;
+    for (index, byte) in value.bytes().enumerate() {
+        if escaped {
+            escaped = false;
+            continue;
+        }
+        match byte {
+            b'\\' if quoted => escaped = true,
+            b'"' => quoted = !quoted,
+            b';' if !quoted => {
+                segments.push(&value[start..index]);
+                start = index + 1;
+            }
+            _ => {}
+        }
+    }
+    segments.push(&value[start..]);
+
+    let mut segments = segments.into_iter();
     let ctype = segments
         .next()
         .unwrap_or_default()
@@ -182,15 +263,43 @@ fn parse_content_type(value: &str) -> (String, Vec<(String, String)>) {
             continue;
         }
         if let Some((key, param)) = segment.split_once('=') {
-            let param = param.trim();
-            let param = param
-                .strip_prefix('"')
-                .and_then(|v| v.strip_suffix('"'))
-                .unwrap_or(param);
-            params.push((key.trim().to_ascii_lowercase(), param.to_string()));
+            params.push((key.trim().to_ascii_lowercase(), unquote(param.trim())));
         }
     }
     (ctype, params)
+}
+
+/// Strip the surrounding quotes of a parameter value and resolve `\"` / `\\`
+/// quoted pairs. Any other backslash is kept: senders write Windows paths as
+/// `filename="C:\\temp\\a.pdf"` without the quoted-pair doubling, and eating
+/// their separators would turn one name into another. A value that is not fully
+/// quoted is returned as written.
+fn unquote(raw: &str) -> String {
+    let Some(inner) = raw
+        .strip_prefix('"')
+        .and_then(|value| value.strip_suffix('"'))
+    else {
+        return raw.to_string();
+    };
+    let mut out = String::with_capacity(inner.len());
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            if ch != '\\' && ch != '"' {
+                out.push('\\');
+            }
+            out.push(ch);
+            escaped = false;
+        } else if ch == '\\' {
+            escaped = true;
+        } else {
+            out.push(ch);
+        }
+    }
+    if escaped {
+        out.push('\\');
+    }
+    out
 }
 
 fn param<'a>(params: &'a [(String, String)], name: &str) -> Option<&'a str> {
@@ -211,15 +320,22 @@ fn decode_cte(body: &[u8], cte: Option<&str>) -> Vec<u8> {
 
 /// Tolerant base64: whitespace and line wraps are not part of the alphabet.
 fn decode_base64(body: &[u8]) -> Vec<u8> {
+    decode_base64_strict(body).unwrap_or_else(|| body.to_vec())
+}
+
+/// The decoding half of [`decode_base64`], with `None` for input outside the
+/// alphabet so callers that must not fall back (RFC 2047 encoded-words) can
+/// leave the original text visible instead.
+fn decode_base64_strict(input: &[u8]) -> Option<Vec<u8>> {
     use base64::Engine;
-    let compact: Vec<u8> = body
+    let compact: Vec<u8> = input
         .iter()
         .copied()
         .filter(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'='))
         .collect();
     base64::engine::general_purpose::STANDARD
         .decode(&compact)
-        .unwrap_or_else(|_| body.to_vec())
+        .ok()
 }
 
 fn decode_quoted_printable(body: &[u8]) -> Vec<u8> {
@@ -386,6 +502,241 @@ fn walk(entity: Entity<'_>, depth: usize, found: &mut Found) {
             found.html = Some(html);
         }
     }
+}
+
+/// Longest stored filename, in characters. Long enough for any real name and
+/// short enough that a header value stays a header value.
+const MAX_FILENAME_CHARS: usize = 255;
+
+/// Walk one entity collecting attachment parts depth-first.
+fn collect_attachments(entity: Entity<'_>, depth: usize, out: &mut Vec<ExtractedAttachment>) {
+    if depth > MAX_MIME_DEPTH {
+        return;
+    }
+    let content_type = header_value(&entity.headers, "Content-Type")
+        .map(str::to_string)
+        .unwrap_or_else(|| "text/plain".to_string());
+    let (ctype, params) = parse_content_type(&content_type);
+    let (disposition, disposition_params) =
+        match header_value(&entity.headers, "Content-Disposition") {
+            Some(value) => parse_content_type(value),
+            None => ("inline".to_string(), Vec::new()),
+        };
+
+    if ctype.starts_with("multipart/") {
+        // RFC 3156: a multipart/encrypted body is a version marker and the PGP
+        // armor. Descending would invent an `encrypted.asc` attachment on
+        // every PGP/MIME message.
+        if ctype == "multipart/encrypted" {
+            return;
+        }
+        if let Some(boundary) = param(&params, "boundary") {
+            for part in split_multipart(entity.body, boundary) {
+                collect_attachments(split_entity(part), depth + 1, out);
+            }
+        }
+        return;
+    }
+
+    // A forwarded message is the attachment; its own parts are inside the file
+    // the reader downloads, not separately listed siblings.
+    if ctype != "message/rfc822" {
+        let explicit_attachment = disposition == "attachment";
+        let body_text = matches!(ctype.as_str(), "text/plain" | "text/html");
+        if body_text && !explicit_attachment {
+            return;
+        }
+        // PGP/MIME control parts are transport, not files the sender attached.
+        let pgp_control = matches!(
+            ctype.as_str(),
+            "application/pgp-signature" | "application/pgp-encrypted"
+        );
+        if pgp_control && !explicit_attachment {
+            return;
+        }
+    }
+
+    let ordinal = out.len();
+    out.push(ExtractedAttachment {
+        ordinal,
+        filename: attachment_filename(&disposition_params, &params, &ctype, ordinal),
+        content_type: ctype,
+        bytes: attachment_bytes(&entity),
+    });
+}
+
+/// The part body with its Content-Transfer-Encoding applied and the structural
+/// CRLF before the boundary removed.
+fn attachment_bytes(entity: &Entity<'_>) -> Vec<u8> {
+    let body = strip_boundary_break(entity.body);
+    decode_cte(
+        body,
+        header_value(&entity.headers, "Content-Transfer-Encoding"),
+    )
+}
+
+/// The CRLF in front of a boundary delimiter belongs to the delimiter
+/// (RFC 2046 §5.1.1), not to the part body. Remove exactly that one break: the
+/// body's own trailing blank lines are payload and survive.
+fn strip_boundary_break(body: &[u8]) -> &[u8] {
+    if let Some(rest) = body.strip_suffix(b"\r\n") {
+        rest
+    } else if let Some(rest) = body.strip_suffix(b"\n") {
+        rest
+    } else if let Some(rest) = body.strip_suffix(b"\r") {
+        rest
+    } else {
+        body
+    }
+}
+
+/// `Content-Disposition: filename` first, then `Content-Type: name`, decoded
+/// from RFC 2047 and reduced to one safe path component. A part with no name at
+/// all gets a deterministic one.
+fn attachment_filename(
+    disposition_params: &[(String, String)],
+    type_params: &[(String, String)],
+    ctype: &str,
+    ordinal: usize,
+) -> String {
+    let named = param(disposition_params, "filename").or_else(|| param(type_params, "name"));
+    let decoded = named.map(decode_encoded_words).unwrap_or_default();
+    let sanitized = sanitize_filename(&decoded);
+    if sanitized.is_empty() {
+        fallback_filename(ctype, ordinal)
+    } else {
+        sanitized
+    }
+}
+
+/// Keep a filename usable as a single path component: no directory separators,
+/// no control characters, no `.`/`..`, bounded length. The value reaches a
+/// `Content-Disposition` header and a client's download path, so the sender
+/// does not get to choose either.
+fn sanitize_filename(raw: &str) -> String {
+    let base = raw.rsplit(&['/', '\\'][..]).next().unwrap_or(raw);
+    let cleaned: String = base.chars().filter(|ch| !ch.is_control()).collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() || trimmed == "." || trimmed == ".." {
+        return String::new();
+    }
+    trimmed.chars().take(MAX_FILENAME_CHARS).collect()
+}
+
+/// Deterministic name for a part without a filename: the subtype is the
+/// extension when it is a plain token, and the ordinal keeps two unnamed parts
+/// of the same type from colliding in a download.
+fn fallback_filename(ctype: &str, ordinal: usize) -> String {
+    let subtype = ctype
+        .split_once('/')
+        .map(|(_, subtype)| subtype)
+        .unwrap_or_default();
+    let extension = match subtype {
+        "rfc822" => "eml",
+        "" | "octet-stream" => "bin",
+        other if other.chars().all(|ch| ch.is_ascii_alphanumeric()) => other,
+        _ => "bin",
+    };
+    format!("part-{ordinal}.{extension}")
+}
+
+/// Decode RFC 2047 encoded-words (`=?charset?B|Q?payload?=`) in a parameter
+/// value such as a filename.
+///
+/// Only UTF-8, US-ASCII, ISO-8859-1 and windows-1252 payloads decode; an
+/// unknown charset or a malformed word passes through verbatim instead of being
+/// fabricated. Whitespace between adjacent encoded-words is dropped
+/// (RFC 2047 §6.2), which is what makes a long encoded filename split across
+/// words read correctly.
+fn decode_encoded_words(value: &str) -> String {
+    let mut out = String::with_capacity(value.len());
+    let mut rest = value;
+    let mut previous_was_encoded = false;
+    while let Some(start) = rest.find("=?") {
+        let (prose, tail) = rest.split_at(start);
+        if !prose.is_empty() && !(previous_was_encoded && prose.chars().all(char::is_whitespace)) {
+            out.push_str(prose);
+        }
+        previous_was_encoded = false;
+        let Some((decoded, consumed)) = decode_encoded_word(tail) else {
+            out.push_str("=?");
+            rest = &tail[2..];
+            continue;
+        };
+        match decoded {
+            Some(text) => {
+                out.push_str(&text);
+                previous_was_encoded = true;
+            }
+            None => out.push_str(&tail[..consumed]),
+        }
+        rest = &tail[consumed..];
+    }
+    out.push_str(rest);
+    out
+}
+
+/// Decode one `=?charset?B|Q?payload?=` word beginning at `text`. Returns
+/// `Some((Some(decoded), consumed))` on success, `Some((None, consumed))` for a
+/// well-formed word whose charset is unsupported, and `None` when `text` is not
+/// an encoded-word.
+fn decode_encoded_word(text: &str) -> Option<(Option<String>, usize)> {
+    let rest = text.strip_prefix("=?")?;
+    let charset_end = rest.find('?')?;
+    let charset = &rest[..charset_end];
+    if charset.is_empty() || charset.len() > 50 || charset.contains(' ') {
+        return None;
+    }
+    let after_charset = &rest[charset_end + 1..];
+    let encoding = after_charset.chars().next()?.to_ascii_lowercase();
+    if !matches!(encoding, 'b' | 'q') {
+        return None;
+    }
+    let after_marker = after_charset.get(1..)?.strip_prefix('?')?;
+    let payload_end = after_marker.find("?=")?;
+    let payload = &after_marker[..payload_end];
+    let consumed = 2 + charset_end + 1 + 1 + 1 + payload_end + 2;
+
+    let bytes = match encoding {
+        'b' => decode_base64_strict(payload.as_bytes())?,
+        'q' => decode_q_encoded(payload)?,
+        _ => unreachable!(),
+    };
+    let decoded = match charset.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" | "us-ascii" | "ascii" => String::from_utf8(bytes).ok()?,
+        "iso-8859-1" | "latin1" | "latin-1" | "windows-1252" => {
+            bytes.iter().map(|byte| *byte as char).collect()
+        }
+        _ => return Some((None, consumed)),
+    };
+    Some((Some(decoded), consumed))
+}
+
+/// Q-encoding: `_` is a space and `=XX` is one byte; everything else is
+/// literal. The hex helper is shared with quoted-printable decoding.
+fn decode_q_encoded(payload: &str) -> Option<Vec<u8>> {
+    let bytes = payload.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'_' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'=' => {
+                let high = hex_value(*bytes.get(index + 1)?)?;
+                let low = hex_value(*bytes.get(index + 2)?)?;
+                out.push(high * 16 + low);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    Some(out)
 }
 
 /// Split a multipart body into its parts as byte ranges: from the line after
@@ -768,5 +1119,436 @@ mod tests {
         let (text, html) = extract_parts(document);
         assert!(text.is_none());
         assert!(html.is_none());
+    }
+
+    // ------------------------------------------------------- attachments
+
+    #[test]
+    fn mixed_html_body_and_base64_pdf_yield_one_attachment() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"mix\"\r\n\
+            \r\n\
+            --mix\r\n\
+            Content-Type: text/html; charset=utf-8\r\n\
+            \r\n\
+            <p>invoice</p>\r\n\
+            --mix\r\n\
+            Content-Type: application/pdf; name=\"invoice.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\
+            \r\n\
+            JVBERi0xLjQK\r\n\
+            --mix--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(attachments.len(), 1);
+        let pdf = &attachments[0];
+        assert_eq!(pdf.ordinal, 0);
+        assert_eq!(pdf.filename, "invoice.pdf");
+        assert_eq!(pdf.content_type, "application/pdf");
+        assert_eq!(pdf.bytes, b"%PDF-1.4\n".to_vec());
+    }
+
+    #[test]
+    fn attachments_are_numbered_depth_first_and_duplicate_names_both_survive() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            body\r\n\
+            --m\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            Content-Disposition: attachment; filename=\"dup.bin\"\r\n\
+            \r\n\
+            AAEC\r\n\
+            --m\r\n\
+            Content-Type: text/html\r\n\
+            \r\n\
+            <p>body</p>\r\n\
+            --m\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            Content-Disposition: attachment; filename=\"dup.bin\"\r\n\
+            \r\n\
+            AwQF\r\n\
+            --m\r\n\
+            Content-Type: image/png; name=\"pixel.png\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            iVBORw==\r\n\
+            --m--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|part| (part.ordinal, part.filename.as_str()))
+                .collect::<Vec<_>>(),
+            vec![(0, "dup.bin"), (1, "dup.bin"), (2, "pixel.png")],
+            "body parts between attachments do not consume an ordinal"
+        );
+        assert_eq!(attachments[0].bytes, vec![0, 1, 2]);
+        assert_eq!(attachments[1].bytes, vec![3, 4, 5]);
+        assert_eq!(attachments[2].bytes, b"\x89PNG".to_vec());
+    }
+
+    #[test]
+    fn filename_comes_from_content_disposition_then_content_type_name() {
+        // The quoted disposition filename carries a semicolon: a parameter
+        // parser that splits naively on `;` would truncate it.
+        let document = b"Content-Type: multipart/mixed; boundary=\"n\"\r\n\
+            \r\n\
+            --n\r\n\
+            Content-Type: application/pdf; name=\"from-type.pdf\"\r\n\
+            \r\n\
+            one\r\n\
+            --n\r\n\
+            Content-Type: application/pdf; name=\"ignored.pdf\"\r\n\
+            Content-Disposition: attachment; filename=\"disposition; wins.pdf\"\r\n\
+            \r\n\
+            two\r\n\
+            --n--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].filename, "from-type.pdf");
+        assert_eq!(attachments[1].filename, "disposition; wins.pdf");
+    }
+
+    #[test]
+    fn rfc2047_encoded_filenames_are_decoded() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"e\"\r\n\
+            \r\n\
+            --e\r\n\
+            Content-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"=?UTF-8?B?cmVwb3J0IGFudWFsLnBkZg==?=\"\r\n\
+            \r\n\
+            one\r\n\
+            --e\r\n\
+            Content-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"=?ISO-8859-1?Q?informe_t=E9cnico.pdf?=\"\r\n\
+            \r\n\
+            two\r\n\
+            --e\r\n\
+            Content-Type: application/pdf\r\n\
+            Content-Disposition: attachment; filename=\"=?utf-8?Q?caf=C3=A9?= =?utf-8?Q?_2024.pdf?=\"\r\n\
+            \r\n\
+            three\r\n\
+            --e--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|part| part.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec![
+                "report anual.pdf",
+                "informe t\u{e9}cnico.pdf",
+                "caf\u{e9} 2024.pdf"
+            ]
+        );
+    }
+
+    #[test]
+    fn binary_payloads_survive_byte_for_byte() {
+        // Base64 of every byte value 0x00..=0xFF, plus an 8bit part whose body
+        // carries NUL, 0xFF and a latin-1 byte directly. Neither may be trimmed,
+        // re-encoded or line-normalized: the structural CRLF before the
+        // boundary is the only byte the extractor removes.
+        let all_bytes = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==";
+        let mut document = Vec::new();
+        document.extend_from_slice(
+            b"Content-Type: multipart/mixed; boundary=\"bin\"\r\n\r\n\
+              --bin\r\n\
+              Content-Type: application/octet-stream\r\n\
+              Content-Transfer-Encoding: base64\r\n\
+              Content-Disposition: attachment; filename=\"all.bin\"\r\n\r\n",
+        );
+        document.extend_from_slice(all_bytes.as_bytes());
+        document.extend_from_slice(b"\r\n--bin\r\n");
+        document.extend_from_slice(
+            b"Content-Type: application/octet-stream; name=\"raw.bin\"\r\n\
+              Content-Transfer-Encoding: 8bit\r\n\r\n",
+        );
+        document.extend_from_slice(&[0x00, 0x01, 0xFF, 0x80, b'l', b'a', b't', b'i', b'n', 0xE9]);
+        document.extend_from_slice(b"\r\n--bin--\r\n");
+
+        let attachments = extract_attachments(&document);
+        assert_eq!(attachments.len(), 2);
+        let expected: Vec<u8> = (0..=255).collect();
+        assert_eq!(attachments[0].bytes, expected);
+        assert_eq!(
+            attachments[1].bytes,
+            vec![0x00, 0x01, 0xFF, 0x80, b'l', b'a', b't', b'i', b'n', 0xE9]
+        );
+    }
+
+    #[test]
+    fn quoted_printable_attachment_decodes_without_losing_bytes() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"qp\"\r\n\
+            \r\n\
+            --qp\r\n\
+            Content-Type: text/csv; name=\"datos.csv\"\r\n\
+            Content-Transfer-Encoding: quoted-printable\r\n\
+            Content-Disposition: attachment; filename=\"datos.csv\"\r\n\
+            \r\n\
+            nombre;valor\r\n\
+            caf=C3=A9;1\r\n\
+            linea dos=3D2\r\n\
+            --qp--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].content_type, "text/csv");
+        assert_eq!(
+            attachments[0].bytes,
+            b"nombre;valor\r\ncaf\xC3\xA9;1\r\nlinea dos=2".to_vec()
+        );
+    }
+
+    #[test]
+    fn nested_multiparts_yield_their_attachments_in_depth_first_order() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"out\"\r\n\
+            \r\n\
+            --out\r\n\
+            Content-Type: multipart/related; boundary=\"rel\"\r\n\
+            \r\n\
+            --rel\r\n\
+            Content-Type: text/html\r\n\
+            \r\n\
+            <p><img src=\"cid:logo\"></p>\r\n\
+            --rel\r\n\
+            Content-Type: image/png; name=\"logo.png\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            Content-Disposition: inline; filename=\"logo.png\"\r\n\
+            \r\n\
+            iVBORw==\r\n\
+            --rel--\r\n\
+            --out\r\n\
+            Content-Type: multipart/mixed; boundary=\"in\"\r\n\
+            \r\n\
+            --in\r\n\
+            Content-Type: application/zip; name=\"docs.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            Content-Disposition: attachment; filename=\"docs.zip\"\r\n\
+            \r\n\
+            UEsDBA==\r\n\
+            --in--\r\n\
+            --out--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|part| {
+                    (
+                        part.ordinal,
+                        part.filename.as_str(),
+                        part.content_type.as_str(),
+                    )
+                })
+                .collect::<Vec<_>>(),
+            vec![
+                (0, "logo.png", "image/png"),
+                (1, "docs.zip", "application/zip")
+            ]
+        );
+        assert_eq!(attachments[0].bytes, b"\x89PNG".to_vec());
+        assert_eq!(attachments[1].bytes, b"PK\x03\x04".to_vec());
+    }
+
+    #[test]
+    fn missing_boundary_or_plain_documents_yield_no_attachments() {
+        let no_boundary = b"Content-Type: multipart/mixed\r\n\
+            \r\n\
+            --x\r\n\
+            Content-Type: application/pdf\r\n\
+            \r\n\
+            JVBERi0=\r\n\
+            --x--\r\n";
+        assert!(extract_attachments(no_boundary).is_empty());
+
+        let no_delimiters = b"Content-Type: multipart/mixed; boundary=\"never\"\r\n\
+            \r\n\
+            Content-Type: application/pdf\r\n\
+            \r\n\
+            JVBERi0=\r\n";
+        assert!(extract_attachments(no_delimiters).is_empty());
+
+        assert!(extract_attachments(b"Subject: plain\r\n\r\nhello").is_empty());
+        assert!(extract_attachments(b"").is_empty());
+    }
+
+    #[test]
+    fn truncated_multipart_still_keeps_the_dangling_part() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"t\"\r\n\
+            \r\n\
+            --t\r\n\
+            Content-Type: application/pdf; name=\"dangling.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            JVBERi0=\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].filename, "dangling.pdf");
+        assert_eq!(attachments[0].bytes, b"%PDF-".to_vec());
+    }
+
+    #[test]
+    fn explicit_text_attachment_and_inline_cid_image_are_attachments() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"c\"\r\n\
+            \r\n\
+            --c\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            body\r\n\
+            --c\r\n\
+            Content-Type: text/plain; name=\"notas.txt\"\r\n\
+            Content-Disposition: attachment; filename=\"notas.txt\"\r\n\
+            \r\n\
+            adjunto\r\n\
+            --c\r\n\
+            Content-Type: text/html\r\n\
+            \r\n\
+            <p>body</p>\r\n\
+            --c\r\n\
+            Content-Type: image/png; name=\"pixel.png\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            Content-Disposition: inline\r\n\
+            Content-ID: <pixel@example.net>\r\n\
+            \r\n\
+            iVBORw==\r\n\
+            --c--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|part| (part.filename.as_str(), part.content_type.as_str()))
+                .collect::<Vec<_>>(),
+            vec![("notas.txt", "text/plain"), ("pixel.png", "image/png")],
+            "body text is not an attachment; an explicit text attachment is"
+        );
+        assert_eq!(attachments[0].bytes, b"adjunto".to_vec());
+        assert_eq!(attachments[1].bytes, b"\x89PNG".to_vec());
+    }
+
+    #[test]
+    fn message_rfc822_part_is_one_attachment_with_the_embedded_message() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"f\"\r\n\
+            \r\n\
+            --f\r\n\
+            Content-Type: message/rfc822\r\n\
+            Content-Disposition: attachment; filename=\"reenviado.eml\"\r\n\
+            \r\n\
+            Subject: inner\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            forwarded words\r\n\
+            --f\r\n\
+            Content-Type: application/pdf; name=\"dt.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            JVBERi0=\r\n\
+            --f--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(attachments.len(), 2);
+        assert_eq!(attachments[0].ordinal, 0);
+        assert_eq!(attachments[0].filename, "reenviado.eml");
+        assert_eq!(attachments[0].content_type, "message/rfc822");
+        assert_eq!(
+            attachments[0].bytes,
+            b"Subject: inner\r\nContent-Type: text/plain\r\n\r\nforwarded words".to_vec(),
+            "the embedded message is the attachment, not a container to split"
+        );
+        assert_eq!(attachments[1].filename, "dt.pdf");
+    }
+
+    #[test]
+    fn multipart_encrypted_yields_no_bogus_attachments() {
+        let document = b"Content-Type: multipart/encrypted; protocol=\"application/pgp-encrypted\"; boundary=\"pgp\"\r\n\
+            \r\n\
+            --pgp\r\n\
+            Content-Type: application/pgp-encrypted\r\n\
+            \r\n\
+            Version: 1\r\n\
+            --pgp\r\n\
+            Content-Type: application/octet-stream; name=\"encrypted.asc\"\r\n\
+            Content-Disposition: inline; filename=\"encrypted.asc\"\r\n\
+            \r\n\
+            -----BEGIN PGP MESSAGE-----\r\n\
+            hQEMA\r\n\
+            -----END PGP MESSAGE-----\r\n\
+            --pgp--\r\n";
+        assert!(
+            extract_attachments(document).is_empty(),
+            "PGP/MIME armor is not a user attachment"
+        );
+    }
+
+    #[test]
+    fn multipart_signed_signature_part_is_not_an_attachment() {
+        let document = b"Content-Type: multipart/signed; protocol=\"application/pgp-signature\"; boundary=\"s\"\r\n\
+            \r\n\
+            --s\r\n\
+            Content-Type: application/pdf; name=\"real.pdf\"\r\n\
+            Content-Disposition: attachment; filename=\"real.pdf\"\r\n\
+            \r\n\
+            pdf\r\n\
+            --s\r\n\
+            Content-Type: application/pgp-signature; name=\"signature.asc\"\r\n\
+            \r\n\
+            -----BEGIN PGP SIGNATURE-----\r\n\
+            sig\r\n\
+            -----END PGP SIGNATURE-----\r\n\
+            --s--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(attachments.len(), 1);
+        assert_eq!(attachments[0].filename, "real.pdf");
+    }
+
+    #[test]
+    fn parts_without_a_name_get_a_deterministic_fallback_filename() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"u\"\r\n\
+            \r\n\
+            --u\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            AAEC\r\n\
+            --u\r\n\
+            Content-Type: image/png\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            iVBORw==\r\n\
+            --u--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|part| part.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec!["part-0.bin", "part-1.png"]
+        );
+    }
+
+    #[test]
+    fn filename_path_components_are_stripped() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"p\"\r\n\
+            \r\n\
+            --p\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"../../etc/passwd\"\r\n\
+            \r\n\
+            one\r\n\
+            --p\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"..\\..\\evil.exe\"\r\n\
+            \r\n\
+            two\r\n\
+            --p--\r\n";
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments
+                .iter()
+                .map(|part| part.filename.as_str())
+                .collect::<Vec<_>>(),
+            vec!["passwd", "evil.exe"]
+        );
     }
 }

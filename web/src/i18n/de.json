@@ -96,6 +96,8 @@
     "attachmentConfirmDownload": "Download von {{filename}} bestätigen",
     "attachmentProgress": "Wird heruntergeladen — {{percent}} %",
     "attachmentProgressSize": "Wird heruntergeladen — {{size}}",
+    "attachmentsSkipped_one": "{{count}} Anhang wurde nicht gespeichert: Die Nachricht überschreitet das Anhangslimit.",
+    "attachmentsSkipped_other": "{{count}} Anhänge wurden nicht gespeichert: Die Nachricht überschreitet das Anhangslimit.",
     "authTitle": "Authentifizierung",
     "spf": "SPF",
     "dkim": "DKIM",

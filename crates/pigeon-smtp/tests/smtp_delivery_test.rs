@@ -14,7 +14,7 @@ use pigeon_smtp::{
     DeliveryConfig, OutboundSmtpClient, QueueWorker, Result as SmtpResult, WorkerConfig,
 };
 use store::Storage;
-use support::{FakeMx, FakeMxScript, TestEnv};
+use support::{base64_body, FakeMx, FakeMxScript, TestEnv};
 
 /// A resolver that always answers with the same records, so no test needs DNS.
 struct FixedMxSource {
@@ -957,6 +957,90 @@ async fn mixed_recipients_store_the_local_copy_and_mail_the_remote_one() {
     assert_eq!(rows[0].subject, "mixed delivery");
     let body = env.open_body(bob, rows[0].id);
     assert!(body.contains("one local, one remote"), "{body}");
+}
+
+/// A multipart document with one base64 file part, for the worker's local path.
+fn mime_with_attachment(payload: &[u8]) -> String {
+    format!(
+        "From: Dana <dana@pigeonmail.dev>\r\n\
+         To: bob@localrelay.dev, ghost@localrelay.dev\r\n\
+         Subject: attachment, delivered locally\r\n\
+         Date: Fri, 06 Nov 2026 00:00:00 +0000\r\n\
+         Message-ID: <local-att-1@pigeonmail.dev>\r\n\
+         MIME-Version: 1.0\r\n\
+         Content-Type: multipart/mixed; boundary=\"rel\"\r\n\
+         \r\n\
+         --rel\r\n\
+         Content-Type: text/plain; charset=utf-8\r\n\
+         \r\n\
+         see attached\r\n\
+         --rel\r\n\
+         Content-Type: application/pdf; name=\"invoice.pdf\"\r\n\
+         Content-Transfer-Encoding: base64\r\n\
+         Content-Disposition: attachment; filename=\"invoice.pdf\"\r\n\
+         \r\n\
+         {}\r\n\
+         --rel--\r\n",
+        base64_body(payload)
+    )
+}
+
+/// Gitea #150: a retried local delivery replays the already-written group (the
+/// documented issue #9 shape: a domain holding a hosted recipient **and** a
+/// remote one). The replay must not write the message or its attachments twice.
+#[tokio::test]
+async fn a_replayed_local_delivery_does_not_duplicate_attachments() {
+    let env = TestEnv::new();
+    let dana = env.account("dana@pigeonmail.dev");
+    let bob = env.account("bob@localrelay.dev");
+    let payload: Vec<u8> = (0..=255u8).cycle().take(512).collect();
+    // One domain, two resolutions: `bob` is hosted here (a sealed copy is owed),
+    // `ghost` is not (it goes to the MX flow). The mixed domain is never locally
+    // terminal, so the retry re-runs the copy and must replay it in place.
+    let (message_id, _public_id) = env.queue_outbound_mime(
+        dana,
+        "dana@pigeonmail.dev",
+        &["bob@localrelay.dev", "ghost@localrelay.dev"],
+        "attachment, delivered locally",
+        &mime_with_attachment(&payload),
+    );
+    // The remote sibling defers once, which is what buys the second attempt.
+    let fake = FakeMx::start_deferring(1, false).await;
+    let worker = worker(
+        &env,
+        client_for(&fake, StartTlsMode::Opportunistic),
+        "local-att-replay",
+    );
+
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+    let rows = env.store.list_messages(bob, 10, 0).expect("listing");
+    assert_eq!(rows.len(), 1, "the local copy exists: {rows:?}");
+    let stored_id = rows[0].id;
+    let attachments = env.attachments(stored_id);
+    assert_eq!(attachments.len(), 1, "one attachment row: {attachments:?}");
+    let attachment_id = attachments[0].attachment_id;
+    let sealed = env.attachment_row(stored_id, attachment_id).sealed_content;
+    assert_eq!(env.open_attachment(bob, stored_id, attachment_id), payload);
+
+    env.make_queue_due(message_id);
+    assert_eq!(worker.drain(10).await.expect("drain"), 1);
+
+    let rows = env.store.list_messages(bob, 10, 0).expect("listing");
+    assert_eq!(rows.len(), 1, "the replay wrote no second copy: {rows:?}");
+    assert_eq!(rows[0].id, stored_id, "the same row replayed");
+    let attachments = env.attachments(stored_id);
+    assert_eq!(
+        attachments.len(),
+        1,
+        "no duplicate rows for a replayed group: {attachments:?}"
+    );
+    assert_eq!(attachments[0].attachment_id, attachment_id);
+    assert_eq!(
+        env.attachment_row(stored_id, attachment_id).sealed_content,
+        sealed,
+        "the replayed copy keeps its original sealed blob"
+    );
+    assert_eq!(env.attachment_scan_flags(stored_id), (1, 0));
 }
 
 /// Issue #106: a relay that demands `AUTH` answers `530` to `MAIL FROM`. This

@@ -103,11 +103,11 @@ roles, one account per organization, catch-all targets inside the routed domain)
 and writes the same audit log (`mcp:agent`). Scopes are the HTTP scopes; MCP adds
 no privilege the API does not have.
 
-### The 35 tools
+### The 36 tools
 
 | Group | Tools | What an agent does with them |
 |---|---|---|
-| **Messaging** | `send_email`, `list_messages`, `get_message`, `export_message`, `export_folder`, `create_template`, `manage_webhooks` | send mail, page the inbox, read one message, back one message up as EML, back a whole folder up as mbox, reuse a template, register webhooks |
+| **Messaging** | `send_email`, `list_messages`, `get_message`, `download_attachment`, `export_message`, `export_folder`, `create_template`, `manage_webhooks` | send mail, page the inbox, read one message with its attachment list, download an attachment as base64, back one message up as EML, back a whole folder up as mbox, reuse a template, register webhooks |
 | **Organizations** | `org_create`, `org_members`, `org_invite`, `org_create_member` | stand up a team, list its mailboxes and roles, invite an existing account, create a member with a one-time bootstrap token |
 | **Catch-all** | `catchall_set`, `catchall_list`, `catchall_delete`, `catchall_pause`, `catchall_resume` | route unknown local parts of a domain into every assigned mailbox (or discard them), and pause/resume the agent's own copy |
 | **Sender aliases** | `alias_list`, `alias_create`, `alias_assign`, `alias_delete` | claim a shared address on a served domain, share it with mailboxes, remove it |
@@ -181,7 +181,7 @@ Full guide: [docs/AGENTS.md](docs/AGENTS.md).
 | **Hermes** | [`config/hermes/mcp.yaml`](config/hermes/mcp.yaml) | copy to the Hermes config dir as `mcp.yaml` |
 | **Any MCP client** | [`config/generic/mcp-stdio.json`](config/generic/mcp-stdio.json) | stdio descriptor: `pigeon mcp` + `PIGEON_DB_PATH`, `PIGEON_MASTER_KEY_FILE` |
 | **Docker (remote host)** | [`config/docker/mcp-docker.json`](config/docker/mcp-docker.json) | stdio through `docker exec -i <container> pigeon mcp` — no key leaves the host |
-| **Remote over HTTPS** | [`config/remote/`](config/remote/) | `PIGEON_URL` + `PIGEON_API_KEY` (`pk_…`); REST equivalents of all 35 tools in [`api-examples.md`](config/remote/api-examples.md) |
+| **Remote over HTTPS** | [`config/remote/`](config/remote/) | `PIGEON_URL` + `PIGEON_API_KEY` (`pk_…`); REST equivalents of all 36 tools in [`api-examples.md`](config/remote/api-examples.md) |
 
 ```bash
 # copy a platform config and print its placement steps

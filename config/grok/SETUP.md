@@ -36,7 +36,7 @@ different host than Pigeon, skip the filesystem path and use
 
 ```bash
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
-  | pigeon mcp | grep -o '"name"' | wc -l     # expect 25
+  | pigeon mcp | grep -o '"name":"' | wc -l     # expect 36
 ```
 
 Then in Grok CLI, `/mcp` (or `grok mcp list`, depending on version) shows

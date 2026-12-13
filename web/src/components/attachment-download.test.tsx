@@ -175,6 +175,292 @@ describe('attachment download (Gitea #27)', () => {
 });
 
 /**
+ * Gitea #150 S7 — the received-message case.
+ *
+ * The owner's report was an inbound email (a tax document, "Documento
+ * Tributario Electrónico") whose attachment offered no way to save it. Received
+ * parts now reach this same reader, so the fixture uses what a received message
+ * really carries instead of the synthetic `msg-1`/`att_1` shapes the older
+ * cases kept: the `msg_` id the listing hands back (derived from the row id,
+ * `ids::derived`) and the `atc_` id of a stored part.
+ */
+const INBOUND_MESSAGE_ID = 'msg_0000002a';
+const INBOUND_DTE: AttachmentFixture = {
+  id: 'atc_0000002b',
+  filename: 'DTE-2026-0001.pdf',
+  size: 18_432,
+};
+
+/**
+ * A received message's detail payload. `direction` is the label the agent view
+ * gives received mail (`pigeon-mcp`'s `get_message`); the webmail detail payload
+ * does not carry it and the reader ignores it — it is recorded here because this
+ * fixture stands for received mail, which is the case S7 is about.
+ *
+ * `skippedParts` is the server's scan marker: parts the inbound size policy
+ * dropped, which the reader must surface instead of leaving a silently missing
+ * attachment (S4).
+ */
+function inboundMessage(
+  attachments: AttachmentFixture[] = [INBOUND_DTE],
+  skippedParts = 0,
+): MessageDetail {
+  return {
+    ...messageWithAttachments(attachments, INBOUND_MESSAGE_ID),
+    subject: 'Documento Tributario Electrónico',
+    direction: 'inbound',
+    delivered_for: 'facturas@example.com',
+    skipped_parts: skippedParts,
+  } as unknown as MessageDetail;
+}
+
+describe('inbound attachment download (Gitea #150 S7)', () => {
+  let downloads: string[];
+
+  beforeEach(() => {
+    downloads = [];
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:att') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  it('lists a received part with its stored metadata and downloads it by name', async () => {
+    const bytes = new Blob(['%PDF-1.7'], { type: 'application/pdf' });
+    const fetchMock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: '',
+      headers: new Headers({ 'Content-Type': 'application/pdf' }),
+      blob: async () => bytes,
+    }) as unknown as Response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(reader(inboundMessage(), 'pk_test_key'));
+
+    // A received part is a real row carrying the filename and size the server
+    // stored — before #150 an inbound message had no rows at all, so there was
+    // nothing to click.
+    const row = screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' });
+    expect(row).toHaveTextContent('DTE-2026-0001.pdf');
+    expect(row).toHaveTextContent('18 kB');
+
+    await userEvent.click(row);
+
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    const [url, init] = fetchMock.mock.calls[0] as unknown as [string, RequestInit];
+    // The ids are the received message's own (`msg_`/`atc_`), and the download
+    // asks for plaintext: the route defaults to the sealed envelope, so a
+    // webmail download without the flag saves the ciphertext.
+    expect(url).toBe(`/v1/messages/${INBOUND_MESSAGE_ID}/attachments/${INBOUND_DTE.id}?sealed=false`);
+    expect((init.headers as Record<string, string>)['Authorization']).toBe('Bearer pk_test_key');
+
+    await waitFor(() => expect(downloads).toEqual(['DTE-2026-0001.pdf']));
+    expect(URL.createObjectURL).toHaveBeenCalledWith(bytes);
+  });
+
+  it('reports a 404 for a part the server has not extracted yet instead of failing silently', async () => {
+    // A historical inbound message answers 404 on the download route until a
+    // `decrypt`-authorized message read has extracted its parts (Gitea #150
+    // S10). The row is already rendered, so the failure has to be visible.
+    const fetchMock = vi.fn(async () => ({
+      ok: false,
+      status: 404,
+      statusText: 'Not Found',
+      headers: new Headers(),
+      blob: async () => new Blob([]),
+    }) as unknown as Response);
+    vi.stubGlobal('fetch', fetchMock);
+
+    render(reader(inboundMessage(), 'pk_test_key'));
+    await userEvent.click(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' }));
+
+    expect(await screen.findByRole('alert')).toHaveTextContent(/could not be downloaded/i);
+    expect(downloads).toEqual([]);
+    // The row comes back so the user can retry after the message was read.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' })).not.toBeDisabled(),
+    );
+  });
+
+  it('streams progress and cancels an inbound transfer from the named control', async () => {
+    const stream = streamingBody();
+    let signal: AbortSignal | undefined;
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async (_url: string, init: RequestInit) => {
+        signal = init.signal ?? undefined;
+        // A real fetch rejects the pending read when the signal aborts.
+        signal?.addEventListener('abort', () => {
+          stream.fail(new DOMException('The operation was aborted.', 'AbortError'));
+        });
+        return {
+          ok: true,
+          status: 200,
+          statusText: '',
+          headers: new Headers({ 'Content-Length': '200' }),
+          body: stream.body,
+        } as unknown as Response;
+      }),
+    );
+
+    render(reader(inboundMessage(), 'pk_test_key'));
+    const region = screen.getByRole('status');
+    await userEvent.click(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' }));
+
+    await act(async () => {
+      stream.push(new Uint8Array(100));
+    });
+    expect(region).toHaveTextContent('Downloading — 50%');
+
+    // Cancel is named by the received filename, not a bare "Cancel".
+    await userEvent.click(
+      await screen.findByRole('button', { name: 'Cancel download of DTE-2026-0001.pdf' }),
+    );
+
+    expect(signal?.aborted).toBe(true);
+    // A cancelled transfer is not a failure: no error, row offered again, and
+    // the persistent status region is empty again.
+    await waitFor(() =>
+      expect(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' })).not.toBeDisabled(),
+    );
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(downloads).toEqual([]);
+    expect(region.textContent).toBe('');
+  });
+});
+
+/**
+ * Gitea #150 S4 — what the reader does with the size policy's dropped parts.
+ *
+ * The server stores the message and skips an oversized part, counting it in
+ * `skipped_parts`. Without a notice the user sees an email that quietly lost an
+ * attachment (the owner's report), so the count is rendered as a plain note in
+ * the attachments section — a dropped part is not a failed download, so it must
+ * not borrow the error note's `role="alert"` or the progress live region.
+ */
+describe('skipped inbound parts notice (Gitea #150 S4)', () => {
+  let downloads: string[];
+
+  beforeEach(() => {
+    downloads = [];
+    Object.defineProperty(URL, 'createObjectURL', { configurable: true, value: vi.fn(() => 'blob:att') });
+    Object.defineProperty(URL, 'revokeObjectURL', { configurable: true, value: vi.fn() });
+    vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(function (this: HTMLAnchorElement) {
+      downloads.push(this.download);
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+    vi.unstubAllGlobals();
+  });
+
+  function blobFetch(bytes: Blob): ReturnType<typeof vi.fn> {
+    const mock = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      statusText: '',
+      headers: new Headers({ 'Content-Type': 'application/pdf' }),
+      blob: async () => bytes,
+    }) as unknown as Response);
+    vi.stubGlobal('fetch', mock);
+    return mock;
+  }
+
+  it('says parts were dropped and still downloads the ones that arrived', async () => {
+    const bytes = new Blob(['%PDF-1.7'], { type: 'application/pdf' });
+    const fetchMock = blobFetch(bytes);
+
+    render(reader(inboundMessage([INBOUND_DTE], 2), 'pk_test_key'));
+
+    // The note carries the count the server recorded, in the attachments
+    // section the user is already looking at.
+    expect(
+      screen.getByText('2 attachments were not saved: the message exceeds the attachment limit.'),
+    ).toBeInTheDocument();
+    // Dropped parts are not an error: no alert role, no live region of its own
+    // (the only `status` region is the download progress one).
+    expect(screen.queryByRole('alert')).not.toBeInTheDocument();
+    expect(screen.getAllByRole('status')).toHaveLength(1);
+
+    // The part that did arrive is unaffected: still a row, still downloadable.
+    await userEvent.click(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' }));
+    await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
+    await waitFor(() => expect(downloads).toEqual(['DTE-2026-0001.pdf']));
+  });
+
+  it('opens the attachments section when every part was skipped', () => {
+    blobFetch(new Blob(['%PDF-1.7'], { type: 'application/pdf' }));
+
+    // Nothing survived the caps, so there are no rows to render. The notice is
+    // the only signal that the message lost an attachment, and it has to appear
+    // without a list to hang off.
+    render(reader(inboundMessage([], 2), 'pk_test_key'));
+
+    expect(
+      screen.getByText('2 attachments were not saved: the message exceeds the attachment limit.'),
+    ).toBeInTheDocument();
+    expect(screen.queryAllByRole('button', { name: /^Download / })).toHaveLength(0);
+  });
+
+  it('uses the singular copy for exactly one dropped part', () => {
+    blobFetch(new Blob(['%PDF-1.7'], { type: 'application/pdf' }));
+
+    render(reader(inboundMessage([INBOUND_DTE], 1), 'pk_test_key'));
+
+    // Pins the `_one` bundle entry: a count-only note would read "1 attachments".
+    expect(
+      screen.getByText('1 attachment was not saved: the message exceeds the attachment limit.'),
+    ).toBeInTheDocument();
+  });
+
+  it('stays silent when nothing was skipped', () => {
+    blobFetch(new Blob(['%PDF-1.7'], { type: 'application/pdf' }));
+
+    // `0` is the honest answer for a message whose scan dropped nothing — and
+    // for one whose scan has not run yet, so both must stay quiet. The pin is
+    // on the wording shared by the singular and plural forms: a notice rendered
+    // unconditionally would print "0 attachments were not saved".
+    const { rerender } = render(reader(inboundMessage([INBOUND_DTE], 0), 'pk_test_key'));
+    expect(screen.queryByText(/not saved/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' })).toBeInTheDocument();
+
+    // A payload written before the field existed omits it entirely.
+    const { skipped_parts: _neverScanned, ...legacy } = inboundMessage();
+    rerender(reader(legacy as MessageDetail, 'pk_test_key'));
+    expect(screen.queryByText(/not saved/)).not.toBeInTheDocument();
+    expect(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' })).toBeInTheDocument();
+  });
+
+  it('carries the notice in all five locales, with a real plural in each', () => {
+    // The reader is translated in five languages and the bundles keep exact key
+    // parity: a count-only notice that lost its plural (or its `{{count}}`)
+    // would ship as "N attachments" in one language only, which nobody reads.
+    const bundles = [
+      ['en', confirmEn],
+      ['es', confirmEs],
+      ['pt', confirmPt],
+      ['fr', confirmFr],
+      ['de', confirmDe],
+    ] as const;
+    for (const [locale, bundle] of bundles) {
+      const one = bundle.mail.attachmentsSkipped_one;
+      const other = bundle.mail.attachmentsSkipped_other;
+      expect(one, `${locale}: singular copy missing the count`).toContain('{{count}}');
+      expect(other, `${locale}: plural copy missing the count`).toContain('{{count}}');
+      expect(one, `${locale}: the plural form is never reached`).not.toBe(other);
+    }
+  });
+});
+
+/**
  * Gitea #30: the download was one opaque `await fetchAttachment(...)` behind a
  * disabled row — no progress, no cancel, and a 200 MB attachment showed an
  * apparently frozen control until the timeout. These pins cover the size gate,

@@ -52,7 +52,7 @@ use pigeon_core::{Direction, EmailAddress};
 use store::{NewMessage, Storage};
 
 use crate::auth::ApiKeyContext;
-use crate::db::{EmailRow, NewEmail, SendReservation};
+use crate::db::{EmailRow, NewEmail, SendReservation, DEFAULT_ATTACHMENT_CONTENT_TYPE};
 use crate::handlers::suppressions::suppressed_recipients;
 use crate::handlers::{
     blocking, bool_param, enum_param, int_param, opt_param, Params, ProblemJson,
@@ -610,16 +610,30 @@ pub(crate) fn accept(
                 ordinal,
                 attachment,
             )?;
+            // The sealed blob holds bytes, not headers, so the part's media type
+            // is recorded with the row (Gitea #150 S5). Outbound parts are all
+            // rendered as `application/octet-stream` by `mime::attachment_part`,
+            // and the row says exactly that instead of leaving a reader to guess.
             state
                 .db
                 .insert_attachment(
                     message_id,
+                    ordinal as i64,
                     &attachment.filename,
                     attachment.bytes.len() as i64,
+                    DEFAULT_ATTACHMENT_CONTENT_TYPE,
                     &sealed,
                 )
                 .map_err(Problem::from)?;
         }
+
+        // Every part this message has is written above, so its attachment scan is
+        // complete: record that, or a reader cannot tell "nothing to extract"
+        // from "the lazy extraction has not run yet" (Gitea #150).
+        state
+            .db
+            .mark_attachments_extracted(message_id)
+            .map_err(Problem::from)?;
 
         // The sandbox boundary (`docs/API.md` "Sandbox"): a sandbox key accepts,
         // stores and renders, but **never delivers**. The queue row is the only

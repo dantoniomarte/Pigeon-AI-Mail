@@ -96,6 +96,8 @@
     "attachmentConfirmDownload": "Confirmar o download de {{filename}}",
     "attachmentProgress": "Baixando — {{percent}}%",
     "attachmentProgressSize": "Baixando — {{size}}",
+    "attachmentsSkipped_one": "{{count}} anexo não foi guardado: a mensagem excede o limite de anexos.",
+    "attachmentsSkipped_other": "{{count}} anexos não foram guardados: a mensagem excede o limite de anexos.",
     "authTitle": "Autenticação",
     "spf": "SPF",
     "dkim": "DKIM",

@@ -46,7 +46,7 @@ Claude Desktop gives no terminal output, so test the server first:
 printf '%s\n' '{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}' \
   | PIGEON_DB_PATH=/var/lib/pigeon/pigeon.db \
     PIGEON_MASTER_KEY_FILE=/etc/pigeon/master.key pigeon mcp \
-  | grep -o '"name"' | wc -l          # expect 25
+  | grep -o '"name":"' | wc -l          # expect 36
 ```
 
 Then in Claude Desktop the tools appear under the **pigeon-mail** connector in
