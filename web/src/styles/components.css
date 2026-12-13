@@ -1152,6 +1152,91 @@ body {
   font-size: 12.5px;
 }
 
+/* Overflow menu (Gitea #188). The bar stopped carrying every action: the rare
+   and destructive ones (read state, spam, trash, permanent delete) live behind
+   one disclosure control, so the header keeps its room and the date keeps its
+   slot. The menu is anchored to the trigger, never to the bar, so it stays
+   inside the reader on every viewport. */
+.reader__menu-wrap {
+  position: relative;
+  display: flex;
+}
+
+.reader__menu-trigger[aria-expanded='true'] {
+  border-color: var(--border-strong);
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.reader__menu {
+  position: absolute;
+  top: calc(100% + 6px);
+  right: 0;
+  z-index: 30;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 208px;
+  max-width: min(280px, calc(100vw - 24px));
+  padding: 5px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-card);
+  background: var(--surface);
+  box-shadow: var(--shadow-md);
+}
+
+.reader__menu-item {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text-soft);
+  font: inherit;
+  font-size: 12.5px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.reader__menu-item:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.reader__menu-item:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: -2px;
+}
+
+/* Permanent delete keeps its danger ink everywhere, not only on phones (the
+   menu is the only place it appears now). */
+.reader__menu-item--danger {
+  color: var(--bad);
+}
+
+.reader__menu-item--danger:hover {
+  color: var(--bad);
+  background: var(--bad-soft);
+}
+
+/* Armed second step (sent reader permanent delete): the item says "Confirm"
+   and reads as the dangerous action it now is. */
+.reader__menu-item.is-armed {
+  background: var(--bad-soft);
+  color: var(--bad);
+  font-weight: 700;
+}
+
+.reader__menu-sep {
+  height: 1px;
+  margin: 3px 4px;
+  background: var(--border);
+}
+
 /* Older / newer: the reader walks the list it was opened from. */
 .reader__nav {
   display: flex;
@@ -1207,6 +1292,9 @@ body {
   display: flex;
   flex-direction: column;
   gap: 2px;
+  /* The sender block is the only part that may shrink: it truncates, the date
+     must not. */
+  flex: 1 1 auto;
   min-width: 0;
 }
 
@@ -1240,6 +1328,13 @@ body {
   font-variant-numeric: tabular-nums;
   text-align: right;
   white-space: nowrap;
+  /* A guaranteed slot at every viewport (Gitea #188): the date never shrinks,
+     never clips and never ellipsizes. It was `margin-left:auto` inside a
+     shrinkable flex row, so a long sender address squeezed it to "Jan…". */
+  flex: 0 0 auto;
+  max-width: none;
+  overflow: visible;
+  text-overflow: clip;
 }
 
 .verdicts {
@@ -1474,6 +1569,8 @@ body {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-2);
+  /* The preview panel (Gitea #188) is a full-width row of its own. */
+  flex-wrap: wrap;
 }
 
 /* The whole row downloads the file (Gitea #27): a real button, so it is a tab
@@ -1581,6 +1678,117 @@ body {
 
 .reader__attachments {
   margin-top: 8px;
+}
+
+/* Inline attachment preview (Gitea #188). The panel is a full-width row inside
+   the attachment <li>: the toggle sits in the row, the preview breaks below it,
+   so a tall preview never pushes the next attachment out of the list. */
+.attachment-preview__actions {
+  display: flex;
+  align-items: center;
+  margin-left: auto;
+}
+
+.attachment-preview {
+  flex: 1 1 100%;
+  min-width: 0;
+  margin-top: 4px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-btn);
+  background: var(--surface);
+  overflow: hidden;
+}
+
+.attachment-preview__note {
+  margin: 0;
+  padding: 12px 14px;
+  color: var(--muted);
+  font-size: 11.5px;
+  line-height: 1.6;
+}
+
+/* Text-ish previews scroll inside the panel instead of stretching the reader. */
+.attachment-preview__text {
+  max-height: 420px;
+  margin: 0;
+  padding: 12px 14px;
+  overflow: auto;
+  color: var(--text-soft);
+  font-family: var(--font-mono);
+  font-size: 12px;
+  line-height: 1.55;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.attachment-preview__table-wrap {
+  max-height: 420px;
+  overflow: auto;
+}
+
+.attachment-preview__table {
+  border-collapse: collapse;
+  width: 100%;
+  font-size: 12px;
+}
+
+.attachment-preview__table th,
+.attachment-preview__table td {
+  padding: 5px 9px;
+  border-bottom: 1px solid var(--border);
+  text-align: left;
+  white-space: nowrap;
+}
+
+.attachment-preview__table th {
+  position: sticky;
+  top: 0;
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 650;
+}
+
+.attachment-preview__table td {
+  color: var(--text-soft);
+}
+
+.attachment-preview__image {
+  display: block;
+  max-width: 100%;
+  max-height: 420px;
+  margin: 0 auto;
+  object-fit: contain;
+  background: var(--surface-2);
+}
+
+/* Library-rendered HTML (docx, markdown): a frame with NO sandbox token and a
+   `default-src 'none'` document, so the panel can never reach the app or the
+   network from the attachment. */
+.attachment-preview__frame {
+  display: block;
+  width: 100%;
+  height: 420px;
+  border: 0;
+  background: var(--surface);
+}
+
+.attachment-preview__pdf {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  align-items: center;
+  max-height: 480px;
+  padding: 10px;
+  overflow: auto;
+  background: var(--surface-2);
+}
+
+.attachment-preview__page {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  background: #ffffff;
+  box-shadow: var(--shadow-sm);
 }
 
 .reader__actions {

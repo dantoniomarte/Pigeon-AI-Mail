@@ -265,16 +265,30 @@
   }
 
 
+  /* The date gets its own line instead of being ellipsized (Gitea #188): the
+     sender block takes the first row and the date drops below it, full width,
+     still a single unclipped line. */
   .reader__identity {
+    flex-wrap: wrap;
     align-items: flex-start;
   }
 
   .reader__date {
-    font-size: 10.5px;
-    max-width: 40%;
+    flex: 1 1 100%;
+    margin-left: 0;
+    text-align: left;
+    font-size: 11px;
+    max-width: none;
+    overflow: visible;
+    text-overflow: clip;
     white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  }
+
+  /* The overflow menu keeps its labels at this width — the bar hides the
+     trigger's span, but a menu item is read, not guessed. */
+  .reader__menu-item {
+    padding: 10px;
+    font-size: 13px;
   }
 
   /* First paint shows the message, not chrome: the top quiet action pair

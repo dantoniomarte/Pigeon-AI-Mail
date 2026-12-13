@@ -2311,6 +2311,211 @@ export function downloadBlob(blob: Blob, filename: string): void {
   window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
+/* Attachment previews (Gitea #188) ---------------------------------- */
+
+/**
+ * Largest attachment the reader renders inline.
+ *
+ * A preview is a convenience, and every supported format needs its bytes in
+ * memory (pdfjs parses the document, mammoth unzips it, markdown-it walks the
+ * text) before anything is painted. Above this the row stays download-only: a
+ * 25 MB preview would block the reader for seconds to show something the user
+ * can open in the app that owns the format.
+ */
+export const PREVIEW_MAX_BYTES = 20 * 1024 * 1024;
+
+/** Longest text a preview renders (JSON/CSV/log dumps are machine output). */
+export const PREVIEW_TEXT_MAX_CHARS = 512 * 1024;
+
+/** PDF pages a preview renders; the rest stay unrendered behind a note. */
+export const PREVIEW_PAGE_CAP = 20;
+
+/**
+ * What a preview can render, derived from the stored filename.
+ *
+ * `null` (nothing here matches) is the download-only answer.
+ */
+export type PreviewKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'csv' | 'image';
+
+/**
+ * Extension → kind, and nothing else.
+ *
+ * The message payload carries no MIME type for attachments (`AttachmentMeta`
+ * is id/filename/size), so dispatch is by extension. That is a choice about
+ * RENDERING, never about trust: every renderer below treats the bytes as
+ * hostile input, so a `.pdf` that is really HTML fails to parse instead of
+ * executing. `ppt`/`pptx` are deliberately absent — no vetted renderer means
+ * download only.
+ */
+const PREVIEW_EXTENSIONS: Record<PreviewKind, readonly string[]> = {
+  pdf: ['pdf'],
+  docx: ['docx'],
+  markdown: ['md', 'markdown'],
+  text: ['txt', 'log', 'json'],
+  csv: ['csv', 'tsv'],
+  image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'],
+};
+
+/** Lowercase extension of a stored filename, without the dot ('' for none). */
+export function attachmentExtension(filename: string): string {
+  const dot = filename.lastIndexOf('.');
+  return dot < 0 || dot === filename.length - 1 ? '' : filename.slice(dot + 1).toLowerCase();
+}
+
+/** Which renderer (if any) the reader may use for this filename. */
+export function previewKindFor(filename: string): PreviewKind | null {
+  const extension = attachmentExtension(filename);
+  if (extension.length === 0) {
+    return null;
+  }
+  for (const kind of Object.keys(PREVIEW_EXTENSIONS) as PreviewKind[]) {
+    if (PREVIEW_EXTENSIONS[kind].includes(extension)) {
+      return kind;
+    }
+  }
+  return null;
+}
+
+/** Whether the reader offers a "View" toggle for this attachment at all. */
+export function canPreviewAttachment(attachment: { filename: string; size: number }): boolean {
+  return previewKindFor(attachment.filename) !== null && attachment.size <= PREVIEW_MAX_BYTES;
+}
+
+/**
+ * Content-Security-Policy of a rendered preview document.
+ *
+ * `default-src 'none'` is the whole point: a preview renders local bytes and
+ * may reference nothing — no remote image, no font, no stylesheet, no frame.
+ * `style-src 'unsafe-inline'` covers the base sheet `buildPreviewFrame` embeds
+ * (the webmail policy already allows it); everything the attachment itself
+ * contributes is sanitized before it gets here.
+ */
+export const PREVIEW_FRAME_CSP =
+  "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'";
+
+/**
+ * Build the sandboxed document a library-rendered preview (docx, markdown)
+ * displays.
+ *
+ * The `bodyHtml` argument must already be sanitized (DOMPurify with the strict
+ * allowlist lives in `AttachmentPreview.tsx`): this function only wraps it in
+ * the policy and the base sheet. The document carries no script of its own, so
+ * the frame is inert even before the sandbox attribute applies.
+ */
+export function buildPreviewFrame(bodyHtml: string, scheme: 'light' | 'dark' = 'light'): string {
+  const ink = scheme === 'dark' ? 'color:#e8eaf1' : 'color:#24292f';
+  const canvas = scheme === 'dark' ? 'background:#171a23' : 'background:#ffffff';
+  const rule = scheme === 'dark' ? '#646e8c' : '#e5e7eb';
+  const link = scheme === 'dark' ? '#ff9575' : '#cf4f2c';
+  const base = [
+    `html{${canvas};${ink}}`,
+    'body{margin:0;padding:14px 16px;font-family:system-ui,sans-serif;font-size:13.5px;line-height:1.6;overflow-wrap:anywhere}',
+    `a{color:${link}}`,
+    'img{max-width:100%;height:auto}',
+    'pre{white-space:pre-wrap;overflow-wrap:anywhere;background:transparent}',
+    'code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12.5px}',
+    `table{border-collapse:collapse;max-width:100%}td,th{border:1px solid ${rule};padding:4px 8px;text-align:left}`,
+    'blockquote{margin:0 0 0 2px;padding-left:12px;border-left:2px solid ' + rule + '}',
+    'h1,h2,h3,h4,h5,h6{line-height:1.25;margin:16px 0 8px}',
+    'p,ul,ol,dl{margin:0 0 10px}',
+  ].join('');
+  return [
+    '<!doctype html>',
+    '<html dir="auto">',
+    '<head>',
+    '<meta charset="utf-8">',
+    `<meta http-equiv="Content-Security-Policy" content="${PREVIEW_FRAME_CSP}">`,
+    `<style>${base}</style>`,
+    '</head>',
+    '<body>',
+    bodyHtml,
+    '</body>',
+    '</html>',
+  ].join('');
+}
+
+/**
+ * Split delimited text into rows of cells (RFC 4180 quoting).
+ *
+ * CSV is machine output: quoted cells may hold the delimiter, doubled quotes
+ * (`""`) and embedded newlines, so splitting on the delimiter per line breaks
+ * on the first real spreadsheet export. The parser is a single state machine
+ * over the characters, bounded by `maxRows` so a pathological file cannot build
+ * an unbounded table in memory. The delimiter is detected from the header line
+ * (`,`, `;` or tab) because exports from locales with a decimal comma use `;`.
+ */
+export function parseDelimitedRows(
+  text: string,
+  options: { delimiter?: string; maxRows?: number } = {},
+): string[][] {
+  const maxRows = options.maxRows ?? 500;
+  const delimiter = options.delimiter ?? detectDelimiter(text);
+  const rows: string[][] = [];
+  let row: string[] = [];
+  let cell = '';
+  let quoted = false;
+  // A UTF-8 BOM is an encoding artefact, not part of the first header name.
+  let index = text.charCodeAt(0) === 0xfeff ? 1 : 0;
+  for (; index < text.length && rows.length < maxRows; index += 1) {
+    const character = text[index];
+    if (quoted) {
+      if (character === '"') {
+        if (text[index + 1] === '"') {
+          cell += '"';
+          index += 1;
+        } else {
+          quoted = false;
+        }
+      } else {
+        cell += character;
+      }
+      continue;
+    }
+    if (character === '"' && cell.length === 0) {
+      quoted = true;
+      continue;
+    }
+    if (character === delimiter) {
+      row.push(cell);
+      cell = '';
+      continue;
+    }
+    if (character === '\r') {
+      continue;
+    }
+    if (character === '\n') {
+      row.push(cell);
+      cell = '';
+      rows.push(row);
+      row = [];
+      continue;
+    }
+    cell += character;
+  }
+  if ((cell.length > 0 || row.length > 0) && rows.length < maxRows) {
+    row.push(cell);
+    rows.push(row);
+  }
+  return rows;
+}
+
+/** The delimiter the header line uses most (`,`, `;`, tab), `,` when tied. */
+function detectDelimiter(text: string): string {
+  const header = text.slice(0, text.indexOf('\n') < 0 ? text.length : text.indexOf('\n'));
+  const counts: Array<[string, number]> = [
+    [',', header.split(',').length - 1],
+    [';', header.split(';').length - 1],
+    ['\t', header.split('\t').length - 1],
+  ];
+  let best: [string, number] = [',', 0];
+  for (const entry of counts) {
+    if (entry[1] > best[1]) {
+      best = entry;
+    }
+  }
+  return best[0];
+}
+
 /**
  * Download one message as an `.eml` backup (the original RFC822 document).
  * The export route always answers plaintext, so it requires scope `decrypt`

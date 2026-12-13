@@ -42,12 +42,21 @@ function renderMailView(
   );
 }
 
+/**
+ * The spam action lives in the reader's overflow menu (Gitea #188): it is a
+ * state-changing, rare action, so the bar keeps only Reply/Forward.
+ */
+async function openMenu(): Promise<void> {
+  await userEvent.click(screen.getByRole('button', { name: /more actions/i }));
+}
+
 describe('spam folder button (issue #134)', () => {
   it('shows "Not spam" and moves to inbox when the folder is spam', async () => {
     const onMove = vi.fn<(id: string, folder: 'inbox' | 'spam' | 'trash') => void>();
     renderMailView('spam', onMove);
 
-    const button = screen.getByRole('button', { name: /not spam/i });
+    await openMenu();
+    const button = screen.getByRole('menuitem', { name: /not spam/i });
     expect(button).toBeTruthy();
 
     await userEvent.click(button);
@@ -58,7 +67,8 @@ describe('spam folder button (issue #134)', () => {
     const onMove = vi.fn<(id: string, folder: 'inbox' | 'spam' | 'trash') => void>();
     renderMailView('inbox', onMove);
 
-    const button = screen.getByRole('button', { name: /report spam/i });
+    await openMenu();
+    const button = screen.getByRole('menuitem', { name: /report spam/i });
     expect(button).toBeTruthy();
 
     await userEvent.click(button);

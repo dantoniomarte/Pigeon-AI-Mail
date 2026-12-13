@@ -113,6 +113,17 @@ function messageFixture(partial: Partial<MessageDetail>): MessageDetail {
   };
 }
 
+/**
+ * Open the reader's overflow menu (Gitea #188).
+ *
+ * Destructive and rare actions (read state, spam, trash, permanent delete) moved
+ * behind this disclosure so the bar keeps Reply/Forward and the header keeps
+ * room for the date; a test that exercises one of them opens it first.
+ */
+function openReaderMenu(): void {
+  fireEvent.click(screen.getByRole('button', { name: 'More actions' }));
+}
+
 function mailViewProps(): Parameters<typeof MailView>[0] {
   return {
     mode: 'mail',
@@ -435,11 +446,15 @@ describe('reading round fixes', () => {
     props.onMarkRead = vi.fn();
     render(<MailView {...props} />);
 
-    expect(screen.getByRole('button', { name: 'Delete permanently' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Forward' })).toBeInTheDocument();
-    // Outbound copies are never unread server-side: the sent bar has no
-    // mark-read action.
-    expect(screen.queryByRole('button', { name: 'Mark as unread' })).not.toBeInTheDocument();
+    // Navigation stays visible; the permanent delete is behind the overflow
+    // menu, still inside the reader bar (Gitea #188).
+    expect(screen.queryByRole('button', { name: 'Delete permanently' })).not.toBeInTheDocument();
+    openReaderMenu();
+    expect(screen.getByRole('menuitem', { name: 'Delete permanently' })).toBeInTheDocument();
+    // Outbound copies are never unread server-side: the sent reader has no
+    // mark-read action, not even in the menu.
+    expect(screen.queryByRole('menuitem', { name: 'Mark as unread' })).not.toBeInTheDocument();
   });
 
   it('uses the wide html box for sent bodies like inbox', () => {
@@ -734,16 +749,21 @@ describe('unified top action bar (user round: bar below body)', () => {
     expect(bars.length).toBe(1);
     expect(container.querySelector('.reader__actions')).toBeNull();
 
-    const labels = [...bars[0].querySelectorAll('button')].map(
-      (button) => button.getAttribute('aria-label') ?? button.textContent ?? '',
-    );
-    console.log('BARLABELS>>>' + JSON.stringify(labels) + '<<<END');
-    expect(labels.some((l) => l.includes('Reply'))).toBe(true);
-    expect(labels.some((l) => l.includes('Forward'))).toBe(true);
-    expect(labels.some((l) => l.includes('Mark as read'))).toBe(true);
-    expect(labels.some((l) => l.includes('Report spam'))).toBe(true);
-    expect(labels.some((l) => l.includes('Move to trash'))).toBe(true);
-    expect(labels.some((l) => l.includes('Delete permanently'))).toBe(true);
+    // The bar keeps the neutral navigation actions plus one disclosure; every
+    // state-changing action lives in that disclosure's menu — inside the same
+    // bar, never in a second block below the body.
+    const bar = bars[0] as HTMLElement;
+    const visible = within(bar)
+      .getAllByRole('button')
+      .map((button) => button.getAttribute('aria-label') ?? button.textContent ?? '');
+    expect(visible).toEqual(['Reply', 'Reply all', 'Forward', 'More actions']);
+
+    openReaderMenu();
+    const menu = within(bar).getByRole('menu');
+    const labels = within(menu)
+      .getAllByRole('menuitem')
+      .map((item) => item.textContent ?? '');
+    expect(labels).toEqual(['Mark as read', 'Report spam', 'Move to trash', 'Delete permanently']);
 
     // Bar-polish round: the mid-band (769-1240px) hides labels so the six
     // actions keep one symmetric row, and the permanent delete is danger-red
@@ -773,17 +793,15 @@ describe('unified top action bar (user round: bar below body)', () => {
     const { container } = render(<MailView {...props} />);
     const bars = container.querySelectorAll('.reader__bar-actions');
     expect(bars.length).toBe(1);
-    const labels = [...bars[0].querySelectorAll('button')].map(
-      (button) => button.getAttribute('aria-label') ?? button.textContent ?? '',
-    );
-    expect(labels.some((l) => l.includes('Delete permanently'))).toBe(true);
-    // Armed state appears after the first click (two-step delete).
-    fireEvent.click(bars[0].querySelector('button[aria-label*="Delete"]') as HTMLElement);
-    expect(
-      [...bars[0].querySelectorAll('button')].some(
-        (button) => (button.getAttribute('aria-label') ?? '').includes('Confirm'),
-      ),
-    ).toBe(true);
+    // The permanent delete is the sent reader's only menu action, and it lives
+    // in the same top bar as Forward (Gitea #188).
+    openReaderMenu();
+    const menu = within(bars[0] as HTMLElement).getByRole('menu');
+    fireEvent.click(within(menu).getByRole('menuitem', { name: 'Delete permanently' }));
+    // Armed state appears after the first click (two-step delete); the menu
+    // stays open so the second step is where the eye already is.
+    expect(within(menu).getByRole('menuitem', { name: 'Confirm' })).toBeInTheDocument();
+    expect(props.onDelete).not.toHaveBeenCalled();
   });
 });
 describe('mark-read toggle reflects server read state', () => {
@@ -793,8 +811,8 @@ describe('mark-read toggle reflects server read state', () => {
     props.message = messageFixture({ body_html: '<p>x</p>', read: true });
     render(<MailView {...props} />);
 
-    const button = screen.getByRole('button', { name: 'Mark as unread' });
-    fireEvent.click(button);
+    openReaderMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Mark as unread' }));
     expect(props.onMarkRead).toHaveBeenCalledWith('msg-1', false);
   });
 
@@ -803,7 +821,8 @@ describe('mark-read toggle reflects server read state', () => {
     props.onMarkRead = vi.fn();
     props.message = messageFixture({ body_html: '<p>x</p>', read: false });
     render(<MailView {...props} />);
-    expect(screen.getByRole('button', { name: 'Mark as read' })).toBeInTheDocument();
+    openReaderMenu();
+    expect(screen.getByRole('menuitem', { name: 'Mark as read' })).toBeInTheDocument();
   });
 
   it('flips the label optimistically after the toggle', () => {
@@ -812,11 +831,14 @@ describe('mark-read toggle reflects server read state', () => {
     props.message = messageFixture({ body_html: '<p>x</p>', read: false });
     const { rerender } = render(<MailView {...props} />);
 
-    fireEvent.click(screen.getByRole('button', { name: 'Mark as read' }));
+    openReaderMenu();
+    fireEvent.click(screen.getByRole('menuitem', { name: 'Mark as read' }));
     expect(props.onMarkRead).toHaveBeenCalledWith('msg-1', true);
     // The parent refresh is async; after the rerender with the same message
     // the optimistic override keeps the flipped label (no stale "read").
     rerender(<MailView {...props} />);
+    openReaderMenu();
+    expect(screen.getByRole('menuitem', { name: 'Mark as unread' })).toBeInTheDocument();
   });
 });
 

@@ -1,5 +1,64 @@
-import { defineConfig } from 'vite';
+import { createReadStream, cpSync, existsSync, statSync } from 'node:fs';
+import { join, normalize, sep } from 'node:path';
+import { fileURLToPath } from 'node:url';
+
 import react from '@vitejs/plugin-react';
+import { defineConfig, type Plugin } from 'vite';
+
+/**
+ * The pdfjs helper tables, copied verbatim under `dist/pdfjs/` (Gitea #188).
+ *
+ * pdfjs fetches `standard_fonts` and `cmaps` itself from inside its worker, so
+ * they have to be real same-origin files with stable names. The build copies
+ * them here and this plugin serves the same tree in dev; `AttachmentPreview`
+ * resolves both URLs against the document, so a sub-path deployment keeps
+ * working. Nothing is fetched from a CDN.
+ */
+const PDFJS_ASSET_DIRS = ['cmaps', 'standard_fonts'] as const;
+
+function pdfjsAssets(): Plugin {
+  const pdfjsRoot = fileURLToPath(new URL('./node_modules/pdfjs-dist', import.meta.url));
+  return {
+    name: 'pigeon-pdfjs-assets',
+    configureServer(server) {
+      // Connect strips the mount path, so `request.url` is `/cmaps/x.bcmap`.
+      server.middlewares.use('/pdfjs', (request, response, next) => {
+        let relative: string;
+        try {
+          relative = decodeURIComponent((request.url ?? '').split('?')[0] ?? '');
+        } catch {
+          next();
+          return;
+        }
+        const source = normalize(join(pdfjsRoot, relative.replace(/^\/+/, '')));
+        if (
+          !source.startsWith(pdfjsRoot + sep) ||
+          !existsSync(source) ||
+          !statSync(source).isFile()
+        ) {
+          next();
+          return;
+        }
+        // pdfjs reads these as bytes, so the MIME type is not load-bearing.
+        response.setHeader('Content-Type', 'application/octet-stream');
+        createReadStream(source).pipe(response);
+      });
+    },
+    writeBundle(options) {
+      const target = options.dir;
+      if (target === undefined) {
+        return;
+      }
+      for (const directory of PDFJS_ASSET_DIRS) {
+        const source = join(pdfjsRoot, directory);
+        if (!existsSync(source)) {
+          throw new Error(`pdfjs asset directory missing: ${source}`);
+        }
+        cpSync(source, join(target, 'pdfjs', directory), { recursive: true });
+      }
+    },
+  };
+}
 
 // `base: './'` keeps asset URLs relative, so the built `dist/` can be served
 // from any path (the API serves it from /usr/local/share/pigeon/web).
@@ -12,7 +71,7 @@ import react from '@vitejs/plugin-react';
 export default defineConfig({
   base: './',
   publicDir: 'src/static',
-  plugins: [react()],
+  plugins: [react(), pdfjsAssets()],
   build: {
     outDir: 'dist',
     target: 'es2020',

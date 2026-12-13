@@ -108,10 +108,12 @@ describe('sent folder deletion', () => {
     // Reply/forward stay hidden for sent mail.
     expect(screen.queryByRole('button', { name: 'Reply' })).not.toBeInTheDocument();
 
-    // Permanent delete arms a confirmation first.
-    await user.click(screen.getByRole('button', { name: 'Delete permanently' }));
+    // Permanent delete lives in the reader's overflow menu (Gitea #188) and
+    // arms a confirmation first.
+    await user.click(screen.getByRole('button', { name: 'More actions' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Delete permanently' }));
     expect(onDelete).not.toHaveBeenCalled();
-    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    await user.click(screen.getByRole('menuitem', { name: 'Confirm' }));
     expect(onDelete).toHaveBeenCalledWith('eml_row1');
   });
 });

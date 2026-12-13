@@ -102,7 +102,7 @@ describe('attachment download (Gitea #27)', () => {
 
     renderReader('pk_test_key');
 
-    const row = screen.getByRole('button', { name: /receipt\.pdf/i });
+    const row = screen.getByRole('button', { name: 'Download receipt.pdf' });
     await userEvent.click(row);
 
     await waitFor(() => expect(fetchMock).toHaveBeenCalledTimes(1));
@@ -128,7 +128,7 @@ describe('attachment download (Gitea #27)', () => {
 
     renderReader(null);
 
-    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
 
     expect(await screen.findByRole('alert')).toHaveTextContent(/could not be downloaded/i);
     expect(downloads).toEqual([]);
@@ -160,8 +160,8 @@ describe('attachment download (Gitea #27)', () => {
 
     renderReader('pk_test_key', [RECEIPT, invoice]);
 
-    const first = screen.getByRole('button', { name: /receipt\.pdf/i });
-    const second = screen.getByRole('button', { name: /invoice\.txt/i });
+    const first = screen.getByRole('button', { name: 'Download receipt.pdf' });
+    const second = screen.getByRole('button', { name: 'Download invoice.txt' });
     await userEvent.click(first);
 
     await waitFor(() => expect(first).toBeDisabled());
@@ -602,7 +602,7 @@ describe('attachment download progress and size gate (Gitea #30)', () => {
     );
 
     renderReader('pk_test_key');
-    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
 
     await act(async () => {
       stream.push(new Uint8Array(100));
@@ -671,7 +671,7 @@ describe('attachment download progress and size gate (Gitea #30)', () => {
     );
 
     renderReader('pk_test_key');
-    const row = screen.getByRole('button', { name: /receipt\.pdf/i });
+    const row = screen.getByRole('button', { name: 'Download receipt.pdf' });
     await userEvent.click(row);
 
     await waitFor(() => expect(signal).toBeDefined());
@@ -680,7 +680,7 @@ describe('attachment download progress and size gate (Gitea #30)', () => {
     expect(signal?.aborted).toBe(true);
     // A cancelled transfer is not a failure: no error toast, and the row is
     // offered again.
-    await waitFor(() => expect(screen.getByRole('button', { name: /receipt\.pdf/i })).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Download receipt.pdf' })).not.toBeDisabled());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(downloads).toEqual([]);
   });
@@ -769,7 +769,7 @@ describe('attachment download abort ownership (Gitea #30)', () => {
     gatedFetch(() => first, signals, () => false);
 
     const { rerender } = renderReader('pk_test_key');
-    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
     await waitFor(() => expect(signals).toHaveLength(1));
 
     rerender(reader(messageWithAttachments([LATER], 'msg-2'), 'pk_test_key'));
@@ -785,7 +785,7 @@ describe('attachment download abort ownership (Gitea #30)', () => {
     expect(downloads).toEqual([]);
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
 
-    await userEvent.click(screen.getByRole('button', { name: /later\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download later.pdf' }));
     await waitFor(() => expect(signals).toHaveLength(2));
     expect(signals[1]?.aborted).toBe(false);
   });
@@ -796,7 +796,7 @@ describe('attachment download abort ownership (Gitea #30)', () => {
     gatedFetch(() => first, signals, () => false);
 
     const { unmount } = renderReader('pk_test_key');
-    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
     await waitFor(() => expect(signals).toHaveLength(1));
 
     // Closing the reader must not leave a transfer running behind it.
@@ -815,11 +815,11 @@ describe('attachment download abort ownership (Gitea #30)', () => {
     );
 
     const { rerender } = renderReader('pk_test_key');
-    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
     await waitFor(() => expect(signals).toHaveLength(1));
 
     rerender(reader(messageWithAttachments([LATER], 'msg-2'), 'pk_test_key'));
-    await userEvent.click(screen.getByRole('button', { name: /later\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download later.pdf' }));
     await waitFor(() => expect(signals).toHaveLength(2));
 
     // The stale transfer settles *after* the second one started: its cleanup
@@ -835,7 +835,7 @@ describe('attachment download abort ownership (Gitea #30)', () => {
 
     // Cancel still reaches the second transfer.
     expect(signals[1]?.aborted).toBe(true);
-    await waitFor(() => expect(screen.getByRole('button', { name: /later\.pdf/i })).not.toBeDisabled());
+    await waitFor(() => expect(screen.getByRole('button', { name: 'Download later.pdf' })).not.toBeDisabled());
     expect(screen.queryByRole('alert')).not.toBeInTheDocument();
     expect(downloads).toEqual([]);
   });
@@ -1077,7 +1077,7 @@ describe('attachment download accessibility contracts (Gitea #48 review)', () =>
     // other row's controls (a bare "Cancel" announces nothing about which file
     // it stops).
     renderReader('pk_test_key', [RECEIPT, HUGE]);
-    await userEvent.click(screen.getByRole('button', { name: /receipt\.pdf/i }));
+    await userEvent.click(screen.getByRole('button', { name: 'Download receipt.pdf' }));
 
     const cancel = await screen.findByRole('button', {
       name: /cancel download of receipt\.pdf/i,

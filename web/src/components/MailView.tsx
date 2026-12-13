@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
 import { useTranslation } from 'react-i18next';
 import {
   AlertTriangle,
@@ -17,9 +17,10 @@ import {
   ShieldCheck,
   Mail,
   MailOpen,
+  MoreHorizontal,
   Trash2,
 } from 'lucide-react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, KeyboardEvent as ReactKeyboardEvent } from 'react';
 
 import {
   type AttachmentMeta,
@@ -41,6 +42,7 @@ import {
 import type { SentStatus } from '../api';
 import type { LoadState } from '../App';
 import { PigeonArt } from './MailList';
+import AttachmentPreview from './AttachmentPreview';
 
 /**
  * Size above which a download asks for confirmation first (Gitea #30): the
@@ -240,9 +242,107 @@ export default function MailView({
   // The sent reader's delete is permanent and irreversible, so the first click
   // only arms the confirmation; a different message disarms it again.
   const [confirmDelete, setConfirmDelete] = useState(false);
+  /**
+   * Overflow menu (Gitea #188).
+   *
+   * The bar had grown to six labeled buttons, which pushed the message header
+   * around and clipped the date on narrow viewports. The rare and destructive
+   * actions (read state, spam, trash, permanent delete) moved behind one
+   * disclosure control; Reply/Forward stay visible because they are the two a
+   * reader reaches for. The menu is a real `role="menu"`: it closes on Escape,
+   * on a pointer outside it, and when focus leaves it.
+   */
+  const [menuOpen, setMenuOpen] = useState(false);
+  const menuButtonRef = useRef<HTMLButtonElement | null>(null);
+  const menuRef = useRef<HTMLDivElement | null>(null);
+  const menuId = useId();
   useEffect(() => {
     setConfirmDelete(false);
+    setMenuOpen(false);
   }, [message?.id]);
+
+  /** Close the overflow menu, optionally handing the focus back to its trigger. */
+  const closeMenu = useCallback((restoreFocus: boolean) => {
+    setMenuOpen(false);
+    if (restoreFocus) {
+      menuButtonRef.current?.focus();
+    }
+  }, []);
+
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    // Escape is handled at the document so it works from anywhere inside the
+    // menu, and the pointer check uses `pointerdown` (not `click`): the menu is
+    // gone before the press lands outside it, so a click on another row still
+    // reaches that row.
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') {
+        return;
+      }
+      event.preventDefault();
+      closeMenu(true);
+    };
+    const onPointerDown = (event: Event): void => {
+      const target = event.target as Node | null;
+      if (target === null) {
+        return;
+      }
+      if (menuRef.current?.contains(target) === true) {
+        return;
+      }
+      if (menuButtonRef.current?.contains(target) === true) {
+        return;
+      }
+      closeMenu(false);
+    };
+    document.addEventListener('keydown', onKeyDown);
+    document.addEventListener('pointerdown', onPointerDown);
+    return () => {
+      document.removeEventListener('keydown', onKeyDown);
+      document.removeEventListener('pointerdown', onPointerDown);
+    };
+  }, [closeMenu, menuOpen]);
+
+  // Opening moves the focus into the menu, so a keyboard user lands on the
+  // first action instead of tabbing through the bar again.
+  useEffect(() => {
+    if (!menuOpen) {
+      return;
+    }
+    menuRef.current?.querySelector<HTMLElement>('[role="menuitem"]')?.focus();
+  }, [menuOpen]);
+
+  /** Arrow/Home/End move between the menu's items; Tab leaves the menu. */
+  const onMenuKeyDown = (event: ReactKeyboardEvent<HTMLDivElement>): void => {
+    if (event.key === 'Tab') {
+      // Focus is about to leave the menu: leaving it open would strand a panel
+      // behind the focus.
+      closeMenu(false);
+      return;
+    }
+    const step = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0;
+    if (step === 0 && event.key !== 'Home' && event.key !== 'End') {
+      return;
+    }
+    const items = Array.from(menuRef.current?.querySelectorAll<HTMLElement>('[role="menuitem"]') ?? []);
+    if (items.length === 0) {
+      return;
+    }
+    event.preventDefault();
+    const current = items.indexOf(document.activeElement as HTMLElement);
+    let next: number;
+    if (event.key === 'Home') {
+      next = 0;
+    } else if (event.key === 'End') {
+      next = items.length - 1;
+    } else {
+      // No item focused yet: down starts at the top, up at the bottom.
+      next = current < 0 ? (step > 0 ? 0 : items.length - 1) : (current + step + items.length) % items.length;
+    }
+    items[next]?.focus();
+  };
   // Remote content in HTML mail is opt-in per message, and the choice resets
   // when another message is opened.
   const [remoteImages, setRemoteImages] = useState(false);
@@ -748,7 +848,11 @@ export default function MailView({
                 ) : null}
               </span>
             </div>
-            <time className="reader__date" dateTime={message.created_at}>
+            <time
+              className="reader__date"
+              dateTime={message.created_at}
+              title={fullDate.length > 0 ? fullDate : undefined}
+            >
               {fullDate}
             </time>
           </div>
@@ -979,6 +1083,15 @@ export default function MailView({
                         </button>
                       </span>
                     ) : null}
+                    {/* Preview toggle (Gitea #188): offered only for the types
+                        the client renders without trusting the bytes, and it
+                        never opens itself. */}
+                    <AttachmentPreview
+                      apiKey={apiKey}
+                      messageId={message.id}
+                      attachment={attachment}
+                      scheme={scheme}
+                    />
                   </li>
                 );
               })}
@@ -990,6 +1103,14 @@ export default function MailView({
       </div>
     );
   };
+
+  // What the overflow menu offers for this message: each item keeps the guard
+  // its old bar button had, so a read-only surface still shows no actions.
+  const menuHasRead = !isSent && onMarkRead !== undefined && effectiveMessage !== null;
+  const menuHasSpam = !isSent && onMove !== undefined && message !== null;
+  const menuHasTrash = !isSent && onMove !== undefined && message !== null;
+  const menuHasDelete = onDelete !== undefined && message !== null;
+  const hasMenuActions = menuHasRead || menuHasSpam || menuHasTrash || menuHasDelete;
 
   return (
     <section className="reader" aria-label={readerLabel}>
@@ -1077,76 +1198,128 @@ export default function MailView({
             <Forward size={15} aria-hidden="true" />
             <span>{t('mail.forward')}</span>
           </button>
-          {!isSent && onMarkRead !== undefined && effectiveMessage !== null ? (
-            <button
-              type="button"
-              className="btn btn--quiet"
-              onClick={() => {
-                onMarkRead(effectiveMessage.id, !effectiveMessage.read);
-                setReadOverride((current) => ({ ...current, [effectiveMessage.id]: !effectiveMessage.read }));
-              }}
-              disabled={message === null}
-              aria-label={effectiveMessage.read ? t('mail.markUnread') : t('mail.markRead')}
-              title={effectiveMessage.read ? t('mail.markUnread') : t('mail.markRead')}
-            >
-              {effectiveMessage.read ? <MailOpen size={15} aria-hidden="true" /> : <Mail size={15} aria-hidden="true" />}
-              <span className="reader__bar-label">
-                {effectiveMessage.read ? t('mail.markUnread') : t('mail.markRead')}
-              </span>
-            </button>
-          ) : null}
-          {!isSent && onMove !== undefined && message !== null ? (
-            <button
-              type="button"
-              className="btn btn--quiet"
-              onClick={() => onMove(message.id, folder === 'spam' ? 'inbox' : 'spam')}
-              disabled={message === null}
-              aria-label={folder === 'spam' ? t('mail.notSpam') : t('mail.toSpam')}
-              title={folder === 'spam' ? t('mail.notSpam') : t('mail.toSpam')}
-            >
-              <ShieldAlert size={15} aria-hidden="true" />
-              <span className="reader__bar-label">{folder === 'spam' ? t('mail.notSpam') : t('mail.toSpam')}</span>
-            </button>
-          ) : null}
-          {!isSent && onMove !== undefined && message !== null ? (
-            <button
-              type="button"
-              className="btn btn--quiet"
-              onClick={() => onMove(message.id, 'trash')}
-              disabled={message === null}
-              aria-label={t('mail.toTrash')}
-              title={t('mail.toTrash')}
-            >
-              <Trash2 size={15} aria-hidden="true" />
-              <span className="reader__bar-label">{t('mail.toTrash')}</span>
-            </button>
-          ) : null}
-          {onDelete !== undefined && message !== null ? (
-            <button
-              type="button"
-              className={`btn btn--quiet reader__bar-delete${isSent && confirmDelete ? ' btn--danger' : ''}`}
-              onClick={() => {
-                // Sent rows arm a confirmation first: the delete is
-                // permanent (no trash for outbound copies).
-                if (isSent && !confirmDelete) {
-                  setConfirmDelete(true);
+          {/* Overflow menu (Gitea #188): every destructive or rare action lives
+              behind this one disclosure. The bar keeps only Reply/Reply all/
+              Forward, which is what leaves the message header its room. */}
+          {hasMenuActions ? (
+            <div
+              className="reader__menu-wrap"
+              onBlur={(event) => {
+                // Focus leaving the wrapper closes the menu without pulling it
+                // back: the control the user tabbed to keeps the focus.
+                if (event.currentTarget.contains(event.relatedTarget as Node | null)) {
                   return;
                 }
-                setConfirmDelete(false);
-                onDelete(message.id);
+                setMenuOpen(false);
               }}
-              disabled={message === null}
-              aria-label={isSent && confirmDelete ? t('mail.confirmDelete') : t('mail.deleteForever')}
-              title={isSent && confirmDelete ? t('mail.confirmDelete') : t('mail.deleteForever')}
             >
-              {/* X = permanent delete, visually distinct from the trash-folder
-                  button (Trash2) — in icon-only mobile mode the two identical
-                  trash icons read as the same action. */}
-              <X size={15} aria-hidden="true" />
-              <span className="reader__bar-label">
-                {isSent && confirmDelete ? t('mail.confirmDelete') : t('mail.deleteForever')}
-              </span>
-            </button>
+              <button
+                ref={menuButtonRef}
+                type="button"
+                className="btn btn--quiet reader__menu-trigger"
+                aria-haspopup="menu"
+                aria-expanded={menuOpen}
+                aria-controls={menuId}
+                aria-label={t('mail.moreActions')}
+                title={t('mail.moreActions')}
+                onClick={() => setMenuOpen((value) => !value)}
+              >
+                <MoreHorizontal size={15} aria-hidden="true" />
+                <span className="reader__bar-label">{t('mail.moreActions')}</span>
+              </button>
+              {menuOpen ? (
+                <div
+                  id={menuId}
+                  ref={menuRef}
+                  className="reader__menu"
+                  role="menu"
+                  aria-label={t('mail.moreActions')}
+                  onKeyDown={onMenuKeyDown}
+                >
+                  {!isSent && onMarkRead !== undefined && effectiveMessage !== null ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="reader__menu-item"
+                      onClick={() => {
+                        onMarkRead(effectiveMessage.id, !effectiveMessage.read);
+                        setReadOverride((current) => ({
+                          ...current,
+                          [effectiveMessage.id]: !effectiveMessage.read,
+                        }));
+                        closeMenu(true);
+                      }}
+                    >
+                      {effectiveMessage.read ? (
+                        <MailOpen size={15} aria-hidden="true" />
+                      ) : (
+                        <Mail size={15} aria-hidden="true" />
+                      )}
+                      <span className="reader__bar-label">
+                        {effectiveMessage.read ? t('mail.markUnread') : t('mail.markRead')}
+                      </span>
+                    </button>
+                  ) : null}
+                  {!isSent && onMove !== undefined && message !== null ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="reader__menu-item"
+                      onClick={() => {
+                        onMove(message.id, folder === 'spam' ? 'inbox' : 'spam');
+                        closeMenu(true);
+                      }}
+                    >
+                      <ShieldAlert size={15} aria-hidden="true" />
+                      <span className="reader__bar-label">
+                        {folder === 'spam' ? t('mail.notSpam') : t('mail.toSpam')}
+                      </span>
+                    </button>
+                  ) : null}
+                  {(menuHasRead || menuHasSpam) && (menuHasTrash || menuHasDelete) ? (
+                    <span className="reader__menu-sep" role="separator" />
+                  ) : null}                  {!isSent && onMove !== undefined && message !== null ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className="reader__menu-item"
+                      onClick={() => {
+                        onMove(message.id, 'trash');
+                        closeMenu(true);
+                      }}
+                    >
+                      <Trash2 size={15} aria-hidden="true" />
+                      <span className="reader__bar-label">{t('mail.toTrash')}</span>
+                    </button>
+                  ) : null}
+                  {onDelete !== undefined && message !== null ? (
+                    <button
+                      type="button"
+                      role="menuitem"
+                      className={`reader__menu-item reader__menu-item--danger reader__bar-delete${isSent && confirmDelete ? ' is-armed' : ''}`}
+                      onClick={() => {
+                        // Sent rows arm the confirmation first: the delete is
+                        // permanent (no trash for outbound copies), so the menu
+                        // stays open with the label flipped to Confirm.
+                        if (isSent && !confirmDelete) {
+                          setConfirmDelete(true);
+                          return;
+                        }
+                        setConfirmDelete(false);
+                        closeMenu(true);
+                        onDelete(message.id);
+                      }}
+                    >
+                      {/* X = permanent delete (Trash2 is the trash folder). */}
+                      <X size={15} aria-hidden="true" />
+                      <span className="reader__bar-label">
+                        {isSent && confirmDelete ? t('mail.confirmDelete') : t('mail.deleteForever')}
+                      </span>
+                    </button>
+                  ) : null}
+                </div>
+              ) : null}
+            </div>
           ) : null}
         </div>
       </header>
