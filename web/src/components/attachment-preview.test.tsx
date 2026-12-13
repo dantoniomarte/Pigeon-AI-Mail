@@ -3,6 +3,7 @@ import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as pdfjs from 'pdfjs-dist';
+import * as XLSX from 'xlsx';
 
 import MailView from './MailView';
 import { PREVIEW_FRAME_SANDBOX, pdfDocumentOptions } from './AttachmentPreview';
@@ -10,10 +11,14 @@ import {
   type AttachmentMeta,
   PREVIEW_FRAME_CSP,
   PREVIEW_MAX_BYTES,
+  PREVIEW_TABLE_MAX_ROWS,
+  PREVIEW_TEXT_MAX_CHARS,
   buildPreviewFrame,
   canPreviewAttachment,
+  hasZipEndRecord,
   parseDelimitedRows,
   previewKindFor,
+  sheetPreviewRows,
 } from '../api';
 import type { MessageDetail } from '../api';
 
@@ -25,10 +30,36 @@ vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
 }));
 
 /**
+ * The real SheetJS parser, captured before the module below is wrapped.
+ *
+ * The sheet preview imports SheetJS lazily, and the wrapper's `read` is what
+ * lets a test assert the parser was never reached: a truncated archive makes
+ * the real one spin forever instead of throwing, so a guard that fails to fire
+ * would hang the run instead of failing it.
+ */
+const realXlsxRead = vi.hoisted(() => ({
+  current: undefined as undefined | typeof import('xlsx').read,
+}));
+
+vi.mock('xlsx', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('xlsx')>();
+  realXlsxRead.current = actual.read;
+  return { ...actual, read: vi.fn(actual.read) };
+});
+
+/** Put the real parser back behind the wrapper, whatever a test replaced it with. */
+function restoreXlsxRead(): void {
+  if (realXlsxRead.current !== undefined) {
+    vi.mocked(XLSX.read).mockImplementation(realXlsxRead.current);
+  }
+}
+
+/**
  * Gitea #188 (S3-S6) — secure attachment previews.
  *
- * The reader renders an attachment inline only when a renderer exists for its
- * type, and every renderer treats the bytes as hostile: the document types go
+ * The reader renders an attachment (since Gitea #190, inside a modal viewer)
+ * only when a renderer exists for its type, and every renderer treats the bytes
+ * as hostile: the document types go
  * through DOMPurify into a frame that grants no sandbox token and allows no
  * network, the text types are escaped (CSV as a table), images load through a
  * revocable blob URL, and everything else stays download-only. Nothing here
@@ -48,10 +79,51 @@ const IMAGE: AttachmentMeta = { id: 'atc_img', filename: 'shot.png', size: 128 }
 const SVG: AttachmentMeta = { id: 'atc_svg', filename: 'logo.svg', size: 64 };
 const BIG_CSV: AttachmentMeta = { id: 'atc_bigcsv', filename: 'big.csv', size: 4096 };
 const WIDE_CSV: AttachmentMeta = { id: 'atc_widecsv', filename: 'wide.csv', size: 4096 };
+const XLSX_BOOK: AttachmentMeta = { id: 'atc_xlsx', filename: 'hours.xlsx', size: 4096 };
+const XLS_BOOK: AttachmentMeta = { id: 'atc_xls', filename: 'legacy.xls', size: 4096 };
+const MULTI_BOOK: AttachmentMeta = { id: 'atc_multi', filename: 'quarters.xlsx', size: 4096 };
+const BIG_BOOK: AttachmentMeta = { id: 'atc_bigxlsx', filename: 'big.xlsx', size: 8192 };
+const WIDE_BOOK: AttachmentMeta = { id: 'atc_widexlsx', filename: 'wide.xlsx', size: 8192 };
+const BROKEN_BOOK: AttachmentMeta = { id: 'atc_badxlsx', filename: 'broken.xlsx', size: 64 };
+const BROKEN_XLS: AttachmentMeta = { id: 'atc_badxls', filename: 'broken.xls', size: 64 };
 const SLIDES: AttachmentMeta = { id: 'atc_ppt', filename: 'deck.pptx', size: 128 };
 const UNKNOWN: AttachmentMeta = { id: 'atc_bin', filename: 'archive.exe', size: 128 };
 
-const BODIES: Record<string, { bytes: string; type: string }> = {
+const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
+const XLS_MIME = 'application/vnd.ms-excel';
+
+/**
+ * Write a real workbook with the vendored SheetJS.
+ *
+ * The preview must parse genuine OOXML/BIFF bytes, so the fixtures are produced
+ * by the writer half of the same library instead of by a hand-made stand-in.
+ */
+function workbookBytes(
+  sheets: Array<[string, string[][]]>,
+  bookType: 'xlsx' | 'biff8' = 'xlsx',
+): Uint8Array<ArrayBuffer> {
+  const book = XLSX.utils.book_new();
+  for (const [name, rows] of sheets) {
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(rows), name);
+  }
+  return new Uint8Array(XLSX.write(book, { type: 'array', bookType }) as ArrayBuffer);
+}
+
+/**
+ * A zip local file header with no trailer: the input SheetJS 0.20.3 spins on.
+ *
+ * It is what a download cut short, or a crafted file, looks like. The bytes are
+ * shared by two fixtures below because the extension a sender chooses is not
+ * what the parser dispatches on.
+ */
+const TRUNCATED_ZIP = new Uint8Array([
+  0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
+]);
+
+/** Bytes a fixture serves: text for the text previews, an array for a binary one. */
+type FixtureBytes = string | Uint8Array<ArrayBuffer>;
+
+const BODIES: Record<string, { bytes: FixtureBytes; type: string }> = {
   atc_md: {
     bytes:
       '# Title\n\n- one\n\n<img src=x onerror="alert(1)">\n\n<a href="javascript:alert(1)">bad</a>\n\n[ok](https://example.com/x)',
@@ -75,6 +147,86 @@ const BODIES: Record<string, { bytes: string; type: string }> = {
     bytes: `${Array.from({ length: 41 }, (_, index) => `col${index}`).join(',')}\n${Array.from({ length: 41 }, () => 'x').join(',')}`,
     type: 'text/csv',
   },
+  atc_xlsx: {
+    bytes: workbookBytes([
+      [
+        'Sheet1',
+        [
+          ['name', 'role'],
+          ['Mara', 'admin'],
+          // A cell that looks like markup must stay text in the table.
+          ['<b>bold</b>', 'user'],
+        ],
+      ],
+    ]),
+    type: XLSX_MIME,
+  },
+  atc_xls: {
+    bytes: workbookBytes(
+      [
+        [
+          'Data',
+          [
+            ['id', 'label'],
+            ['1', 'one'],
+          ],
+        ],
+      ],
+      'biff8',
+    ),
+    type: XLS_MIME,
+  },
+  atc_multi: {
+    bytes: workbookBytes([
+      [
+        'First',
+        [
+          ['quarter', 'total'],
+          ['Q1', '10'],
+        ],
+      ],
+      [
+        'Second',
+        [
+          ['quarter', 'total'],
+          ['Q2', '20'],
+        ],
+      ],
+    ]),
+    type: XLSX_MIME,
+  },
+  // 620 sheet rows: past the 500-row paint cap.
+  atc_bigxlsx: {
+    bytes: workbookBytes([
+      [
+        'Long',
+        [
+          ['name', 'value'],
+          ...Array.from({ length: 620 }, (_, index) => [`row${index}`, `${index}`]),
+        ],
+      ],
+    ]),
+    type: XLSX_MIME,
+  },
+  // 41 sheet columns: past the 40-column paint cap.
+  atc_widexlsx: {
+    bytes: workbookBytes([
+      [
+        'Wide',
+        [
+          Array.from({ length: 41 }, (_, index) => `col${index}`),
+          Array.from({ length: 41 }, () => 'x'),
+        ],
+      ],
+    ]),
+    type: XLSX_MIME,
+  },
+  // A truncated zip container: bytes claiming to be a workbook that no parser
+  // can open.
+  atc_badxlsx: { bytes: TRUNCATED_ZIP, type: XLSX_MIME },
+  // The same truncated archive under a `.xls` name: SheetJS dispatches on the
+  // content, so the stored extension is no protection at all.
+  atc_badxls: { bytes: TRUNCATED_ZIP, type: XLS_MIME },
 };
 
 /** A fetch stub that answers the attachment route for every fixture id. */
@@ -82,11 +234,13 @@ function stubAttachmentFetch(): ReturnType<typeof vi.fn> {
   const mock = vi.fn(async (url: string) => {
     const id = Object.keys(BODIES).find((each) => url.includes(each));
     const body = id === undefined ? { bytes: 'BYTES', type: 'application/octet-stream' } : BODIES[id];
+    const byteLength =
+      typeof body.bytes === 'string' ? body.bytes.length : (body.bytes as Uint8Array).byteLength;
     return {
       ok: true,
       status: 200,
       statusText: '',
-      headers: new Headers({ 'Content-Type': body.type, 'Content-Length': String(body.bytes.length) }),
+      headers: new Headers({ 'Content-Type': body.type, 'Content-Length': String(byteLength) }),
       // No stream: `fetchAttachment` falls back to the blob path, which is the
       // whole payload of the preview cases.
       body: null,
@@ -132,11 +286,12 @@ function renderReader(attachments: AttachmentMeta[]): ReturnType<typeof render> 
 const toggleFor = (filename: string): HTMLElement =>
   screen.getByRole('button', { name: `Preview ${filename}` });
 
+/** The modal viewer's own close control (Gitea #190 S3). */
 const closeToggleFor = (filename: string): HTMLElement =>
   screen.getByRole('button', { name: `Close the preview of ${filename}` });
 
 const panel = (filename: string): HTMLElement =>
-  screen.getByRole('region', { name: `Preview of ${filename}` });
+  screen.getByRole('dialog', { name: filename });
 
 describe('attachment preview dispatch (Gitea #188 S3-S6)', () => {
   it('maps every supported type to a renderer and everything else to download-only', () => {
@@ -150,6 +305,8 @@ describe('attachment preview dispatch (Gitea #188 S3-S6)', () => {
       ['a.json', 'text'],
       ['a.csv', 'csv'],
       ['a.tsv', 'csv'],
+      ['a.xlsx', 'sheet'],
+      ['a.xls', 'sheet'],
       ['a.png', 'image'],
       ['a.jpg', 'image'],
       ['a.jpeg', 'image'],
@@ -162,7 +319,7 @@ describe('attachment preview dispatch (Gitea #188 S3-S6)', () => {
       expect(previewKindFor(filename)).toBe(kind);
     }
     // S6: no vetted renderer means no preview — presentation files included.
-    for (const filename of ['deck.ppt', 'deck.pptx', 'a.xls', 'a.zip', 'a.exe', 'noextension', 'trailing.']) {
+    for (const filename of ['deck.ppt', 'deck.pptx', 'a.zip', 'a.exe', 'noextension', 'trailing.']) {
       expect(previewKindFor(filename)).toBeNull();
     }
     // Dispatch reads the LAST extension: a double extension cannot smuggle a
@@ -212,6 +369,80 @@ describe('attachment preview dispatch (Gitea #188 S3-S6)', () => {
     expect(PREVIEW_FRAME_SANDBOX).toBe('');
   });
 
+  it('bounds a worksheet by the shared table caps', () => {
+    const long: string[][] = [
+      ['name', 'value'],
+      ...Array.from({ length: 620 }, (_, index) => [`row${index}`, `${index}`]),
+    ];
+    const book = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet(long), 'Long');
+    XLSX.utils.book_append_sheet(book, XLSX.utils.aoa_to_sheet([['only']]), 'Second');
+
+    // The default sheet is the first one, and the row cap stops the walk.
+    const preview = sheetPreviewRows(book);
+    expect(preview.rows).toHaveLength(PREVIEW_TABLE_MAX_ROWS);
+    expect(preview.truncated).toBe(true);
+    // A sheet inside every cap is not reported as truncated.
+    expect(sheetPreviewRows(book, 'Second')).toEqual({ rows: [['only']], truncated: false });
+    // A name the workbook does not carry paints nothing instead of throwing.
+    expect(sheetPreviewRows(book, 'Missing')).toEqual({ rows: [], truncated: false });
+
+    // One enormous cell is cut at the text cap, so the table can never hold
+    // more than the budget the other text previews already honour.
+    const huge = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      huge,
+      XLSX.utils.aoa_to_sheet([['x'.repeat(PREVIEW_TEXT_MAX_CHARS + 1024)]]),
+      'Huge',
+    );
+    const capped = sheetPreviewRows(huge);
+    expect(capped.rows[0][0]).toHaveLength(PREVIEW_TEXT_MAX_CHARS);
+    expect(capped.truncated).toBe(true);
+  });
+
+  it('applies the character budget to the first row instead of exempting it', () => {
+    // Two cells whose combined text alone exceeds the whole 512 KiB budget: the
+    // header row is not a licence to paint more than the budget allows, so the
+    // walk stops before it (R3-002/R4-001).
+    const huge = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      huge,
+      XLSX.utils.aoa_to_sheet([
+        ['a'.repeat(PREVIEW_TEXT_MAX_CHARS - 16), 'b'.repeat(32)],
+        ['second', 'row'],
+      ]),
+      'First',
+    );
+    expect(sheetPreviewRows(huge)).toEqual({ rows: [], truncated: true });
+
+    // A first row that fits is still painted: the budget drops what it cannot
+    // afford, not the row that shows the sheet has content.
+    const fits = XLSX.utils.book_new();
+    XLSX.utils.book_append_sheet(
+      fits,
+      XLSX.utils.aoa_to_sheet([
+        ['short', 'row'],
+        ['a', 'b'],
+      ]),
+      'Fits',
+    );
+    expect(sheetPreviewRows(fits).rows).toEqual([
+      ['short', 'row'],
+      ['a', 'b'],
+    ]);
+    expect(sheetPreviewRows(fits).truncated).toBe(false);
+  });
+
+  it('refuses a workbook whose zip trailer is missing before parsing it', () => {
+    // A complete archive carries its end-of-central-directory record...
+    expect(hasZipEndRecord(workbookBytes([['S', [['a']]]]))).toBe(true);
+    // ...and a truncated one does not. The 12-byte local header below is what
+    // makes SheetJS 0.20.3 spin forever instead of throwing, so the guard runs
+    // before the parser ever sees the bytes.
+    expect(hasZipEndRecord(new Uint8Array([0x50, 0x4b, 0x03, 0x04, 0x14, 0x00]))).toBe(false);
+    expect(hasZipEndRecord(new Uint8Array([]))).toBe(false);
+  });
+
   it('points pdfjs at self-hosted font and CMap tables with eval disabled', () => {
     const options = pdfDocumentOptions(new Uint8Array([1, 2, 3]));
     expect(options.data).toBeInstanceOf(Uint8Array);
@@ -254,7 +485,8 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
 
     const toggle = toggleFor('notes.md');
     expect(toggle).toHaveAttribute('aria-expanded', 'false');
-    expect(screen.queryByRole('region', { name: 'Preview of notes.md' })).not.toBeInTheDocument();
+    expect(toggle).toHaveAttribute('aria-haspopup', 'dialog');
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(fetchMock).not.toHaveBeenCalled();
   });
 
@@ -291,8 +523,9 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     expect(doc).toContain('&lt;img');
     expect(doc).not.toMatch(/<[a-z][^>]*\sonerror=/i);
     expect(doc).not.toContain('<script');
-    // The open panel flips the control into its closing state.
-    expect(closeToggleFor('notes.md')).toHaveAttribute('aria-expanded', 'true');
+    // The open viewer reports its state on the trigger it came from.
+    expect(toggleFor('notes.md')).toHaveAttribute('aria-expanded', 'true');
+    expect(closeToggleFor('notes.md')).toBeInTheDocument();
   });
 
   it('renders CSV as a table and text as escaped text', async () => {
@@ -312,12 +545,14 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     // A sheet inside every cap gets no truncation notice.
     expect(within(panel('sheet.csv')).queryByText(/Showing the beginning of the file/)).not.toBeInTheDocument();
 
+    await userEvent.click(closeToggleFor('sheet.csv'));
     await userEvent.click(toggleFor('notes.txt'));
     await waitFor(() => expect(panel('notes.txt')).toBeInTheDocument());
     // Escaped by React, not by an HTML string: the tag is text, not markup.
     expect(within(panel('notes.txt')).getByText('<b>not bold</b> & ampersand')).toBeInTheDocument();
     expect(panel('notes.txt').querySelector('b')).toBeNull();
 
+    await userEvent.click(closeToggleFor('notes.txt'));
     await userEvent.click(toggleFor('payload.json'));
     await waitFor(() => expect(panel('payload.json')).toBeInTheDocument());
     // JSON is pretty-printed for reading, still as text (no markup, no eval).
@@ -333,15 +568,128 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     // 620 rows: the table paints 500 (the header plus 499 data rows) and says
     // that it stopped.
     await userEvent.click(toggleFor('big.csv'));
-    const big = await screen.findByRole('region', { name: 'Preview of big.csv' });
+    const big = await screen.findByRole('dialog', { name: 'big.csv' });
     expect(within(big).getAllByRole('row')).toHaveLength(500);
     expect(within(big).getByText(/Showing the beginning of the file/)).toBeInTheDocument();
 
     // 41 columns: the table paints 40 and says that it stopped.
+    await userEvent.click(closeToggleFor('big.csv'));
     await userEvent.click(toggleFor('wide.csv'));
-    const wide = await screen.findByRole('region', { name: 'Preview of wide.csv' });
+    const wide = await screen.findByRole('dialog', { name: 'wide.csv' });
     expect(within(wide).getAllByRole('columnheader')).toHaveLength(40);
     expect(within(wide).getByText(/Showing the beginning of the file/)).toBeInTheDocument();
+  });
+
+  it('renders the first sheet of an xlsx workbook as an escaped table', async () => {
+    stubAttachmentFetch();
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'hours.xlsx' });
+    await waitFor(() => expect(within(dialog).getAllByRole('row').length).toBeGreaterThan(0));
+
+    const rows = [...dialog.querySelectorAll('tr')].map((row) =>
+      [...row.children].map((cell) => cell.textContent),
+    );
+    expect(rows).toEqual([
+      ['name', 'role'],
+      ['Mara', 'admin'],
+      ['<b>bold</b>', 'user'],
+    ]);
+    // Escaped by React: a cell that spells markup is text, not markup.
+    expect(dialog.querySelector('b')).toBeNull();
+    // One sheet: no selector, and nothing was truncated.
+    expect(within(dialog).queryByRole('combobox')).not.toBeInTheDocument();
+    expect(within(dialog).queryByText(/Showing the beginning of the file/)).not.toBeInTheDocument();
+  });
+
+  it('reads a legacy .xls workbook through the same table', async () => {
+    stubAttachmentFetch();
+    renderReader([XLS_BOOK]);
+
+    await userEvent.click(toggleFor('legacy.xls'));
+    const dialog = await screen.findByRole('dialog', { name: 'legacy.xls' });
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('cell', { name: 'one' })).toBeInTheDocument(),
+    );
+    expect(within(dialog).getAllByRole('row')).toHaveLength(2);
+  });
+
+  it('lists every sheet and renders the one the reader picks', async () => {
+    stubAttachmentFetch();
+    renderReader([MULTI_BOOK]);
+
+    await userEvent.click(toggleFor('quarters.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'quarters.xlsx' });
+    const picker = await within(dialog).findByRole('combobox', { name: 'Sheet' });
+    // The FIRST sheet is what opens: a workbook never starts on a random tab.
+    expect(within(dialog).getByRole('cell', { name: 'Q1' })).toBeInTheDocument();
+    expect(within(dialog).queryByRole('cell', { name: 'Q2' })).not.toBeInTheDocument();
+
+    await userEvent.selectOptions(picker, 'Second');
+    expect(within(dialog).getByRole('cell', { name: 'Q2' })).toBeInTheDocument();
+    expect(within(dialog).queryByRole('cell', { name: 'Q1' })).not.toBeInTheDocument();
+  });
+
+  it('warns when the workbook row or column cap hides data', async () => {
+    stubAttachmentFetch();
+    renderReader([BIG_BOOK, WIDE_BOOK]);
+
+    // 620 rows: the table paints 500 (the header plus 499 data rows) and says
+    // that it stopped.
+    await userEvent.click(toggleFor('big.xlsx'));
+    const big = await screen.findByRole('dialog', { name: 'big.xlsx' });
+    await waitFor(() => expect(within(big).getAllByRole('row')).toHaveLength(500));
+    expect(within(big).getByText(/Showing the beginning of the file/)).toBeInTheDocument();
+
+    // 41 columns: the table paints 40 and says that it stopped.
+    await userEvent.click(closeToggleFor('big.xlsx'));
+    await userEvent.click(toggleFor('wide.xlsx'));
+    const wide = await screen.findByRole('dialog', { name: 'wide.xlsx' });
+    await waitFor(() => expect(within(wide).getAllByRole('columnheader')).toHaveLength(40));
+    expect(within(wide).getByText(/Showing the beginning of the file/)).toBeInTheDocument();
+  });
+
+  it('reports a workbook that cannot be parsed instead of failing silently', async () => {
+    stubAttachmentFetch();
+    renderReader([BROKEN_BOOK]);
+
+    await userEvent.click(toggleFor('broken.xlsx'));
+
+    const note = await within(panel('broken.xlsx')).findByRole('alert');
+    expect(note).toHaveTextContent('This attachment could not be previewed');
+    // The row is untouched: a failed preview is not a failed download.
+    expect(screen.getByRole('button', { name: 'Download broken.xlsx' })).toBeInTheDocument();
+  });
+
+  it('refuses a truncated workbook archive named .xls before parsing it', async () => {
+    stubAttachmentFetch();
+    renderReader([BROKEN_XLS]);
+
+    // The parse of these bytes never returns, so the stub keeps a run whose
+    // guard does not fire bounded — and records which path answered. Earlier
+    // cases parsed real workbooks through this same wrapper, so its call
+    // history starts empty for this one.
+    const read = vi.mocked(XLSX.read);
+    read.mockClear();
+    read.mockImplementation(() => {
+      throw new Error('XLSX.read was reached');
+    });
+    try {
+      await userEvent.click(toggleFor('broken.xls'));
+
+      const note = await within(panel('broken.xls')).findByRole('alert');
+      expect(note).toHaveTextContent('This attachment could not be previewed');
+      // The guard follows the preview kind, not the `.xlsx` extension: bytes
+      // that claim to be a zip but carry no end record would otherwise reach
+      // SheetJS's zip reader on the main thread and freeze the tab.
+      expect(read).not.toHaveBeenCalled();
+      // The row is untouched: a failed preview is not a failed download.
+      expect(screen.getByRole('button', { name: 'Download broken.xls' })).toBeInTheDocument();
+    } finally {
+      restoreXlsxRead();
+    }
   });
 
   it('shows an image through a blob URL and revokes it when the preview closes', async () => {
@@ -355,7 +703,7 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     expect(revoked).toEqual([]);
 
     await userEvent.click(closeToggleFor('shot.png'));
-    expect(screen.queryByRole('region', { name: 'Preview of shot.png' })).not.toBeInTheDocument();
+    expect(screen.queryByRole('dialog')).not.toBeInTheDocument();
     expect(revoked).toEqual(['blob:preview-1']);
   });
 

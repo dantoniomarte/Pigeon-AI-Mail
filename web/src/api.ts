@@ -6,6 +6,8 @@
  * The key lives in localStorage and never leaves the device otherwise.
  */
 
+import type { WorkBook } from 'xlsx';
+
 export const API_KEY_STORAGE = 'pigeon_api_key';
 export const FROM_STORAGE = 'pigeon_from';
 
@@ -2331,11 +2333,20 @@ export const PREVIEW_TEXT_MAX_CHARS = 512 * 1024;
 export const PREVIEW_PAGE_CAP = 20;
 
 /**
+ * Rows and columns a tabular preview paints, CSV and spreadsheet alike.
+ *
+ * Enough to recognise the sheet, not enough to build an unbounded table from a
+ * hostile export: 500 x 40 cells is already more than anyone reads in a reader.
+ */
+export const PREVIEW_TABLE_MAX_ROWS = 500;
+export const PREVIEW_TABLE_MAX_COLUMNS = 40;
+
+/**
  * What a preview can render, derived from the stored filename.
  *
  * `null` (nothing here matches) is the download-only answer.
  */
-export type PreviewKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'csv' | 'image';
+export type PreviewKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'csv' | 'sheet' | 'image';
 
 /**
  * Extension → kind, and nothing else.
@@ -2344,8 +2355,10 @@ export type PreviewKind = 'pdf' | 'docx' | 'markdown' | 'text' | 'csv' | 'image'
  * is id/filename/size), so dispatch is by extension. That is a choice about
  * RENDERING, never about trust: every renderer below treats the bytes as
  * hostile input, so a `.pdf` that is really HTML fails to parse instead of
- * executing. `ppt`/`pptx` are deliberately absent — no vetted renderer means
- * download only.
+ * executing. `xlsx`/`xls` are read by the vendored SheetJS (a CDN tarball
+ * pinned by version and integrity, never the npm package, which is frozen at
+ * vulnerable 0.18.5). `ppt`/`pptx` are deliberately absent: no vetted renderer
+ * means download only (see the note in `AttachmentPreview.tsx`).
  */
 const PREVIEW_EXTENSIONS: Record<PreviewKind, readonly string[]> = {
   pdf: ['pdf'],
@@ -2353,6 +2366,7 @@ const PREVIEW_EXTENSIONS: Record<PreviewKind, readonly string[]> = {
   markdown: ['md', 'markdown'],
   text: ['txt', 'log', 'json'],
   csv: ['csv', 'tsv'],
+  sheet: ['xlsx', 'xls'],
   image: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg'],
 };
 
@@ -2514,6 +2528,193 @@ function detectDelimiter(text: string): string {
     }
   }
   return best[0];
+}
+
+/** A cell's address, zero-based (what `sheetPreviewRows` walks). */
+interface CellAddress {
+  row: number;
+  column: number;
+}
+
+/** `A1`, `$B$7` or `C3:E9`: the reference form an `!ref` carries. */
+const CELL_ADDRESS = /^\$?([A-Za-z]+)\$?(\d+)$/;
+
+/** Decode one cell reference, `null` when it is not one. */
+function decodeCellAddress(reference: string): CellAddress | null {
+  const match = CELL_ADDRESS.exec(reference.trim());
+  if (match === null) {
+    return null;
+  }
+  const [, letters, digits] = match;
+  let column = 0;
+  for (const character of letters.toUpperCase()) {
+    column = column * 26 + (character.charCodeAt(0) - 64);
+  }
+  return { row: Number.parseInt(digits, 10) - 1, column: column - 1 };
+}
+
+/** Decode the `!ref` of a sheet into its top-left and bottom-right corners. */
+function decodeCellRange(
+  reference: string,
+): { start: CellAddress; end: CellAddress } | null {
+  const [first, second] = reference.split(':');
+  const start = decodeCellAddress(first ?? '');
+  if (start === null) {
+    return null;
+  }
+  const end = second === undefined ? start : decodeCellAddress(second);
+  if (end === null) {
+    return null;
+  }
+  return {
+    start: {
+      row: Math.min(start.row, end.row),
+      column: Math.min(start.column, end.column),
+    },
+    end: {
+      row: Math.max(start.row, end.row),
+      column: Math.max(start.column, end.column),
+    },
+  };
+}
+
+/** `0` → `A`, `26` → `AA`: the column letters of a cell address. */
+function columnName(index: number): string {
+  let name = '';
+  let rest = index + 1;
+  while (rest > 0) {
+    const digit = (rest - 1) % 26;
+    name = String.fromCharCode(65 + digit) + name;
+    rest = Math.floor((rest - digit) / 26);
+  }
+  return name;
+}
+
+/** The one cell shape this reader touches (a structural subset of SheetJS's). */
+interface SheetCell {
+  t?: string;
+  v?: unknown;
+  w?: string;
+}
+
+/** Largest possible zip trailer: the 22-byte end record plus a 64 KiB comment. */
+const ZIP_TRAILER_WINDOW = 22 + 0xffff;
+
+/**
+ * Whether `bytes` carry a zip end-of-central-directory record (`PK\x05\x06`).
+ *
+ * A `.xlsx` is a zip archive, and its end record is the structural proof the
+ * archive is complete. The check exists because SheetJS 0.20.3 does not fail
+ * fast on a truncated one: a 12-byte `PK\x03\x04` local header makes its zip
+ * reader spin without ever returning (a download cut short, or a crafted file,
+ * would freeze the tab — the parse runs on the main thread). The record lives
+ * at most 22 bytes from the end plus a comment of up to 64 KiB, so the scan is
+ * bounded by the trailer window rather than by the file size.
+ */
+export function hasZipEndRecord(bytes: Uint8Array): boolean {
+  const start = Math.max(0, bytes.length - ZIP_TRAILER_WINDOW);
+  for (let index = start; index + 4 <= bytes.length; index += 1) {
+    if (
+      bytes[index] === 0x50 &&
+      bytes[index + 1] === 0x4b &&
+      bytes[index + 2] === 0x05 &&
+      bytes[index + 3] === 0x06
+    ) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** What one sheet of a workbook renders as. */
+export interface SheetPreview {
+  rows: string[][];
+  /** True when a cap (rows, columns or rendered characters) left data out. */
+  truncated: boolean;
+}
+
+/**
+ * Reduce one sheet of a workbook to the rows a table can paint.
+ *
+ * Bounded on four axes, all of them chosen before a single cell is read: the
+ * sheet's `!ref` gives the used range, of which only
+ * [`PREVIEW_TABLE_MAX_ROWS`] x [`PREVIEW_TABLE_MAX_COLUMNS`] cells are ever
+ * addressed (a workbook declaring a million rows costs nothing here), and the
+ * cell text a sheet contributes is capped at [`PREVIEW_TEXT_MAX_CHARS`] — the
+ * same budget the CSV preview paints — so a workbook of enormous strings cannot
+ * materialise megabytes of DOM. Any of the four leaving data out raises
+ * `truncated`, which is what the truncation notice reports.
+ *
+ * Cells are read as **text**, never as markup: `w` is the formatted value the
+ * parser already produced (dates, percentages, currency as Excel shows them).
+ * SheetJS CE never evaluates a formula, and the component renders the strings
+ * through React, so a cell spelling `<script>` stays characters.
+ */
+export function sheetPreviewRows(workbook: WorkBook, sheetName?: string): SheetPreview {
+  const name = sheetName ?? workbook.SheetNames[0];
+  const sheet = name === undefined ? undefined : workbook.Sheets[name];
+  const reference = sheet?.['!ref'];
+  const range = typeof reference === 'string' ? decodeCellRange(reference) : null;
+  if (sheet === undefined || range === null) {
+    // An empty sheet (and a sheet whose `!ref` is missing or unparsable):
+    // nothing to paint, nothing hidden.
+    return { rows: [], truncated: false };
+  }
+  const lastRow = Math.min(range.end.row, range.start.row + PREVIEW_TABLE_MAX_ROWS - 1);
+  const lastColumn = Math.min(
+    range.end.column,
+    range.start.column + PREVIEW_TABLE_MAX_COLUMNS - 1,
+  );
+  let truncated = range.end.row > lastRow || range.end.column > lastColumn;
+  const rows: string[][] = [];
+  let rendered = 0;
+  for (let row = range.start.row; row <= lastRow; row += 1) {
+    const cells: string[] = [];
+    let rowChars = 0;
+    for (let column = range.start.column; column <= lastColumn; column += 1) {
+      const cell = sheet[`${columnName(column)}${row + 1}`] as SheetCell | undefined;
+      const raw = sheetCellText(cell);
+      const text = raw.slice(0, PREVIEW_TEXT_MAX_CHARS);
+      if (text.length < raw.length) {
+        truncated = true;
+      }
+      cells.push(text);
+      rowChars += text.length;
+    }
+    // The character budget applies to every row, the first one included: a
+    // header row made of enormous cells is as much a reason to stop as any
+    // other, and skipping it would let a sheet paint 512 KiB of cells the
+    // budget says it cannot afford. Truncation is reported either way, so the
+    // reader is never shown a shorter table that claims to be complete.
+    if (rendered + rowChars > PREVIEW_TEXT_MAX_CHARS) {
+      truncated = true;
+      break;
+    }
+    rendered += rowChars;
+    rows.push(cells);
+  }
+  return { rows, truncated };
+}
+
+/** The text of one cell: the formatted value when present, the raw one otherwise. */
+function sheetCellText(cell: SheetCell | undefined): string {
+  if (cell === undefined || cell === null) {
+    return '';
+  }
+  if (typeof cell.w === 'string') {
+    return cell.w;
+  }
+  const value = cell.v;
+  if (typeof value === 'string') {
+    return value;
+  }
+  if (typeof value === 'number' || typeof value === 'boolean') {
+    return String(value);
+  }
+  if (value instanceof Date) {
+    return value.toISOString();
+  }
+  return '';
 }
 
 /**

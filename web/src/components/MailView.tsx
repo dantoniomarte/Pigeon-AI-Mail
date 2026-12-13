@@ -1083,9 +1083,10 @@ export default function MailView({
                         </button>
                       </span>
                     ) : null}
-                    {/* Preview toggle (Gitea #188): offered only for the types
-                        the client renders without trusting the bytes, and it
-                        never opens itself. */}
+                    {/* Preview trigger (Gitea #188, Gitea #190): offered only
+                        for the types the client renders without trusting the
+                        bytes, and it never opens itself — it opens the modal
+                        viewer, which the attachment owns. */}
                     <AttachmentPreview
                       apiKey={apiKey}
                       messageId={message.id}

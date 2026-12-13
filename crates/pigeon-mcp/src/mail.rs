@@ -9,6 +9,10 @@
 //! prove ownership first: an id from another mailbox must fail here, because the
 //! store's `set_message_folder`/`set_message_read` take a bare row id.
 
+use std::collections::HashMap;
+use std::sync::{LazyLock, Mutex};
+use std::time::{Duration, Instant};
+
 use base64::Engine as _;
 use pigeon_api::db::ApiDb;
 use pigeon_core::types::MessageFolder;
@@ -577,6 +581,73 @@ pub fn decrypt_owned_message(
 
 // ---------------------------------------------------------------- helpers
 
+/// How long a failed scan suppresses the next attempt for the same message.
+///
+/// The window the HTTP detail read applies (`pigeon-api`'s
+/// `EXTRACTION_FAILURE_COOLDOWN`), kept at the same 60 s so the two transports
+/// answer "recently failed" identically (Gitea #190 S5).
+const EXTRACTION_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
+
+/// Messages whose lazy extraction failed recently, and when.
+///
+/// A failed scan leaves the completion marker unset — it wrote nothing, so it
+/// has nothing to mark — and that is what makes the next read retry. Without a
+/// memo the retry pays the whole cost every time: the read would decrypt, parse
+/// and re-seal up to 35 MiB of parts only to fail at the same write. This
+/// remembers the failure for [`EXTRACTION_FAILURE_COOLDOWN`], per account and
+/// message, so a read inside the window answers "not scanned" without doing the
+/// work.
+///
+/// In-process state, deliberately not a database column: it suppresses repeated
+/// **work** after a failure, never a first attempt, and a process that restarts
+/// may retry immediately.
+static EXTRACTION_FAILURES: LazyLock<Mutex<HashMap<(i64, i64), Instant>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// When this message's last failed extraction was recorded, if that failure is
+/// still inside its cooldown window.
+fn recent_extraction_failure(account_id: i64, message_id: i64) -> Option<Instant> {
+    let failures = EXTRACTION_FAILURES.lock().ok()?;
+    failures
+        .get(&(account_id, message_id))
+        .copied()
+        .filter(|failed_at| failed_at.elapsed() < EXTRACTION_FAILURE_COOLDOWN)
+}
+
+/// Open (or restart) this message's cooldown window.
+fn remember_extraction_failure(account_id: i64, message_id: i64) {
+    insert_extraction_failure(account_id, message_id, Instant::now());
+}
+
+/// Record one window, dropping the windows that already closed.
+///
+/// A poisoned memo must not fail a read: the cooldown is an optimisation, so the
+/// read retries (and logs) exactly as it did before the memo existed. Pruning
+/// keeps a long-lived process from growing the map without bound — every entry
+/// it drops is one whose cooldown ended.
+fn insert_extraction_failure(account_id: i64, message_id: i64, at: Instant) {
+    let Ok(mut failures) = EXTRACTION_FAILURES.lock() else {
+        return;
+    };
+    let now = Instant::now();
+    failures.retain(|_, failed_at| now.duration_since(*failed_at) < EXTRACTION_FAILURE_COOLDOWN);
+    failures.insert((account_id, message_id), at);
+}
+
+/// [`remember_extraction_failure`] with the clock injected: expiry is a 60 s
+/// window, so a test backdates an entry instead of waiting for one.
+#[cfg(test)]
+fn remember_extraction_failure_at(account_id: i64, message_id: i64, at: Instant) {
+    insert_extraction_failure(account_id, message_id, at);
+}
+
+/// Close this message's cooldown window: the scan wrote, so nothing is owed.
+fn forget_extraction_failure(account_id: i64, message_id: i64) {
+    if let Ok(mut failures) = EXTRACTION_FAILURES.lock() {
+        failures.remove(&(account_id, message_id));
+    }
+}
+
 /// Extract and store the attachments of a **historical** inbound message.
 ///
 /// The MCP mirror of the HTTP detail read's lazy extraction (Gitea #150 S10),
@@ -590,29 +661,68 @@ pub fn decrypt_owned_message(
 /// Failure is not fatal to the read: the attachment list stays as it was and the
 /// body is still returned, and the next authorized read retries. Denying an
 /// agent its mail because a part could not be stored would be the worse outcome.
+///
+/// A failure is remembered for [`EXTRACTION_FAILURE_COOLDOWN`] instead of being
+/// retried on every read — the same window, for the same reason, as the HTTP
+/// detail read (Gitea #190 S5): `get_message`/`download_attachment` are exactly
+/// as expensive to fail as the HTTP read, and an agent that retries a broken
+/// message in a loop must not pay the parse and the re-seal each time.
 fn lazy_extract_attachments(api_db: &ApiDb, actor: &aux::Actor, opened: &OpenedMessage) {
     if opened.message.direction != pigeon_core::Direction::In {
         return;
     }
-    match pigeon_api::attachments::extract_missing(
-        api_db,
-        actor.account_id,
-        opened.message.id,
-        &opened.content_key,
-        &opened.document,
-    ) {
-        Ok(outcome) if outcome.scanned => tracing::debug!(
-            message_id = opened.message.id,
-            stored = outcome.stored,
-            skipped_parts = outcome.skipped_parts,
-            "lazily extracted the attachments of a historical inbound message"
-        ),
-        Ok(_) => {}
-        Err(error) => tracing::warn!(
-            %error,
-            message_id = opened.message.id,
-            "could not lazily extract the attachments; the read continues without them"
-        ),
+    lazy_extract_attachments_with(actor.account_id, opened.message.id, || {
+        pigeon_api::attachments::extract_missing(
+            api_db,
+            actor.account_id,
+            opened.message.id,
+            &opened.content_key,
+            &opened.document,
+        )
+    });
+}
+
+/// [`lazy_extract_attachments`] with the scan injected.
+///
+/// The tests drive this seam with a closure that fails the way a store write
+/// fails (a read-only database, a full disk, `SQLITE_BUSY`), because the
+/// behaviour worth pinning — one attempt per cooldown window — belongs to this
+/// wrapper rather than to the parser. Production always goes through
+/// [`lazy_extract_attachments`].
+fn lazy_extract_attachments_with(
+    account_id: i64,
+    message_id: i64,
+    extract: impl FnOnce() -> Result<pigeon_api::attachments::AttachmentExtraction, StoreError>,
+) {
+    if recent_extraction_failure(account_id, message_id).is_some() {
+        // Inside the window: answer from the rows already stored and stay
+        // quiet. The attempt that opened the window already logged the failure;
+        // logging again per skipped read would turn one broken write into a
+        // warning per tool call.
+        return;
+    }
+    match extract() {
+        Ok(outcome) => {
+            // The scan wrote, so nothing is owed: the next read runs it again
+            // (which for a completed message is one marker query).
+            forget_extraction_failure(account_id, message_id);
+            if outcome.scanned {
+                tracing::debug!(
+                    message_id = message_id,
+                    stored = outcome.stored,
+                    skipped_parts = outcome.skipped_parts,
+                    "lazily extracted the attachments of a historical inbound message"
+                );
+            }
+        }
+        Err(error) => {
+            remember_extraction_failure(account_id, message_id);
+            tracing::warn!(
+                %error,
+                message_id = message_id,
+                "could not lazily extract the attachments; the read continues without them and the scan retries after the cooldown"
+            );
+        }
     }
 }
 
@@ -717,4 +827,97 @@ fn normalize_addresses(
             .map(ToString::to_string)
             .collect::<Vec<_>>(),
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use pigeon_api::attachments::AttachmentExtraction;
+
+    /// The failure a store write reports (read-only database, full disk,
+    /// `SQLITE_BUSY`): what the read degrades to "not scanned" for.
+    fn store_write_failure() -> StoreError {
+        StoreError::Corrupt("the attachment rows could not be written".to_string())
+    }
+
+    #[test]
+    fn a_failed_extraction_is_not_retried_inside_the_cooldown() {
+        let account_id = 90_001;
+        let message_id = 9_001;
+        let mut attempts = 0usize;
+        let mut failing = || {
+            attempts += 1;
+            Err::<AttachmentExtraction, StoreError>(store_write_failure())
+        };
+
+        lazy_extract_attachments_with(account_id, message_id, &mut failing);
+        // The second authorized read lands inside the 60 s window: it answers
+        // from the rows already stored instead of decrypting, parsing and
+        // re-sealing the same document only to fail at the same write.
+        lazy_extract_attachments_with(account_id, message_id, &mut failing);
+
+        assert_eq!(attempts, 1, "the cooldown must suppress the second scan");
+        forget_extraction_failure(account_id, message_id);
+    }
+
+    #[test]
+    fn a_failure_older_than_the_cooldown_is_retried() {
+        let account_id = 90_002;
+        let message_id = 9_002;
+        // A window that already closed: the memo suppresses repeated work after
+        // a failure, never the retry that follows the cooldown.
+        remember_extraction_failure_at(
+            account_id,
+            message_id,
+            Instant::now() - EXTRACTION_FAILURE_COOLDOWN - Duration::from_secs(1),
+        );
+        assert!(recent_extraction_failure(account_id, message_id).is_none());
+
+        let mut attempts = 0usize;
+        let mut failing = || {
+            attempts += 1;
+            Err::<AttachmentExtraction, StoreError>(store_write_failure())
+        };
+        lazy_extract_attachments_with(account_id, message_id, &mut failing);
+
+        assert_eq!(attempts, 1, "a closed window retries the scan");
+        forget_extraction_failure(account_id, message_id);
+    }
+
+    #[test]
+    fn a_successful_extraction_is_not_memoized() {
+        let account_id = 90_003;
+        let message_id = 9_003;
+        let mut attempts = 0usize;
+        let mut succeeding = || {
+            attempts += 1;
+            Ok::<_, StoreError>(AttachmentExtraction {
+                scanned: false,
+                stored: 0,
+                skipped_parts: 0,
+            })
+        };
+
+        lazy_extract_attachments_with(account_id, message_id, &mut succeeding);
+        lazy_extract_attachments_with(account_id, message_id, &mut succeeding);
+
+        // A read of an already-scanned message costs one marker query: there is
+        // nothing to suppress, so nothing is remembered.
+        assert_eq!(attempts, 2);
+        assert!(recent_extraction_failure(account_id, message_id).is_none());
+    }
+
+    #[test]
+    fn the_window_is_keyed_by_account_and_message() {
+        let account_id = 90_004;
+        let message_id = 9_004;
+        remember_extraction_failure(account_id, message_id);
+
+        // Neither another message nor the same id in another account inherits
+        // the window.
+        assert!(recent_extraction_failure(account_id, message_id + 1).is_none());
+        assert!(recent_extraction_failure(account_id + 1, message_id).is_none());
+        forget_extraction_failure(account_id, message_id);
+        assert!(recent_extraction_failure(account_id, message_id).is_none());
+    }
 }

@@ -949,12 +949,6 @@ body {
   transition: opacity var(--dur-1) var(--ease);
 }
 
-@media (hover: hover) {
-  .mail-group__list li:hover .mail-row__time {
-    opacity: 0;
-  }
-}
-
 .mail-row__subject {
   display: -webkit-box;
   -webkit-box-orient: vertical;
@@ -1680,23 +1674,104 @@ body {
   margin-top: 8px;
 }
 
-/* Inline attachment preview (Gitea #188). The panel is a full-width row inside
-   the attachment <li>: the toggle sits in the row, the preview breaks below it,
-   so a tall preview never pushes the next attachment out of the list. */
+/* Attachment preview modal (Gitea #190 S3). The preview used to be a panel
+   inside the attachment row, which read like part of the message; it is now a
+   real modal viewer: a scrim over the app, a dialog that owns the focus, and a
+   header with the filename and the ways out. The rendered content keeps its own
+   classes (`__frame`, `__pdf`, ...) so the security-relevant markup and its
+   styling stay identical. */
 .attachment-preview__actions {
   display: flex;
   align-items: center;
   margin-left: auto;
 }
 
-.attachment-preview {
-  flex: 1 1 100%;
-  min-width: 0;
-  margin-top: 4px;
+.attachment-modal {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  display: grid;
+  place-items: center;
+  padding: 20px;
+  background: color-mix(in srgb, color-mix(in srgb, var(--text) 44%, black) 48%, transparent);
+  backdrop-filter: blur(7px);
+  -webkit-backdrop-filter: blur(7px);
+}
+
+/* The scrim ink is theme-stable by design, like the compose overlay: 44% of the
+   light ink and 76% of the dark page background land on the same near-black. */
+:root[data-theme='dark'] .attachment-modal {
+  background: color-mix(in srgb, color-mix(in srgb, var(--bg) 76%, black) 48%, transparent);
+}
+
+.attachment-modal__dialog {
+  display: flex;
+  flex-direction: column;
+  width: min(920px, 100%);
+  max-height: min(90vh, 880px);
   border: 1px solid var(--border);
-  border-radius: var(--radius-btn);
+  border-radius: 16px;
   background: var(--surface);
+  box-shadow: var(--shadow-lg);
   overflow: hidden;
+  outline: none;
+}
+
+.attachment-modal__head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: none;
+  padding: 11px 12px 11px 16px;
+  border-bottom: 1px solid var(--border);
+  background: linear-gradient(180deg, var(--surface), var(--surface-2));
+}
+
+/* The filename is the dialog's accessible name: it truncates on screen, never
+   in the accessibility tree (`title` carries the full value). */
+.attachment-modal__title {
+  flex: 1 1 auto;
+  min-width: 0;
+  margin: 0;
+  overflow: hidden;
+  color: var(--text);
+  font-size: 14px;
+  font-weight: 620;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.attachment-modal__actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex: none;
+}
+
+.attachment-modal__body {
+  display: flex;
+  flex-direction: column;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: auto;
+}
+
+/* Inside the viewer the content fills the body instead of capping itself at the
+   height of an inline panel. */
+.attachment-modal__body .attachment-preview__frame {
+  flex: 1 1 auto;
+  min-height: 420px;
+  height: auto;
+}
+
+.attachment-modal__body .attachment-preview__pdf {
+  flex: 1 1 auto;
+  max-height: none;
+}
+
+.attachment-modal__body .attachment-preview__text,
+.attachment-modal__body .attachment-preview__table-wrap {
+  max-height: none;
 }
 
 .attachment-preview__note {
@@ -3836,22 +3911,38 @@ body[data-motion='on'] .compose__tool:active:not(:disabled) {
 }
 
 /* ---------------------------------------------------------------------------
-   Row actions (read/spam/trash/delete) — appear on hover / when selected
+   Row actions (read/spam/trash/delete) — keyboard reveal below the date, hover
+   reveal in the corner (Gitea #190, R3-001)
+
+   The panel is absolutely positioned, and revealing it in the row's top-right
+   corner hides the date of the message the reader has just opened. The contract
+   therefore separates the two reveals:
+
+   - keyboard: focus anywhere inside the row shows the panel *below* the date
+     row, on any pointer (`li:focus-within`);
+   - fine-pointer hover: the panel goes to the top-right corner, and only then
+     does the date yield its slot.
+
+   Selection alone reveals nothing, and a pointer that never hovers never gets
+   the corner panel: the reader carries the same actions with visible labels.
    --------------------------------------------------------------------------- */
 
 .mail-group__list li {
   position: relative;
 }
 
+/* The panel's chrome lives here rather than in the hover block: the keyboard
+   reveal is pointer-independent, and a second copy of the box would let the two
+   reveals drift apart. Hidden until something reveals it, and hidden must also
+   mean unclickable, so a stray press never lands on an invisible button. */
 .mail-row__actions {
   position: absolute;
-  top: 8px;
+  top: auto;
+  bottom: 6px;
   right: 8px;
-  display: flex;
+  display: none;
   gap: 2px;
   opacity: 0;
-  /* Invisible must also mean unclickable: on a touch screen a tap meant for the
-     row would otherwise land on a delete button nobody can see. */
   pointer-events: none;
   transition: opacity 0.15s ease;
   background: var(--surface);
@@ -3861,29 +3952,31 @@ body[data-motion='on'] .compose__tool:active:not(:disabled) {
   box-shadow: var(--shadow-xs);
 }
 
-.mail-group__list li:hover .mail-row__actions,
-.mail-row.is-selected ~ .mail-row__actions,
-li:focus-within .mail-row__actions {
+/* Keyboard (R3-001): focus anywhere inside the row reveals the panel. It has to
+   be `li:focus-within`, not `.mail-row__actions:focus-within` — the panel is
+   display:none until something reveals it, so the focus can never arrive from
+   inside it; the row button is the way in. Sitting below the date row is what
+   keeps the date on screen while the panel is up. */
+.mail-group__list li:focus-within .mail-row__actions {
+  display: flex;
   opacity: 1;
   pointer-events: auto;
 }
 
-/* Touch screens have no hover, so the actions stay visible and tappable. */
-@media (hover: none) {
-  .mail-row__actions {
+@media (hover: hover) and (pointer: fine) {
+  /* A genuine hover takes the panel back to the row's top-right corner, where
+     it covers the date slot — and only then does the date yield. */
+  .mail-group__list li:hover .mail-row__actions {
+    display: flex;
+    top: 8px;
+    bottom: auto;
     opacity: 1;
     pointer-events: auto;
   }
 
-  /* The pill is permanently visible on touch: reserve the gutter it needs
-     and give each target the 32px floor. */
-  .mail-row {
-    padding-right: 126px;
-  }
-
-  .row-action {
-    width: 32px;
-    height: 32px;
+  /* The one state in which the date gives up its slot. */
+  .mail-group__list li:hover .mail-row__time {
+    opacity: 0;
   }
 }
 

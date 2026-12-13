@@ -63,6 +63,9 @@ export interface MailListProps {
   onDeliveredFilter?: (address: string | null) => void;
   onMarkRead?: (id: string, read: boolean) => void;
   onMove?: (id: string, folder: 'inbox' | 'spam' | 'trash') => void;
+  /** Permanent delete (`DELETE /v1/messages/{id}`). A list row only offers it
+   *  in Sent and Trash — never in Inbox/Spam, where trashing is recoverable —
+   *  and always behind a two-step arm (Gitea #190). */
   onDelete?: (id: string) => void;
   /** Bulk variants: the same per-message endpoints, applied to a whole selection.
    *  Each resolves with what the server accepted, so the selection can keep the
@@ -208,7 +211,8 @@ export default function MailList({
   const [bulkBusy, setBulkBusy] = useState(false);
   // Two-step confirm, like the drafts list: a bulk delete is irreversible.
   const [confirmDelete, setConfirmDelete] = useState(false);
-  // A sent row's delete is permanent too: the first click arms only that row.
+  // A list row's permanent delete (Sent, Trash) has no trash behind it: the
+  // first click arms only that row, the second one deletes (Gitea #190).
   const [armedDeleteId, setArmedDeleteId] = useState<string | null>(null);
   const masterRef = useRef<HTMLInputElement | null>(null);
   // Sent mail is metadata-only on /v1/emails: the PATCH/DELETE message routes
@@ -821,7 +825,14 @@ export default function MailList({
                             </span>
                           </span>
                         </button>
-                        {(view !== 'sent' && (onMarkRead || onMove || onDelete)) || (view === 'sent' && onDelete) ? (
+                        {/* Row actions (Gitea #190 S2): a mailbox row offers
+                            read state, spam and trash — never the permanent
+                            delete, which skips the trash and destroyed mail
+                            from a single stray click. Permanent delete is a
+                            list action only in Sent and Trash, and always
+                            two-step. */}
+                        {(view !== 'sent' && (onMarkRead !== undefined || onMove !== undefined)) ||
+                        (onDelete !== undefined && (view === 'sent' || view === 'trash')) ? (
                           <span className="mail-row__actions">
                             {onMarkRead && view !== 'sent' ? (
                               <button
@@ -868,20 +879,19 @@ export default function MailList({
                                 <Trash2 size={14} />
                               </button>
                             ) : null}
-                            {onDelete ? (
+                            {onDelete !== undefined && (view === 'sent' || view === 'trash') ? (
                               <button
                                 type="button"
                                 tabIndex={selected ? 0 : -1}
                                 className="row-action row-action--danger"
                                 onClick={(event) => {
                                   event.stopPropagation();
-                                  // Sent rows arm a confirmation first: the
-                                  // delete is permanent (no trash) and a
-                                  // single mis-click must not destroy mail.
-                                  // The inbox row keeps its single-click
-                                  // pattern, which already routed through
-                                  // the trash flow.
-                                  if (view === 'sent' && armedDeleteId !== item.id) {
+                                  // Permanent delete has no trash behind it, so
+                                  // every list row arms a confirmation first:
+                                  // a single mis-click must not destroy mail
+                                  // (Sent keeps the pattern, Trash gained it —
+                                  // Gitea #190).
+                                  if (armedDeleteId !== item.id) {
                                     setArmedDeleteId(item.id);
                                     return;
                                   }
@@ -889,12 +899,12 @@ export default function MailList({
                                   onDelete(item.id);
                                 }}
                                 aria-label={
-                                  view === 'sent' && armedDeleteId === item.id
+                                  armedDeleteId === item.id
                                     ? t('mail.confirmDelete')
                                     : t('mail.deleteForever')
                                 }
                                 title={
-                                  view === 'sent' && armedDeleteId === item.id
+                                  armedDeleteId === item.id
                                     ? t('mail.confirmDelete')
                                     : t('mail.deleteForever')
                                 }

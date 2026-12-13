@@ -1,20 +1,28 @@
 /// <reference types="vite/client" />
 import { useCallback, useEffect, useId, useMemo, useRef, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { useTranslation } from 'react-i18next';
+import { Download, ExternalLink, X } from 'lucide-react';
 
 import type { PDFDocumentProxy } from 'pdfjs-dist';
+import type { WorkBook } from 'xlsx';
 
 import {
   type AttachmentMeta,
   type PreviewKind,
   PREVIEW_PAGE_CAP,
+  PREVIEW_TABLE_MAX_COLUMNS,
+  PREVIEW_TABLE_MAX_ROWS,
   PREVIEW_TEXT_MAX_CHARS,
   attachmentExtension,
   buildPreviewFrame,
   canPreviewAttachment,
+  downloadBlob,
   fetchAttachment,
+  hasZipEndRecord,
   parseDelimitedRows,
   previewKindFor,
+  sheetPreviewRows,
 } from '../api';
 
 /**
@@ -27,11 +35,6 @@ import {
  * which is the CVE-2024-4367 class this design is built against.
  */
 export const PREVIEW_FRAME_SANDBOX = '';
-
-/** Rows and columns a CSV preview paints: enough to recognise the sheet, not
- *  enough to build an unbounded table from a hostile export. */
-const PREVIEW_CSV_MAX_ROWS = 500;
-const PREVIEW_CSV_MAX_COLUMNS = 40;
 
 /**
  * Absolute same-origin URL of a pdfjs helper table (trailing slash required).
@@ -129,11 +132,37 @@ const PREVIEW_ALLOWED_ATTR = ['href', 'title', 'colspan', 'rowspan', 'start', 'd
 /** Only absolute http(s)/mailto links survive; no `javascript:`, no `data:`. */
 const PREVIEW_ALLOWED_URI = /^(?:https?:\/\/|mailto:)/i;
 
+/**
+ * What the modal's focus trap cycles through (Gitea #190 S3).
+ *
+ * The trap is a real one: Tab on the last control wraps to the first and
+ * Shift+Tab on the first wraps to the last, so the focus can never leave the
+ * dialog for the reader behind it.
+ */
+const DIALOG_FOCUSABLE = [
+  'a[href]',
+  'button:not([disabled])',
+  'input:not([disabled])',
+  'select:not([disabled])',
+  'textarea:not([disabled])',
+  '[tabindex]:not([tabindex="-1"])',
+].join(',');
+
+/**
+ * How long an "Open in new tab" blob URL outlives the dialog (Gitea #190 R4-002).
+ *
+ * A minute is far longer than a tab needs to read its bytes and far shorter than
+ * a session, so the URL is comfortably revoked without waiting on the tab — the
+ * webmail never learns whether the browser kept it.
+ */
+const OPENED_TAB_URL_REVOKE_DELAY_MS = 60_000;
+
 /** What a preview holds once its bytes have been turned into something. */
 type PreviewPayload =
   | { kind: 'image'; url: string; revoke: boolean }
   | { kind: 'text'; text: string; truncated: boolean }
   | { kind: 'table'; rows: string[][]; truncated: boolean }
+  | { kind: 'sheet'; workbook: WorkBook; sheets: string[] }
   | { kind: 'frame'; html: string }
   | { kind: 'pdf'; document: PDFDocumentProxy; pages: number; capped: boolean };
 
@@ -205,6 +234,17 @@ function prettyJson(text: string): string {
   }
 }
 
+/**
+ * Whether `bytes` open with the zip signature (`PK`), i.e. claim to be an archive.
+ *
+ * The distinction matters for the sheet guard below: a legacy BIFF `.xls` is an
+ * OLE2 compound file (its own magic) and never takes SheetJS down the zip path,
+ * so it must not be held to a zip trailer it cannot have.
+ */
+function claimsZipArchive(bytes: Uint8Array): boolean {
+  return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
+}
+
 /** Turn bytes into a payload, per kind. Dynamic imports keep the reader lean. */
 async function buildPayload(
   kind: PreviewKind,
@@ -239,17 +279,48 @@ async function buildPayload(
     const capped = raw.slice(0, PREVIEW_TEXT_MAX_CHARS);
     // Read one row past the cap: a sheet that ends exactly at the cap is not
     // truncated, while one that continues past it is.
-    const parsed = parseDelimitedRows(capped, { maxRows: PREVIEW_CSV_MAX_ROWS + 1 });
-    const rows = parsed.slice(0, PREVIEW_CSV_MAX_ROWS);
+    const parsed = parseDelimitedRows(capped, { maxRows: PREVIEW_TABLE_MAX_ROWS + 1 });
+    const rows = parsed.slice(0, PREVIEW_TABLE_MAX_ROWS);
     return {
       kind: 'table',
       rows,
       // All three limits feed the one notice: byte cap, row cap and column cap.
       truncated:
         raw.length > capped.length ||
-        parsed.length > PREVIEW_CSV_MAX_ROWS ||
-        rows.some((row) => row.length > PREVIEW_CSV_MAX_COLUMNS),
+        parsed.length > PREVIEW_TABLE_MAX_ROWS ||
+        rows.some((row) => row.length > PREVIEW_TABLE_MAX_COLUMNS),
     };
+  }
+  if (kind === 'sheet') {
+    const bytes = new Uint8Array(await readBlobBytes(blob));
+    // A truncated workbook archive (a download cut short, a crafted 12-byte
+    // "zip") sends SheetJS's zip reader into a loop instead of an error, which
+    // would freeze the reader: the parse runs on the main thread. The guard is
+    // keyed on the preview kind, never on the `.xlsx` extension, because the
+    // parser dispatches on the content: the same truncated zip renamed `.xls`
+    // would reach the same reader. Bytes that claim to be a zip must therefore
+    // carry the end-of-central-directory record that proves the archive is
+    // complete; a BIFF `.xls` is an OLE2 container, not a zip, and goes to the
+    // parser untouched.
+    if (claimsZipArchive(bytes) && !hasZipEndRecord(bytes)) {
+      throw new Error('incomplete sheet archive');
+    }
+    // SheetJS is a lazy chunk like every other parser: a reader that never
+    // opens a workbook never downloads it. It is handed the raw byte array (an
+    // archive parser over a string would be wrong), formulas are not requested
+    // (CE never evaluates them either), and `cellHTML: false` keeps the
+    // library from building the HTML strings this reader would refuse to use.
+    const XLSX = await import('xlsx');
+    const workbook = XLSX.read(bytes, {
+      type: 'array',
+      cellFormula: false,
+      cellHTML: false,
+      cellStyles: false,
+      bookVBA: false,
+    });
+    // The parse succeeded but there is no sheet to paint: an empty workbook is
+    // shown as an empty table, not as a failure.
+    return { kind: 'sheet', workbook, sheets: [...workbook.SheetNames] };
   }
   if (kind === 'markdown' || kind === 'docx') {
     const [{ default: DOMPurify }, { default: MarkdownIt }, mammoth] = await Promise.all([
@@ -400,7 +471,29 @@ function PdfPage({
   );
 }
 
-/** One attachment's inline preview: a "View"/"Close preview" toggle + panel. */
+/**
+ * `ppt`/`pptx` never reach this component: presentation files are download-only,
+ * on purpose (Gitea #190 S6 / T5).
+ *
+ * None of the client-side OOXML presentation renderers meets the bar pdfjs,
+ * mammoth and SheetJS cleared (pure JS/WASM, no `eval`, maintained, no known
+ * CVE against the version we would pin). Evaluated in December 2026:
+ * `@aiden0z/pptx-renderer` (154 stars, one maintainer, first release
+ * 2026-02-28) and `pptx-glimpse` (14 stars, one maintainer, 54 releases in seven
+ * months) build live HTML/SVG DOM out of slide XML — a larger surface than DOCX,
+ * which only survives a hand-written DOMPurify allowlist — with no audit, no
+ * security policy and no CVE history to consult; `pptx-wasm` isolates better
+ * (Rust/WASM) but is a 0-star project with four npm releases in three weeks;
+ * `pptx-preview` ships `eval` in its bundle and has no repository. None of them
+ * reads legacy binary `.ppt`, so half the dispatch would stay unimplemented even
+ * if one were trusted. A half-audited parser fed by a sender is a worse trade
+ * than a download the user opens in the application that owns the format; a
+ * follow-up issue covers re-evaluation. The same decision is recorded in
+ * `docs/API.md` (attachment previews).
+ *
+ * What the component does hold: one attachment's secure preview inside a
+ * WAI-ARIA modal dialog.
+ */
 export default function AttachmentPreview({
   apiKey,
   messageId,
@@ -408,22 +501,42 @@ export default function AttachmentPreview({
   scheme = 'light',
 }: AttachmentPreviewProps): JSX.Element | null {
   const { t } = useTranslation();
-  const panelId = useId();
+  const dialogId = useId();
+  const titleId = useId();
   const kind = previewKindFor(attachment.filename);
   const extension = attachmentExtension(attachment.filename);
   // Previews never auto-open: a link in a message must not be enough to make
   // the client parse hostile bytes.
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<PreviewStatus>({ state: 'loading' });
+  // The bytes behind the viewer, as soon as they arrived: the header's
+  // Download/Open-in-new-tab actions reuse them instead of fetching again, and
+  // they stay usable even when the renderer (not the transfer) failed.
+  const [sourceBlob, setSourceBlob] = useState<Blob | null>(null);
   // Every object URL this preview created, revoked on close and on unmount.
   const objectUrls = useRef<string[]>([]);
+  // Blob URLs handed to the browser's own viewer in another tab (Gitea #190
+  // R4-002). They are released too, but on a delay — see `openInNewTab`.
+  const openedTabUrls = useRef<string[]>([]);
   const pdfDocument = useRef<PDFDocumentProxy | null>(null);
+  // Focus choreography: the trigger opens, the dialog takes over and hands the
+  // focus back to the trigger when it closes.
+  const triggerRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
 
   const releaseResources = useCallback(() => {
     for (const url of objectUrls.current) {
       URL.revokeObjectURL(url);
     }
     objectUrls.current = [];
+    // A tab opened from this dialog may still be reading its bytes: revoking
+    // here would leave the user with an empty tab. The revoke is deferred, not
+    // skipped — every URL is still released, so no blob outlives the session.
+    for (const url of openedTabUrls.current) {
+      window.setTimeout(() => URL.revokeObjectURL(url), OPENED_TAB_URL_REVOKE_DELAY_MS);
+    }
+    openedTabUrls.current = [];
+    setSourceBlob(null);
     const document = pdfDocument.current;
     pdfDocument.current = null;
     if (document !== null) {
@@ -455,6 +568,7 @@ export default function AttachmentPreview({
         if (cancelled) {
           return;
         }
+        setSourceBlob(blob);
         const payload = await buildPayload(kind, blob, extension, scheme);
         if (cancelled) {
           // The panel was closed while the bytes were parsing.
@@ -489,18 +603,106 @@ export default function AttachmentPreview({
     setOpen(false);
     releaseResources();
     setStatus({ state: 'loading' });
+    // The trigger outlives the dialog, so it can take the focus back right
+    // away: closing a modal must never drop the focus on the document body.
+    triggerRef.current?.focus();
   }, [releaseResources]);
 
   // Closing the reader (or the whole message) releases the bytes with it.
   useEffect(() => releaseResources, [releaseResources]);
 
-  const toggle = useCallback(() => {
-    if (open) {
-      close();
+  const openDialog = useCallback(() => {
+    setOpen(true);
+  }, []);
+
+  /* Modal behaviour (Gitea #190 S3): while the dialog is up the page behind it
+     does not scroll, the focus starts inside it, Escape closes it, Tab cycles
+     inside it, and the press on the backdrop (never a press inside) closes it
+     too. */
+  useEffect(() => {
+    if (!open) {
       return;
     }
-    setOpen(true);
-  }, [close, open]);
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    dialogRef.current?.focus();
+    return () => {
+      document.body.style.overflow = previousOverflow;
+    };
+  }, [open]);
+
+  useEffect(() => {
+    if (!open) {
+      return;
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key === 'Escape') {
+        event.preventDefault();
+        close();
+        return;
+      }
+      if (event.key !== 'Tab') {
+        return;
+      }
+      const dialog = dialogRef.current;
+      if (dialog === null) {
+        return;
+      }
+      const focusable = [...dialog.querySelectorAll<HTMLElement>(DIALOG_FOCUSABLE)];
+      if (focusable.length === 0) {
+        event.preventDefault();
+        dialog.focus();
+        return;
+      }
+      const first = focusable[0] as HTMLElement;
+      const last = focusable[focusable.length - 1] as HTMLElement;
+      const active = document.activeElement;
+      if (event.shiftKey) {
+        if (active === first || !dialog.contains(active)) {
+          event.preventDefault();
+          last.focus();
+        }
+        return;
+      }
+      if (active === last || !dialog.contains(active)) {
+        event.preventDefault();
+        first.focus();
+      }
+    };
+    document.addEventListener('keydown', onKeyDown);
+    return () => document.removeEventListener('keydown', onKeyDown);
+  }, [open, close]);
+
+  /** Save the bytes already in hand (the viewer fetched them to render them). */
+  const downloadSource = useCallback(() => {
+    if (sourceBlob === null) {
+      return;
+    }
+    downloadBlob(sourceBlob, attachment.filename);
+  }, [attachment.filename, sourceBlob]);
+
+  /**
+   * Hand a PDF to the browser's own viewer in a new tab.
+   *
+   * The URL is a `blob:` of this document only — no CDN, no server route. A PDF
+   * opened from it is decoded by the browser's PDF viewer, which cannot script
+   * this page's origin, and its document policy is inherited from the creator
+   * (this page's CSP).
+   *
+   * Its revoke is deferred to [`OPENED_TAB_URL_REVOKE_DELAY_MS`] (Gitea #190
+   * R4-002): the tab that was just opened reads the bytes asynchronously, so a
+   * dialog closed right after the click would revoke the URL before the PDF
+   * loaded and leave an empty tab. The delay is bounded — the URL is still
+   * revoked, it just outlives the dialog by a minute.
+   */
+  const openInNewTab = useCallback(() => {
+    if (sourceBlob === null) {
+      return;
+    }
+    const url = URL.createObjectURL(new Blob([sourceBlob], { type: 'application/pdf' }));
+    openedTabUrls.current.push(url);
+    window.open(url, '_blank', 'noopener,noreferrer');
+  }, [sourceBlob]);
 
   const label = useMemo(
     () => t('mail.attachmentPreviewTitle', { filename: attachment.filename }),
@@ -516,39 +718,99 @@ export default function AttachmentPreview({
       <span className="attachment-preview__actions">
         <button
           type="button"
+          ref={triggerRef}
           className="attachment__action"
-          onClick={toggle}
+          onClick={openDialog}
+          aria-haspopup="dialog"
           aria-expanded={open}
-          aria-controls={panelId}
-          aria-label={
-            open
-              ? t('mail.attachmentPreviewCloseLabel', { filename: attachment.filename })
-              : t('mail.attachmentPreviewOpenLabel', { filename: attachment.filename })
-          }
+          aria-controls={dialogId}
+          aria-label={t('mail.attachmentPreviewOpenLabel', { filename: attachment.filename })}
         >
-          {open ? t('mail.attachmentPreviewClose') : t('mail.attachmentPreviewOpen')}
+          {t('mail.attachmentPreviewOpen')}
         </button>
       </span>
-      {open ? (
-        <div
-          className={`attachment-preview attachment-preview--${kind}`}
-          id={panelId}
-          role="region"
-          aria-label={label}
-        >
-          {status.state === 'loading' ? (
-            <p className="attachment-preview__note" role="status">
-              {t('mail.attachmentPreviewLoading')}
-            </p>
-          ) : status.state === 'error' ? (
-            <p className="attachment-preview__note" role="alert">
-              {t('mail.attachmentPreviewError')}
-            </p>
-          ) : (
-            <PreviewBody payload={status.payload} label={label} attachment={attachment} />
-          )}
-        </div>
-      ) : null}
+      {open
+        ? createPortal(
+            <div
+              className="attachment-modal"
+              onMouseDown={(event) => {
+                // A press on the scrim must not move the focus before the
+                // close handler hands it back to the trigger.
+                if (event.target === event.currentTarget) {
+                  event.preventDefault();
+                }
+              }}
+              onClick={(event) => {
+                // A click on the scrim dismisses; a click inside the dialog (a
+                // text selection, a scroll drag) never does.
+                if (event.target === event.currentTarget) {
+                  close();
+                }
+              }}
+            >
+              <div
+                ref={dialogRef}
+                className="attachment-modal__dialog"
+                id={dialogId}
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby={titleId}
+                tabIndex={-1}
+              >
+                <header className="attachment-modal__head">
+                  <h2 className="attachment-modal__title" id={titleId} title={attachment.filename}>
+                    {attachment.filename}
+                  </h2>
+                  <div className="attachment-modal__actions">
+                    {kind === 'pdf' ? (
+                      <button
+                        type="button"
+                        className="btn btn--ghost btn--small"
+                        onClick={openInNewTab}
+                        disabled={sourceBlob === null}
+                      >
+                        <ExternalLink size={14} aria-hidden="true" />
+                        {t('mail.attachmentPreviewOpenTab')}
+                      </button>
+                    ) : null}
+                    <button
+                      type="button"
+                      className="btn btn--ghost btn--small"
+                      onClick={downloadSource}
+                      disabled={sourceBlob === null}
+                    >
+                      <Download size={14} aria-hidden="true" />
+                      {t('mail.attachmentPreviewDownload')}
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn attachment-modal__close"
+                      onClick={close}
+                      aria-label={t('mail.attachmentPreviewCloseLabel', { filename: attachment.filename })}
+                      title={t('mail.attachmentPreviewClose')}
+                    >
+                      <X size={16} aria-hidden="true" />
+                    </button>
+                  </div>
+                </header>
+                <div className={`attachment-modal__body attachment-preview--${kind}`}>
+                  {status.state === 'loading' ? (
+                    <p className="attachment-preview__note" role="status">
+                      {t('mail.attachmentPreviewLoading')}
+                    </p>
+                  ) : status.state === 'error' ? (
+                    <p className="attachment-preview__note" role="alert">
+                      {t('mail.attachmentPreviewError')}
+                    </p>
+                  ) : (
+                    <PreviewBody payload={status.payload} label={label} attachment={attachment} />
+                  )}
+                </div>
+              </div>
+            </div>,
+            document.body,
+          )
+        : null}
     </>
   );
 }
@@ -578,36 +840,10 @@ function PreviewBody({
     );
   }
   if (payload.kind === 'table') {
-    const [header, ...rows] = payload.rows;
-    return (
-      <div className="attachment-preview__table-wrap">
-        <table className="attachment-preview__table">
-          {header !== undefined ? (
-            <thead>
-              <tr>
-                {header.slice(0, PREVIEW_CSV_MAX_COLUMNS).map((cell, index) => (
-                  <th scope="col" key={index}>
-                    {cell}
-                  </th>
-                ))}
-              </tr>
-            </thead>
-          ) : null}
-          <tbody>
-            {rows.map((row, rowIndex) => (
-              <tr key={rowIndex}>
-                {row.slice(0, PREVIEW_CSV_MAX_COLUMNS).map((cell, cellIndex) => (
-                  <td key={cellIndex}>{cell}</td>
-                ))}
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {payload.truncated ? (
-          <p className="attachment-preview__note">{t('mail.attachmentPreviewTruncated')}</p>
-        ) : null}
-      </div>
-    );
+    return <PreviewTable rows={payload.rows} truncated={payload.truncated} />;
+  }
+  if (payload.kind === 'sheet') {
+    return <SheetBody workbook={payload.workbook} sheets={payload.sheets} />;
   }
   if (payload.kind === 'frame') {
     // Library-rendered HTML (docx, markdown): sanitized by DOMPurify, then
@@ -638,5 +874,97 @@ function PreviewBody({
         </p>
       ) : null}
     </div>
+  );
+}
+
+/**
+ * One tabular payload (a CSV sheet or a worksheet) painted as a table.
+ *
+ * Every cell is a string rendered by React, so the table can never carry
+ * markup: the bytes are data, and data is escaped. Both paths share this
+ * component so the two caps (`PREVIEW_TABLE_MAX_ROWS`/`_COLUMNS`) and the one
+ * truncation notice can never drift apart.
+ */
+function PreviewTable({
+  rows,
+  truncated,
+}: {
+  rows: string[][];
+  truncated: boolean;
+}): JSX.Element {
+  const { t } = useTranslation();
+  const [header, ...body] = rows;
+  return (
+    <div className="attachment-preview__table-wrap">
+      <table className="attachment-preview__table">
+        {header !== undefined ? (
+          <thead>
+            <tr>
+              {header.slice(0, PREVIEW_TABLE_MAX_COLUMNS).map((cell, index) => (
+                <th scope="col" key={index}>
+                  {cell}
+                </th>
+              ))}
+            </tr>
+          </thead>
+        ) : null}
+        <tbody>
+          {body.map((row, rowIndex) => (
+            <tr key={rowIndex}>
+              {row.slice(0, PREVIEW_TABLE_MAX_COLUMNS).map((cell, cellIndex) => (
+                <td key={cellIndex}>{cell}</td>
+              ))}
+            </tr>
+          ))}
+        </tbody>
+      </table>
+      {truncated ? (
+        <p className="attachment-preview__note">{t('mail.attachmentPreviewTruncated')}</p>
+      ) : null}
+    </div>
+  );
+}
+
+/**
+ * A parsed workbook: its first sheet, plus a selector when it carries more.
+ *
+ * The workbook stays in memory for as long as the dialog is open and the rows
+ * are re-derived per sheet by [`sheetPreviewRows`], which is where the row,
+ * column and character caps apply — a wide or long sheet cannot paint an
+ * unbounded table, and the reader only ever renders what it shows.
+ */
+function SheetBody({
+  workbook,
+  sheets,
+}: {
+  workbook: WorkBook;
+  sheets: string[];
+}): JSX.Element {
+  const { t } = useTranslation();
+  const [selected, setSelected] = useState(0);
+  const name = sheets[selected] ?? sheets[0];
+  const preview = useMemo(() => sheetPreviewRows(workbook, name), [workbook, name]);
+  return (
+    <>
+      {sheets.length > 1 ? (
+        <label className="attachment-preview__sheet">
+          <span className="attachment-preview__sheet-label">
+            {t('mail.attachmentPreviewSheet')}
+          </span>
+          <select
+            className="attachment-preview__sheet-select"
+            value={selected}
+            onChange={(event) => setSelected(Number(event.target.value))}
+          >
+            {sheets.map((sheet, index) => (
+              <option key={sheet} value={index}>
+                {sheet}
+              </option>
+            ))}
+          </select>
+        </label>
+      ) : null}
+      <PreviewTable rows={preview.rows} truncated={preview.truncated} />
+    </>
   );
 }

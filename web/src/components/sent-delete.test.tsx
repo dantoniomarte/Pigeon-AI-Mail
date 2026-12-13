@@ -8,7 +8,7 @@ import MailView from './MailView';
 const bulkOutcome = (): Promise<{ applied: string[]; failed: string[] }> =>
   Promise.resolve({ applied: [], failed: [] });
 
-function mailListProps(view: 'inbox' | 'sent'): MailListProps {
+function mailListProps(view: 'inbox' | 'sent' | 'trash'): MailListProps {
   return {
     view,
     items: [
@@ -66,20 +66,46 @@ describe('sent folder deletion', () => {
     expect(onDelete).toHaveBeenCalledWith('row-1');
   });
 
-  it('keeps inbox row actions single-click and untouched', async () => {
+  it('offers read, spam and trash on an inbox row — never a permanent delete', async () => {
     const user = userEvent.setup();
     const onDelete = vi.fn();
-    render(<MailList {...mailListProps('inbox')} onDelete={onDelete} />);
-    await user.click(screen.getByRole('button', { name: 'Delete permanently' }));
-    expect(onDelete).toHaveBeenCalledWith('row-1');
-  });
+    const onMarkRead = vi.fn();
+    const onMove = vi.fn();
+    render(
+      <MailList
+        {...mailListProps('inbox')}
+        onDelete={onDelete}
+        onMarkRead={onMarkRead}
+        onMove={onMove}
+      />,
+    );
 
-  it('keeps the full inbox row actions untouched', () => {
-    render(<MailList {...mailListProps('inbox')} />);
+    // Gitea #190 S2: the list row cannot skip the trash any more, even though
+    // the host hands the list a delete handler for the Trash/Sent views.
     expect(screen.getByRole('button', { name: 'Mark as read' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Report spam' })).toBeInTheDocument();
     expect(screen.getByRole('button', { name: 'Move to trash' })).toBeInTheDocument();
-    expect(screen.getByRole('button', { name: 'Delete permanently' })).toBeInTheDocument();
+    expect(screen.queryByRole('button', { name: 'Delete permanently' })).not.toBeInTheDocument();
+
+    // The reachable actions are the recoverable ones.
+    await user.click(screen.getByRole('button', { name: 'Move to trash' }));
+    expect(onMove).toHaveBeenCalledWith('row-1', 'trash');
+    expect(onMarkRead).not.toHaveBeenCalled();
+    expect(onDelete).not.toHaveBeenCalled();
+  });
+
+  it('deletes from a trash row in two steps, like a sent row', async () => {
+    const user = userEvent.setup();
+    const onDelete = vi.fn();
+    render(<MailList {...mailListProps('trash')} onDelete={onDelete} />);
+
+    // Gitea #190 S2: permanent delete from a list row exists only in Trash and
+    // Sent, and the trash view gained the arm-before-delete pattern sent rows
+    // already had.
+    await user.click(screen.getByRole('button', { name: 'Delete permanently' }));
+    expect(onDelete).not.toHaveBeenCalled();
+    await user.click(screen.getByRole('button', { name: 'Confirm' }));
+    expect(onDelete).toHaveBeenCalledWith('row-1');
   });
 
   it('offers a two-step delete inside the sent reader', async () => {
