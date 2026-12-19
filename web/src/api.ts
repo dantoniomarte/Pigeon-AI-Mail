@@ -1043,14 +1043,19 @@ const URL_PATTERN = /https?:\/\/[^\s<>"')\]]+|www\.[^\s<>"')\]]+/gi;
     `rgb(${c.r}, ${c.g}, ${c.b})`;
 
   /// Text color for a preserved surface: the sender's declared color when it
-  /// still clears 3:1 against the composited fill (button chips are bold/large
-  /// text and the sender's palette is the intent), else black/white by
-  /// luminance.
+  /// still clears 4.5:1 against the composited fill (the sender's palette is
+  /// the intent, but legibility wins), else black/white by luminance.
+  const MIN_TEXT_CONTRAST = 4.5;
+
   const textForFill = (fill: ParsedFill, declared: string | null): string => {
     const bg = compositedFill(fill);
     if (declared !== null) {
       const fg = parseFill(declared);
-      if (fg !== null && fg.a >= 0.5 && contrastRatio({ r: fg.r, g: fg.g, b: fg.b }, bg) >= 3) {
+      if (
+        fg !== null &&
+        fg.a >= 0.5 &&
+        contrastRatio({ r: fg.r, g: fg.g, b: fg.b }, bg) >= MIN_TEXT_CONTRAST
+      ) {
         return normalize({ r: fg.r, g: fg.g, b: fg.b });
       }
     }
@@ -1085,16 +1090,60 @@ const URL_PATTERN = /https?:\/\/[^\s<>"')\]]+|www\.[^\s<>"')\]]+/gi;
     return match !== null ? match[1].trim() : null;
   };
 
-  /// Preserve only surfaces that read as intentional painted controls:
-  /// a declared fill with real opacity and SHORT button/chip-like text
-  /// (JD-B-005 — long-text containers stay neutralized, no dark glare).
+  /// Preserve surfaces that read as intentional painted controls: a declared
+  /// fill with real opacity and SHORT button/chip-like text (JD-B-005 — long
+  /// neutral containers stay neutralized, no dark glare). Saturated fills are
+  /// handled separately below regardless of text length.
   const SURFACE_MAX_TEXT = 40;
+
+  /// Chroma (max-min channel) above which a declared fill is treated as a
+  /// coloured surface rather than a near-white/grey neutral. HSL saturation
+  /// overstates near-white tints (e.g. #f0f2f5 reads S=0.2 with only 5/255
+  /// chroma), so the absolute channel spread is used. 12 catches the real
+  /// tinted rows (#e8f0fe=22, #f0f4ff=15) and warning box (#fffbf0=15) while
+  /// leaving near-white greys (<=7) neutral.
+  const SURFACE_CHROMA_THRESHOLD = 12;
+
+  const fillChroma = (fill: ParsedFill): number =>
+    Math.max(fill.r, fill.g, fill.b) - Math.min(fill.r, fill.g, fill.b);
+
+  const isSaturatedFill = (fill: ParsedFill): boolean =>
+    fillChroma(fill) >= SURFACE_CHROMA_THRESHOLD;
+
+  const rgbToHsl = (c: { r: number; g: number; b: number }): { h: number; s: number; l: number } => {
+    const r = c.r / 255;
+    const g = c.g / 255;
+    const b = c.b / 255;
+    const max = Math.max(r, g, b);
+    const min = Math.min(r, g, b);
+    const l = (max + min) / 2;
+    const d = max - min;
+    if (d === 0) return { h: 0, s: 0, l };
+    const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+    let h: number;
+    if (max === r) h = ((g - b) / d + (g < b ? 6 : 0)) * 60;
+    else if (max === g) h = ((b - r) / d + 2) * 60;
+    else h = ((r - g) / d + 4) * 60;
+    return { h, s, l };
+  };
+
+  /// Dark-mode equivalent of a saturated fill: same hue (and saturation),
+  /// lightness clamped into the dark surface range so the band reads as an
+  /// intentional dark surface instead of a bright patch.
+  const DARK_SURFACE_MAX_LIGHTNESS = 0.22;
+
+  const darkVariant = (fill: ParsedFill): { r: number; g: number; b: number } => {
+    const hsl = rgbToHsl(fill);
+    return hslToRgb(hsl.h, hsl.s, Math.min(hsl.l, DARK_SURFACE_MAX_LIGHTNESS));
+  };
 
   // Dark mode is not "strip all paint": intentional painted surfaces — CTA
   // buttons whose fill lives on the enclosing cell (bgcolor/inline, the
   // "Visit group"/"View profile" pattern), OTP code chips, header bands with
-  // short titles — are PRESERVED with luminance-picked contrasting text,
-  // while every long-text container stays neutralized by the override layer.
+  // short titles — are PRESERVED with luminance-picked contrasting text.
+  // Saturated fills (header bands, tinted rows, warning boxes) become dark
+  // variants of the same hue regardless of text length; neutral long-text
+  // containers stay neutralized by the override layer.
   const darkAdaptSurfaces = (document: Document): { html: string; keepCss: string } => {
     const rules: string[] = [];
     let kept = 0;
@@ -1103,16 +1152,21 @@ const URL_PATTERN = /https?:\/\/[^\s<>"')\]]+|www\.[^\s<>"')\]]+/gi;
       const fillValue = declaredFill(element);
       const fill = fillValue !== null ? parseFill(fillValue) : null;
       const text = (element.textContent ?? '').trim();
-      const isSurface =
+      const opaque = fill !== null && fill.a >= 0.5;
+      const saturated = opaque && fill !== null && isSaturatedFill(fill);
+      const shortNeutral =
+        opaque &&
         fill !== null &&
-        fill.a >= 0.5 &&
+        !saturated &&
         text.length > 0 &&
         text.length <= SURFACE_MAX_TEXT;
+      const isSurface = saturated || shortNeutral;
       if (isSurface && fill !== null) {
         kept += 1;
-        const textColor = textForFill(fill, declaredText(element));
+        const surfaceFill = saturated ? darkVariant(fill) : { r: fill.r, g: fill.g, b: fill.b };
+        const textColor = textForFill({ ...surfaceFill, a: 1 }, declaredText(element));
         // Normalized numeric emission only — never the sender's raw string.
-        const fillCss = normalize({ r: fill.r, g: fill.g, b: fill.b });
+        const fillCss = normalize(surfaceFill);
         element.setAttribute('data-pk', String(kept));
         rules.push(
           `[data-pk="${kept}"]{background-color:${fillCss}!important;color:${textColor}!important;-webkit-text-fill-color:${textColor}!important}` +

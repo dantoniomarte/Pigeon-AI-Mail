@@ -346,7 +346,7 @@ describe('dark scheme sender paint neutralization', () => {
     // a contrasting text color.
     expect(doc).not.toContain('style="color:#fff');
     expect(doc).not.toContain('-webkit-text-fill-color:transparent');
-    expect(doc).toContain('background-color:rgb(15, 107, 92)!important');
+    expect(doc).toContain('background-color:rgb(14, 98, 85)!important');
     expect(doc).toContain('color:#ffffff!important');
     // The markup and text remain.
     expect(doc).toContain('invisible risk');

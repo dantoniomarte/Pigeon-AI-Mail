@@ -5,6 +5,86 @@ import { describe, expect, it } from 'vitest';
 
 import { buildEmailFrame, decodeMimeWords, linkifyText } from './api';
 
+interface Rgb { r: number; g: number; b: number }
+
+const parseCssColor = (value: string): Rgb => {
+  const hex = /^#([0-9a-f]{6})$/i.exec(value.trim());
+  if (hex !== null) {
+    const digits = hex[1] ?? '';
+    return {
+      r: Number.parseInt(digits.slice(0, 2), 16),
+      g: Number.parseInt(digits.slice(2, 4), 16),
+      b: Number.parseInt(digits.slice(4, 6), 16),
+    };
+  }
+  const rgb = /^rgb\(\s*(\d+)\s*,\s*(\d+)\s*,\s*(\d+)\s*\)$/.exec(value.trim());
+  if (rgb !== null) {
+    return { r: Number(rgb[1]), g: Number(rgb[2]), b: Number(rgb[3]) };
+  }
+  throw new Error(`unparseable color: ${value}`);
+};
+
+const toHsl = ({ r, g, b }: Rgb): { h: number; s: number; l: number } => {
+  const rn = r / 255;
+  const gn = g / 255;
+  const bn = b / 255;
+  const max = Math.max(rn, gn, bn);
+  const min = Math.min(rn, gn, bn);
+  const l = (max + min) / 2;
+  const d = max - min;
+  if (d === 0) return { h: 0, s: 0, l };
+  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
+  let h: number;
+  if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
+  else if (max === gn) h = ((bn - rn) / d + 2) * 60;
+  else h = ((rn - gn) / d + 4) * 60;
+  return { h, s, l };
+};
+
+const hueDistance = (a: number, b: number): number => {
+  const diff = Math.abs(a - b) % 360;
+  return diff > 180 ? 360 - diff : diff;
+};
+
+const srgbChannel = (channel: number): number => {
+  const c = channel / 255;
+  return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
+};
+
+const relativeLuminance = ({ r, g, b }: Rgb): number =>
+  0.2126 * srgbChannel(r) + 0.7152 * srgbChannel(g) + 0.0722 * srgbChannel(b);
+
+const contrastRatio = (a: Rgb, b: Rgb): number => {
+  const la = relativeLuminance(a);
+  const lb = relativeLuminance(b);
+  const [hi, lo] = la > lb ? [la, lb] : [lb, la];
+  return (hi + 0.05) / (lo + 0.05);
+};
+
+const surfaceRules = (doc: string): Map<string, { bg: string; fg: string }> => {
+  const parsed = new DOMParser().parseFromString(doc, 'text/html');
+  const sheet = [...parsed.querySelectorAll('style')]
+    .map((node) => node.textContent ?? '')
+    .find((css) => css.includes('[data-pk='));
+  const rules = new Map<string, { bg: string; fg: string }>();
+  if (sheet === undefined) return rules;
+  const pattern =
+    /\[data-pk="(\d+)"\]\{background-color:(rgb\([^)]*\))!important;color:(#[0-9a-f]{6}|rgb\([^)]*\))!important;/g;
+  for (const match of sheet.matchAll(pattern)) {
+    const pk = match[1] ?? '';
+    rules.set(pk, { bg: match[2] ?? '', fg: match[3] ?? '' });
+  }
+  return rules;
+};
+
+const findElement = (parsed: Document, tag: string, text: string): Element => {
+  const match = Array.from(parsed.body.querySelectorAll(tag)).find((element) =>
+    (element.textContent ?? '').includes(text),
+  );
+  if (match === undefined) throw new Error(`missing ${tag} containing ${text}`);
+  return match;
+};
+
 describe('linkifyText', () => {
   it('splits text around an https url and keeps surrounding words', () => {
     expect(linkifyText('See https://ejemplo.com/a?b=1&c=2 now.')).toEqual([
@@ -145,13 +225,23 @@ describe('dark painted surfaces preservation', () => {
     '<a href="https://groups.example.com/visit" style="display:inline-block;padding:10px 16px;color:#ffffff;font-weight:600">Visit group</a>' +
     '</td></tr></table>';
 
-  it('keeps button-like cells painted with contrasting text in dark', () => {
+  it('keeps button-like cells painted with a dark variant and contrasting text in dark', () => {
     const doc = buildEmailFrame(visitGroup, false, 'dark');
     expect(doc).toContain('data-pk=');
-    expect(doc).toContain('background-color:rgb(24, 119, 242)!important');
+    // Saturated fills map to a dark variant of the same hue, not the bright
+    // light-mode fill.
+    expect(doc).not.toContain('background-color:rgb(24, 119, 242)!important');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const cell = parsed.body.querySelector('td[data-pk]');
+    const rule = surfaceRules(doc).get(cell?.getAttribute('data-pk') ?? '');
+    expect(rule).toBeDefined();
+    if (rule === undefined) throw new Error('missing surface rule');
+    const mapped = toHsl(parseCssColor(rule.bg));
+    const original = toHsl({ r: 24, g: 119, b: 242 });
+    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
+    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
     expect(doc).toContain('color:rgb(255, 255, 255)!important');
-    // The anchor itself is painted too, so the clickable area is the button.
-    expect(doc).toContain('data-pk=');
   });
 
   it('keeps OTP-style chips painted (light fill, dark text)', () => {
@@ -165,9 +255,9 @@ describe('dark painted surfaces preservation', () => {
     expect(doc).toMatch(/color:#111418!important/);
   });
 
-  it('neutralizes long-text containers (no dark glare)', () => {
+  it('neutralizes long-text neutral containers (no dark glare)', () => {
     const doc = buildEmailFrame(
-      '<div style="background:#0f6b5c;padding:18px"><p>' + 'x'.repeat(120) + '</p></div>',
+      '<div style="background:#f5f5f5;padding:18px"><p>' + 'x'.repeat(120) + '</p></div>',
       false,
       'dark',
     );
@@ -208,19 +298,26 @@ describe('dark painted surfaces preservation', () => {
     expect(doc).not.toContain('data-pk=');
   });
 
-  it('lets a nested CTA keep its own fill over the preserved card', () => {
+  it('lets a nested CTA keep its own dark variant over the preserved card', () => {
     const doc = buildEmailFrame(
       '<div style="background:#ffffff;padding:20px"><a style="background:#1877f2;color:#fff;padding:10px 14px">Confirm</a></div>',
       false,
       'dark',
     );
-    // The card is preserved (short text) AND the anchor is preserved: the
-    // anchor's own rule (0,1,0) must beat the :where() descendant rule.
-    expect(doc).toContain('background-color:rgb(24, 119, 242)!important');
-    expect(doc).toContain('background-color:rgb(255, 255, 255)!important');
-    // Order: card rule first, anchor rule after (document order).
-    const cardPos = doc.indexOf('background-color:rgb(255, 255, 255)!important');
-    const anchorPos = doc.indexOf('background-color:rgb(24, 119, 242)!important');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const rules = surfaceRules(doc);
+    const card = parsed.body.querySelector('div');
+    const anchor = parsed.body.querySelector('a');
+    const cardRule = rules.get(card?.getAttribute('data-pk') ?? '');
+    const anchorRule = rules.get(anchor?.getAttribute('data-pk') ?? '');
+    // The card stays a neutral short chip; the saturated anchor maps to a
+    // dark variant, and its own rule (0,1,0) beats the :where() descendant.
+    expect(cardRule?.bg).toBe('rgb(255, 255, 255)');
+    expect(anchorRule?.bg).toBeDefined();
+    expect(anchorRule?.bg).not.toBe('rgb(24, 119, 242)');
+    const cardPos = doc.indexOf(`[data-pk="${card?.getAttribute('data-pk')}"]{`);
+    const anchorPos = doc.indexOf(`[data-pk="${anchor?.getAttribute('data-pk')}"]{`);
+    expect(cardPos).toBeGreaterThanOrEqual(0);
     expect(anchorPos).toBeGreaterThan(cardPos);
   });
 
@@ -564,11 +661,19 @@ describe('email corpus render pins (S3)', () => {
     const light = buildEmailFrame(corpus('10-otp-chip.html'), false);
     expect(light).toContain('background:#eef2ff');
     expect(light).toContain('letter-spacing:6px');
-    // In dark the chip is a short-text painted surface, so the adapter keeps
-    // its fill instead of flattening it into the canvas.
+    // In dark the chip is a tinted (saturated) surface, so the adapter maps
+    // it to a dark variant instead of flattening it into the canvas.
     const dark = buildEmailFrame(corpus('10-otp-chip.html'), false, 'dark');
     expect(dark).toContain('data-pk="1"');
-    expect(dark).toContain('background-color:rgb(238, 242, 255)!important');
+    expect(dark).not.toContain('background-color:rgb(238, 242, 255)!important');
+    const rule = surfaceRules(dark).get('1');
+    expect(rule).toBeDefined();
+    if (rule === undefined) throw new Error('missing surface rule');
+    const mapped = toHsl(parseCssColor(rule.bg));
+    const original = toHsl({ r: 238, g: 242, b: 255 });
+    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
+    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
   });
 
   it('neutralizes the long light-painted surface in dark', () => {
@@ -619,5 +724,197 @@ describe('frame navigation gate (Gitea #119)', () => {
     expect(body).toContain('<p>Hi</p>');
     expect(doc.match(/http-equiv/g)).toHaveLength(1);
     expect(doc).toContain('Content-Security-Policy');
+  });
+});
+
+describe('dark mode coloured surfaces (Gitea #194)', () => {
+  // Synthetic mirror of the real "VPS Backup" message: a saturated header
+  // band with long text, tinted table rows, a light warning box, a long
+  // pure-white card and short white chips.
+  const fixture =
+    '<table width="100%">' +
+    '<tr><td style="background:#5574e5;color:#ffffff;padding:24px">' +
+    '<h1 style="margin:0;color:#ffffff">A Quick Reminder About Your VPS Backup</h1>' +
+    '<p style="margin:8px 0 0;color:#e8f0fe">Your weekly backup completed successfully and your server snapshot is stored safely.</p>' +
+    '</td></tr>' +
+    '<tr><td style="background:#e8f0fe;padding:12px">Backup status: completed at 03:00 UTC and verified against the offsite replica.</td></tr>' +
+    '<tr><td style="background:#f0f4ff;padding:12px">Next scheduled backup runs tomorrow morning at the same time.</td></tr>' +
+    '<tr><td style="background:#fffbf0;border-left:4px solid #f0b429;padding:12px">Warning: restore points older than thirty days are pruned automatically.</td></tr>' +
+    '<tr><td style="background:#ffffff;padding:12px">' +
+    'This pure white card carries a long paragraph of body copy so it must stay transparent in dark mode and let the dark canvas show through without a white glare.' +
+    '</td></tr>' +
+    '<tr><td><span style="background:#ffffff;padding:4px 8px;border-radius:4px">Backup OK</span></td></tr>' +
+    '</table>';
+
+  it('maps a saturated header band with long text to a dark variant of the same hue', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const header = findElement(parsed, 'td', 'A Quick Reminder About Your VPS Backup');
+    expect((header.textContent ?? '').trim().length).toBeGreaterThan(40);
+    const pk = header.getAttribute('data-pk');
+    expect(pk).not.toBeNull();
+    const rule = surfaceRules(doc).get(pk ?? '');
+    expect(rule).toBeDefined();
+    if (rule === undefined) throw new Error('missing header surface rule');
+    const original = toHsl({ r: 0x55, g: 0x74, b: 0xe5 });
+    const mapped = toHsl(parseCssColor(rule.bg));
+    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
+    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    expect(mapped.l).toBeLessThan(original.l);
+    expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('maps tinted table rows to dark tinted fills', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const rules = surfaceRules(doc);
+    const rows: [string, string][] = [
+      ['Backup status: completed at 03:00 UTC', '#e8f0fe'],
+      ['Next scheduled backup runs tomorrow morning at the same time.', '#f0f4ff'],
+    ];
+    for (const [text, hex] of rows) {
+      const cell = findElement(parsed, 'td', text);
+      expect((cell.textContent ?? '').trim().length, text).toBeGreaterThan(40);
+      const pk = cell.getAttribute('data-pk');
+      expect(pk, text).not.toBeNull();
+      const rule = rules.get(pk ?? '');
+      expect(rule, text).toBeDefined();
+      if (rule === undefined) throw new Error(`missing row surface rule for ${text}`);
+      const original = toHsl(parseCssColor(hex));
+      const mapped = toHsl(parseCssColor(rule.bg));
+      expect(hueDistance(mapped.h, original.h), text).toBeLessThanOrEqual(12);
+      expect(mapped.l, text).toBeLessThanOrEqual(0.23);
+      expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg)), text).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('maps a light warning box to a dark tinted fill', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const warning = findElement(parsed, 'td', 'Warning: restore points');
+    expect((warning.textContent ?? '').trim().length).toBeGreaterThan(40);
+    const pk = warning.getAttribute('data-pk');
+    expect(pk).not.toBeNull();
+    const rule = surfaceRules(doc).get(pk ?? '');
+    expect(rule).toBeDefined();
+    if (rule === undefined) throw new Error('missing warning surface rule');
+    const original = toHsl(parseCssColor('#fffbf0'));
+    const mapped = toHsl(parseCssColor(rule.bg));
+    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
+    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('keeps a pure white card with long text transparent', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const card = findElement(parsed, 'td', 'This pure white card');
+    expect((card.textContent ?? '').trim().length).toBeGreaterThan(40);
+    expect(card.getAttribute('data-pk')).toBeNull();
+    expect(card.getAttribute('style') ?? '').not.toContain('background');
+  });
+
+  it('keeps short white chips painted', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const chip = findElement(parsed, 'span', 'Backup OK');
+    const pk = chip.getAttribute('data-pk');
+    expect(pk).not.toBeNull();
+    const rule = surfaceRules(doc).get(pk ?? '');
+    expect(rule).toBeDefined();
+    if (rule === undefined) throw new Error('missing chip surface rule');
+    expect(rule.bg).toBe('rgb(255, 255, 255)');
+    expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('keeps every text run at >= 4.5:1 against its effective background in dark', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const rules = surfaceRules(doc);
+    const canvas = parseCssColor('#0f1117');
+    const defaultInk = parseCssColor('#e6edf3');
+    const linkInk = parseCssColor('#6cb2ff');
+    const runs: { text: string; fg: Rgb; bg: Rgb }[] = [];
+    for (const element of Array.from(parsed.body.querySelectorAll('*'))) {
+      const directText = Array.from(element.childNodes)
+        .filter((node) => node.nodeType === 3)
+        .map((node) => node.textContent ?? '')
+        .join('')
+        .trim();
+      if (directText.length === 0) continue;
+      let surface: Element | null = element;
+      let pk: string | null = null;
+      while (surface !== null) {
+        const attr = surface.getAttribute('data-pk');
+        if (attr !== null) {
+          pk = attr;
+          break;
+        }
+        surface = surface.parentElement;
+      }
+      const rule = pk !== null ? rules.get(pk) : undefined;
+      const fg = rule !== undefined ? parseCssColor(rule.fg) : element.closest('a') !== null ? linkInk : defaultInk;
+      const bg = rule !== undefined ? parseCssColor(rule.bg) : canvas;
+      runs.push({ text: directText, fg, bg });
+    }
+    expect(runs.length).toBeGreaterThan(0);
+    expect(runs.some((run) => run.bg !== canvas)).toBe(true);
+    for (const run of runs) {
+      expect(
+        contrastRatio(run.fg, run.bg),
+        `${run.text} (${JSON.stringify(run.fg)} on ${JSON.stringify(run.bg)})`,
+      ).toBeGreaterThanOrEqual(4.5);
+    }
+  });
+
+  it('leaves the light frame unchanged: no data-pk rules injected', () => {
+    const light = buildEmailFrame(fixture, false, 'light');
+    expect(light).not.toContain('data-pk');
+    expect(light).not.toContain('pigeon-dark-email');
+    expect(light).toContain('background:#5574e5');
+    expect(light).toContain('background:#e8f0fe');
+    expect(light).toContain('background:#f0f4ff');
+    expect(light).toContain('background:#fffbf0');
+    expect(light).toContain('background:#ffffff');
+    // Default scheme is light and byte-identical.
+    expect(buildEmailFrame(fixture, false)).toBe(light);
+  });
+
+  it('emits normalized data-pk rules only inside the dark layer', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const styles = [...parsed.querySelectorAll('style')].map((node) => node.textContent ?? '');
+    expect(styles[0]).not.toContain('[data-pk');
+    const surfaceSheets = styles.filter((css) => css.includes('[data-pk'));
+    expect(surfaceSheets).toHaveLength(1);
+    for (const css of surfaceSheets) {
+      expect(css.startsWith('@layer pigeon-dark-email{')).toBe(true);
+      expect(css.endsWith('}')).toBe(true);
+      const inner = css.slice('@layer pigeon-dark-email{'.length, -1);
+      const rules = inner.split('}').filter((part) => part.trim().length > 0);
+      expect(rules.length).toBeGreaterThan(0);
+      for (const rule of rules) {
+        expect(rule.startsWith('[data-pk="')).toBe(true);
+        const brace = rule.indexOf('{');
+        expect(brace).toBeGreaterThan(0);
+        const declarations = rule
+          .slice(brace + 1)
+          .split(';')
+          .filter((declaration) => declaration.trim().length > 0);
+        expect(declarations.length).toBeGreaterThan(0);
+        for (const declaration of declarations) {
+          expect(declaration.endsWith('!important'), declaration).toBe(true);
+        }
+        const selector = rule.slice(0, brace);
+        if (/^\[data-pk="\d+"\]$/.test(selector)) {
+          expect(rule).toMatch(/background-color:rgb\(\d+, \d+, \d+\)!important/);
+        }
+      }
+    }
+    // Sender raw fill strings never reach the emitted rules.
+    expect(doc).not.toContain('#5574e5');
+    expect(doc).not.toContain('#e8f0fe');
+    expect(doc).not.toContain('#f0f4ff');
+    expect(doc).not.toContain('#fffbf0');
   });
 });
