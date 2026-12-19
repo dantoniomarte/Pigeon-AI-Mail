@@ -72,6 +72,12 @@ export default defineConfig({
   base: './',
   publicDir: 'src/static',
   plugins: [react(), pdfjsAssets()],
+  // The sheet preview worker is a module worker that lazy-imports SheetJS
+  // (Gitea #192 S2): an ES-module worker build keeps that split as a real
+  // same-origin chunk instead of an IIFE blob.
+  worker: {
+    format: 'es',
+  },
   build: {
     outDir: 'dist',
     target: 'es2020',

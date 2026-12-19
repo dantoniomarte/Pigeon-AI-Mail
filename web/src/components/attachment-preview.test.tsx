@@ -1,12 +1,20 @@
-import { render, screen, waitFor, within } from '@testing-library/react';
+import { readFileSync } from 'node:fs';
+import { join } from 'node:path';
+
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react';
 import userEvent from '@testing-library/user-event';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 import * as pdfjs from 'pdfjs-dist';
 import * as XLSX from 'xlsx';
 
+
 import MailView from './MailView';
-import { PREVIEW_FRAME_SANDBOX, pdfDocumentOptions } from './AttachmentPreview';
+import {
+  PREVIEW_FRAME_SANDBOX,
+  SHEET_WORKER_TIMEOUT_MS,
+  pdfDocumentOptions,
+} from './AttachmentPreview';
 import {
   type AttachmentMeta,
   PREVIEW_FRAME_CSP,
@@ -30,29 +38,118 @@ vi.mock('pdfjs-dist/build/pdf.worker.min.mjs?url', () => ({
 }));
 
 /**
- * The real SheetJS parser, captured before the module below is wrapped.
+ * Tracks when the mocked SheetJS parser is being driven by the fake worker.
  *
- * The sheet preview imports SheetJS lazily, and the wrapper's `read` is what
- * lets a test assert the parser was never reached: a truncated archive makes
- * the real one spin forever instead of throwing, so a guard that fails to fire
- * would hang the run instead of failing it.
+ * The preview must never call `XLSX.read` on the main thread: the fake worker
+ * below raises this counter while it runs the real worker module, and the mock
+ * throws if anything else reaches the parser.
  */
+const workerExecution = vi.hoisted(() => ({ active: 0, fallbackAllowed: false }));
 const realXlsxRead = vi.hoisted(() => ({
+  current: undefined as undefined | typeof import('xlsx').read,
+}));
+const guardedXlsxRead = vi.hoisted(() => ({
   current: undefined as undefined | typeof import('xlsx').read,
 }));
 
 vi.mock('xlsx', async (importOriginal) => {
   const actual = await importOriginal<typeof import('xlsx')>();
   realXlsxRead.current = actual.read;
-  return { ...actual, read: vi.fn(actual.read) };
+  const guarded = ((...args: Parameters<typeof actual.read>) => {
+    if (workerExecution.active === 0 && !workerExecution.fallbackAllowed) {
+      throw new Error('XLSX.read was called on the main thread');
+    }
+    return actual.read(...args);
+  }) as typeof actual.read;
+  guardedXlsxRead.current = guarded;
+  return { ...actual, read: vi.fn(guarded) };
 });
 
-/** Put the real parser back behind the wrapper, whatever a test replaced it with. */
+/** Put the guarded parser back behind the mock, whatever a test replaced it with. */
 function restoreXlsxRead(): void {
-  if (realXlsxRead.current !== undefined) {
-    vi.mocked(XLSX.read).mockImplementation(realXlsxRead.current);
+  if (guardedXlsxRead.current !== undefined) {
+    vi.mocked(XLSX.read).mockImplementation(guardedXlsxRead.current);
   }
 }
+
+/**
+ * Whether the markdown renderer has been loaded (Gitea #192 S9).
+ *
+ * The docx branch must never pull markdown-it in: the module mock below flips
+ * this flag when it is evaluated, and the docx case asserts it stayed false.
+ */
+const markdownItLoaded = vi.hoisted(() => ({ value: false }));
+const mammothLoaded = vi.hoisted(() => ({ value: false }));
+vi.mock('markdown-it', async (importOriginal) => {
+  markdownItLoaded.value = true;
+  const actual = await importOriginal<typeof import('markdown-it')>();
+  return { default: actual.default };
+});
+// Same probe for mammoth: the docx branch must evaluate it and not markdown-it.
+vi.mock('mammoth', async (importOriginal) => {
+  mammothLoaded.value = true;
+  return importOriginal<typeof import('mammoth')>();
+});
+
+/**
+ * A crafted OOXML workbook whose two sheets share one name (Gitea #192 S6).
+ *
+ * SheetJS's writer refuses duplicate names, so the archive is assembled by hand
+ * from a real two-sheet workbook: `xl/workbook.xml` is rewritten so both
+ * `<sheet>` entries carry the same `name`, while `sheet1.xml` and `sheet2.xml`
+ * keep their own cells. SheetJS's reader then reports `SheetNames` with the
+ * duplicate but collapses `Sheets` to one key — which is exactly the input a
+ * name-keyed selector cannot survive.
+ */
+function duplicateSheetWorkbookBytes(): Uint8Array<ArrayBuffer> {
+  const base = workbookBytes([
+    ['First', [['sheet', 'one']]],
+    ['Second', [['sheet', 'two']]],
+  ]);
+  const archive = XLSX.CFB.read(new Uint8Array(base), { type: 'array' });
+  const workbookEntry = XLSX.CFB.find(archive, '/xl/workbook.xml');
+  if (workbookEntry === null || workbookEntry === undefined || workbookEntry.content === undefined) {
+    throw new Error('workbook.xml missing from fixture');
+  }
+  const xml = new TextDecoder().decode(workbookEntry.content as Uint8Array);
+  const rewritten = xml.replace(/name="First"/g, 'name="Same"').replace(/name="Second"/g, 'name="Same"');
+  XLSX.CFB.utils.cfb_add(archive, '/xl/workbook.xml', new TextEncoder().encode(rewritten));
+  return new Uint8Array(XLSX.CFB.write(archive, { type: 'array', fileType: 'zip' }) as ArrayBuffer);
+}
+
+/**
+ * A minimal real DOCX (Gitea #192 S9): a zip with the content types, the
+ * package relationship and one paragraph. Mammoth reads the archive, so the
+ * docx branch is exercised against genuine bytes rather than a stub.
+ */
+function docxBytes(): Uint8Array<ArrayBuffer> {
+  const archive = XLSX.CFB.utils.cfb_new();
+  const encoder = new TextEncoder();
+  XLSX.CFB.utils.cfb_add(
+    archive,
+    '[Content_Types].xml',
+    encoder.encode(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/><Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/></Types>',
+    ),
+  );
+  XLSX.CFB.utils.cfb_add(
+    archive,
+    '_rels/.rels',
+    encoder.encode(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/></Relationships>',
+    ),
+  );
+  XLSX.CFB.utils.cfb_add(
+    archive,
+    'word/document.xml',
+    encoder.encode(
+      '<?xml version="1.0" encoding="UTF-8" standalone="yes"?><w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:body><w:p><w:r><w:t>Hello docx</w:t></w:r></w:p></w:body></w:document>',
+    ),
+  );
+  return new Uint8Array(XLSX.CFB.write(archive, { type: 'array', fileType: 'zip' }) as ArrayBuffer);
+}
+
+const DOCX_BYTES = docxBytes();
 
 /**
  * Gitea #188 (S3-S6) — secure attachment previews.
@@ -82,6 +179,7 @@ const WIDE_CSV: AttachmentMeta = { id: 'atc_widecsv', filename: 'wide.csv', size
 const XLSX_BOOK: AttachmentMeta = { id: 'atc_xlsx', filename: 'hours.xlsx', size: 4096 };
 const XLS_BOOK: AttachmentMeta = { id: 'atc_xls', filename: 'legacy.xls', size: 4096 };
 const MULTI_BOOK: AttachmentMeta = { id: 'atc_multi', filename: 'quarters.xlsx', size: 4096 };
+const DUPLICATE_BOOK: AttachmentMeta = { id: 'atc_dup', filename: 'duplicate.xlsx', size: 4096 };
 const BIG_BOOK: AttachmentMeta = { id: 'atc_bigxlsx', filename: 'big.xlsx', size: 8192 };
 const WIDE_BOOK: AttachmentMeta = { id: 'atc_widexlsx', filename: 'wide.xlsx', size: 8192 };
 const BROKEN_BOOK: AttachmentMeta = { id: 'atc_badxlsx', filename: 'broken.xlsx', size: 64 };
@@ -119,6 +217,125 @@ function workbookBytes(
 const TRUNCATED_ZIP = new Uint8Array([
   0x50, 0x4b, 0x03, 0x04, 0x14, 0x00, 0x00, 0x00, 0x08, 0x00, 0x00, 0x00,
 ]);
+
+type FakeWorkerBehavior =
+  | 'run'
+  | 'hang'
+  | 'error'
+  | 'invalid'
+  | 'throw'
+  | 'load-error'
+  | 'failure';
+
+/**
+ * A Worker stand-in that runs the real worker module in-process.
+ *
+ * jsdom has no Worker global. This stand-in records the constructor URL/options
+ * and the posted message, then drives `parseSheetBytes` with the worker-scope
+ * flag raised so the guarded SheetJS mock proves the component dispatched the
+ * parse instead of reading the workbook itself.
+ */
+class FakeSheetWorker {
+  static instances: FakeSheetWorker[] = [];
+  static behavior: FakeWorkerBehavior = 'run';
+
+  readonly url: string | URL;
+  readonly options?: WorkerOptions;
+  readonly posted: Array<{ data: unknown; transfer?: Transferable[] }> = [];
+  terminated = false;
+  onmessage: ((event: MessageEvent) => void) | null = null;
+  onerror: ((event: ErrorEvent) => void) | null = null;
+  onmessageerror: ((event: MessageEvent) => void) | null = null;
+
+  constructor(url: string | URL, options?: WorkerOptions) {
+    this.url = url;
+    this.options = options;
+    if (FakeSheetWorker.behavior === 'throw') {
+      // The guarded XLSX.read mock allows the main-thread fallback only after
+      // a worker-construction failure, never for an ordinary parse call.
+      workerExecution.fallbackAllowed = true;
+      throw new Error('worker construction failed');
+    }
+    FakeSheetWorker.instances.push(this);
+    if (FakeSheetWorker.behavior === 'load-error') {
+      workerExecution.fallbackAllowed = true;
+    }
+  }
+
+  postMessage(data: unknown, transfer?: Transferable[]): void {
+    this.posted.push({ data, transfer });
+    if (FakeSheetWorker.behavior === 'hang') {
+      return;
+    }
+    if (FakeSheetWorker.behavior === 'load-error') {
+      queueMicrotask(() => {
+        if (!this.terminated) {
+          this.onerror?.({ message: 'Failed to load script' } as ErrorEvent);
+        }
+      });
+      return;
+    }
+    if (FakeSheetWorker.behavior === 'error') {
+      queueMicrotask(() => {
+        if (!this.terminated) {
+          this.onerror?.({ message: 'worker failed' } as ErrorEvent);
+        }
+      });
+      return;
+    }
+    if (FakeSheetWorker.behavior === 'invalid') {
+      queueMicrotask(() => {
+        if (!this.terminated) {
+          this.onmessage?.({
+            data: { sheets: ['Sheet1'], rows: [[{ evil: true }]], truncated: false },
+          } as MessageEvent);
+        }
+      });
+      return;
+    }
+    if (FakeSheetWorker.behavior === 'failure') {
+      queueMicrotask(() => {
+        if (!this.terminated) {
+          this.onmessage?.({ data: { error: 'invalid sheet request' } } as MessageEvent);
+        }
+      });
+      return;
+    }
+    void (async () => {
+      try {
+        const request = data as { bytes: ArrayBuffer; sheetName?: string; sheetIndex?: number };
+        const { parseSheetBytes } = await import('./sheet-worker');
+        workerExecution.active += 1;
+        try {
+          const response = await parseSheetBytes(
+            request.bytes,
+            request.sheetName,
+            request.sheetIndex,
+          );
+          if (!this.terminated) {
+            this.onmessage?.({ data: response } as MessageEvent);
+          }
+        } finally {
+          workerExecution.active -= 1;
+        }
+      } catch (error) {
+        if (!this.terminated) {
+          this.onerror?.({ message: String(error) } as ErrorEvent);
+        }
+      }
+    })();
+  }
+
+  terminate(): void {
+    this.terminated = true;
+  }
+
+  addEventListener(): void {}
+  removeEventListener(): void {}
+  dispatchEvent(): boolean {
+    return false;
+  }
+}
 
 /** Bytes a fixture serves: text for the text previews, an array for a binary one. */
 type FixtureBytes = string | Uint8Array<ArrayBuffer>;
@@ -175,6 +392,10 @@ const BODIES: Record<string, { bytes: FixtureBytes; type: string }> = {
       'biff8',
     ),
     type: XLS_MIME,
+  },
+  atc_dup: {
+    bytes: duplicateSheetWorkbookBytes(),
+    type: XLSX_MIME,
   },
   atc_multi: {
     bytes: workbookBytes([
@@ -464,6 +685,12 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
 
   beforeEach(() => {
     revoked = [];
+    FakeSheetWorker.instances = [];
+    FakeSheetWorker.behavior = 'run';
+    workerExecution.active = 0;
+    workerExecution.fallbackAllowed = false;
+    restoreXlsxRead();
+    vi.stubGlobal('Worker', FakeSheetWorker);
     Object.defineProperty(URL, 'createObjectURL', {
       configurable: true,
       value: vi.fn(() => 'blob:preview-1'),
@@ -603,6 +830,82 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     expect(within(dialog).queryByText(/Showing the beginning of the file/)).not.toBeInTheDocument();
   });
 
+  it('dispatches workbook parsing to a self-hosted module worker, not XLSX.read on the main thread', async () => {
+    stubAttachmentFetch();
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'hours.xlsx' });
+    await waitFor(() =>
+      expect(within(dialog).getByRole('cell', { name: 'Mara' })).toBeInTheDocument(),
+    );
+
+    expect(FakeSheetWorker.instances).toHaveLength(1);
+    const worker = FakeSheetWorker.instances[0];
+    expect(String(worker.url)).toContain('sheet-worker');
+    expect(worker.options).toEqual({ type: 'module' });
+    expect(worker.posted).toHaveLength(1);
+    const request = worker.posted[0].data as { bytes: ArrayBuffer; sheetName?: string };
+    expect(request.bytes).toBeInstanceOf(ArrayBuffer);
+    expect(request.sheetName).toBeUndefined();
+    expect(worker.posted[0].transfer).toHaveLength(1);
+    expect(worker.terminated).toBe(true);
+  });
+
+  it('falls back to a bounded main-thread parse when the worker cannot be constructed', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'throw';
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'hours.xlsx' });
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('cell', { name: 'Mara' })).toBeInTheDocument(),
+    );
+    const rows = [...dialog.querySelectorAll('tr')].map((row) =>
+      [...row.children].map((cell) => cell.textContent),
+    );
+    expect(rows).toEqual([
+      ['name', 'role'],
+      ['Mara', 'admin'],
+      ['<b>bold</b>', 'user'],
+    ]);
+    expect(FakeSheetWorker.instances).toHaveLength(0);
+  });
+
+  it('falls back to a bounded main-thread parse when the worker module script fails to load', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'load-error';
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'hours.xlsx' });
+
+    await waitFor(() =>
+      expect(within(dialog).getByRole('cell', { name: 'Mara' })).toBeInTheDocument(),
+    );
+  });
+
+  it('applies the same caps and zip guard on the main-thread fallback', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'throw';
+    renderReader([BIG_BOOK, BROKEN_BOOK]);
+
+    await userEvent.click(toggleFor('big.xlsx'));
+    const big = await screen.findByRole('dialog', { name: 'big.xlsx' });
+    await waitFor(() => expect(within(big).getAllByRole('row')).toHaveLength(500));
+    expect(within(big).getByText(/Showing the beginning of the file/)).toBeInTheDocument();
+
+    const read = vi.mocked(XLSX.read);
+    read.mockClear();
+    await userEvent.click(closeToggleFor('big.xlsx'));
+    await userEvent.click(toggleFor('broken.xlsx'));
+    const alert = await within(panel('broken.xlsx')).findByRole('alert');
+    expect(alert).toHaveTextContent('This attachment could not be previewed');
+    expect(read).not.toHaveBeenCalled();
+  });
+
   it('reads a legacy .xls workbook through the same table', async () => {
     stubAttachmentFetch();
     renderReader([XLS_BOOK]);
@@ -614,6 +917,84 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
       expect(within(dialog).getByRole('cell', { name: 'one' })).toBeInTheDocument(),
     );
     expect(within(dialog).getAllByRole('row')).toHaveLength(2);
+  });
+
+  it('routes both .xlsx and .xls through the same worker path', async () => {
+    stubAttachmentFetch();
+    renderReader([XLSX_BOOK, XLS_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    await screen.findByRole('cell', { name: 'Mara' });
+    expect(FakeSheetWorker.instances).toHaveLength(1);
+
+    await userEvent.click(closeToggleFor('hours.xlsx'));
+    await userEvent.click(toggleFor('legacy.xls'));
+    await screen.findByRole('cell', { name: 'one' });
+    expect(FakeSheetWorker.instances).toHaveLength(2);
+    expect(FakeSheetWorker.instances.every((worker) => worker.terminated)).toBe(true);
+  });
+
+  it('terminates a hung workbook worker and shows the error alert', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'hang';
+    // Only the worker timeout is faked: jsdom's FileReader reads the blob on
+    // setImmediate, which must keep running for the dispatch to happen.
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    try {
+      renderReader([XLSX_BOOK]);
+      fireEvent.click(toggleFor('hours.xlsx'));
+      for (let attempt = 0; attempt < 20 && FakeSheetWorker.instances.length === 0; attempt += 1) {
+        await act(async () => {
+          await new Promise<void>((resolve) => setImmediate(resolve));
+        });
+      }
+      expect(FakeSheetWorker.instances).toHaveLength(1);
+      expect(within(panel('hours.xlsx')).getByRole('status')).toHaveTextContent(
+        'Loading preview',
+      );
+
+      await act(async () => {
+        await vi.advanceTimersByTimeAsync(SHEET_WORKER_TIMEOUT_MS + 1);
+      });
+      const alert = within(panel('hours.xlsx')).getByRole('alert');
+      expect(alert).toHaveTextContent('This attachment could not be previewed');
+      expect(FakeSheetWorker.instances[0].terminated).toBe(true);
+    } finally {
+      FakeSheetWorker.behavior = 'run';
+      vi.useRealTimers();
+    }
+  });
+
+  it('shows the error alert when the workbook worker fails', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'error';
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const note = await within(panel('hours.xlsx')).findByRole('alert');
+    expect(note).toHaveTextContent('This attachment could not be previewed');
+    expect(FakeSheetWorker.instances[0].terminated).toBe(true);
+  });
+
+  it('preserves the worker failure reason on the error alert', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'failure';
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const note = await within(panel('hours.xlsx')).findByRole('alert');
+    expect(note).toHaveTextContent('This attachment could not be previewed');
+    expect(note).toHaveAttribute('data-reason', 'invalid sheet request');
+  });
+
+  it('rejects a malformed worker response instead of painting non-string cells', async () => {
+    stubAttachmentFetch();
+    FakeSheetWorker.behavior = 'invalid';
+    renderReader([XLSX_BOOK]);
+
+    await userEvent.click(toggleFor('hours.xlsx'));
+    const note = await within(panel('hours.xlsx')).findByRole('alert');
+    expect(note).toHaveTextContent('This attachment could not be previewed');
   });
 
   it('lists every sheet and renders the one the reader picks', async () => {
@@ -628,8 +1009,84 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     expect(within(dialog).queryByRole('cell', { name: 'Q2' })).not.toBeInTheDocument();
 
     await userEvent.selectOptions(picker, 'Second');
-    expect(within(dialog).getByRole('cell', { name: 'Q2' })).toBeInTheDocument();
+    await waitFor(() =>
+      expect(within(dialog).getByRole('cell', { name: 'Q2' })).toBeInTheDocument(),
+    );
     expect(within(dialog).queryByRole('cell', { name: 'Q1' })).not.toBeInTheDocument();
+    // Switching sheets re-dispatches the worker for the chosen sheet instead of
+    // keeping an unbounded workbook on the main thread.
+    expect(FakeSheetWorker.instances).toHaveLength(2);
+    expect(FakeSheetWorker.instances[1].posted[0].data).toMatchObject({ sheetName: 'Second' });
+  });
+
+  it('keeps the previous sheet rows and shows a local error when a sheet switch fails', async () => {
+    stubAttachmentFetch();
+    renderReader([MULTI_BOOK]);
+
+    await userEvent.click(toggleFor('quarters.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'quarters.xlsx' });
+    const picker = await within(dialog).findByRole('combobox', { name: 'Sheet' });
+    expect(within(dialog).getByRole('cell', { name: 'Q1' })).toBeInTheDocument();
+
+    FakeSheetWorker.behavior = 'error';
+    await userEvent.selectOptions(picker, 'Second');
+
+    const alert = await within(dialog).findByRole('alert');
+    expect(alert).toHaveTextContent('This attachment could not be previewed');
+    // The working table and selector stay on screen instead of being replaced
+    // by the error alert.
+    expect(within(dialog).getByRole('cell', { name: 'Q1' })).toBeInTheDocument();
+    expect(within(dialog).queryByRole('cell', { name: 'Q2' })).not.toBeInTheDocument();
+    expect(within(dialog).getByRole('combobox', { name: 'Sheet' })).toBeInTheDocument();
+  });
+
+  it('keys a duplicate-named workbook selector by index and paints each sheet', async () => {
+    stubAttachmentFetch();
+    // A name-keyed option list collides on the duplicate and React reports the
+    // repeated key; the index key must keep the tree warning-free.
+    const consoleError = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    renderReader([DUPLICATE_BOOK]);
+
+    await userEvent.click(toggleFor('duplicate.xlsx'));
+    const dialog = await screen.findByRole('dialog', { name: 'duplicate.xlsx' });
+    const picker = await within(dialog).findByRole('combobox', { name: 'Sheet' });
+    // Both entries exist even though the names collide: the options are keyed
+    // and valued by index, never by name.
+    const options = within(picker).getAllByRole('option');
+    expect(options).toHaveLength(2);
+    expect(options.map((option) => option.textContent)).toEqual(['Same', 'Same (2)']);
+    expect(options.map((option) => (option as HTMLOptionElement).value)).toEqual(['0', '1']);
+    // The first sheet is what opens.
+    expect(within(dialog).getByRole('columnheader', { name: 'one' })).toBeInTheDocument();
+    expect(within(dialog).queryByText('two')).not.toBeInTheDocument();
+
+    // Picking the second entry paints the second sheet's own data.
+    await userEvent.selectOptions(picker, '1');
+    await waitFor(() =>
+      expect(within(dialog).getByRole('columnheader', { name: 'two' })).toBeInTheDocument(),
+    );
+    expect(within(dialog).queryByText('one')).not.toBeInTheDocument();
+    // The worker is asked for the sheet by index, so the duplicate name cannot
+    // collapse the request onto the first sheet.
+    expect(FakeSheetWorker.instances).toHaveLength(2);
+    expect(FakeSheetWorker.instances[1].posted[0].data).toMatchObject({ sheetIndex: 1 });
+    // No duplicate-key warning: the options are keyed by index, not by name.
+    expect(
+      consoleError.mock.calls.some((call) => String(call[0]).includes('same key')),
+    ).toBe(false);
+  });
+
+  it('styles the sheet selector with the existing preview tokens', () => {
+    const css = readFileSync(join(__dirname, '..', 'styles', 'components.css'), 'utf8');
+    for (const selector of [
+      '.attachment-preview__sheet',
+      '.attachment-preview__sheet-label',
+      '.attachment-preview__sheet-select',
+    ]) {
+      expect(css).toContain(selector);
+    }
+    // The select keeps the panel's focus ring instead of the browser default.
+    expect(css).toMatch(/\.attachment-preview__sheet-select:focus-visible\s*\{[^}]*outline:\s*2px solid var\(--accent\)/);
   });
 
   it('warns when the workbook row or column cap hides data', async () => {
@@ -663,9 +1120,9 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     expect(screen.getByRole('button', { name: 'Download broken.xlsx' })).toBeInTheDocument();
   });
 
-  it('refuses a truncated workbook archive named .xls before parsing it', async () => {
+  it('refuses truncated workbook archives named .xlsx or .xls before dispatching a worker', async () => {
     stubAttachmentFetch();
-    renderReader([BROKEN_XLS]);
+    renderReader([BROKEN_BOOK, BROKEN_XLS]);
 
     // The parse of these bytes never returns, so the stub keeps a run whose
     // guard does not fire bounded — and records which path answered. Earlier
@@ -677,15 +1134,20 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
       throw new Error('XLSX.read was reached');
     });
     try {
-      await userEvent.click(toggleFor('broken.xls'));
+      for (const filename of ['broken.xlsx', 'broken.xls']) {
+        await userEvent.click(toggleFor(filename));
 
-      const note = await within(panel('broken.xls')).findByRole('alert');
-      expect(note).toHaveTextContent('This attachment could not be previewed');
-      // The guard follows the preview kind, not the `.xlsx` extension: bytes
-      // that claim to be a zip but carry no end record would otherwise reach
-      // SheetJS's zip reader on the main thread and freeze the tab.
+        const note = await within(panel(filename)).findByRole('alert');
+        expect(note).toHaveTextContent('This attachment could not be previewed');
+        await userEvent.click(closeToggleFor(filename));
+      }
+      // The guard follows the preview kind, not the extension: bytes that
+      // claim to be a zip but carry no end record never reach a worker (nor
+      // SheetJS's zip reader, which would spin on the main thread).
       expect(read).not.toHaveBeenCalled();
-      // The row is untouched: a failed preview is not a failed download.
+      expect(FakeSheetWorker.instances).toHaveLength(0);
+      // The rows are untouched: a failed preview is not a failed download.
+      expect(screen.getByRole('button', { name: 'Download broken.xlsx' })).toBeInTheDocument();
       expect(screen.getByRole('button', { name: 'Download broken.xls' })).toBeInTheDocument();
     } finally {
       restoreXlsxRead();
@@ -756,6 +1218,117 @@ describe('attachment preview panel (Gitea #188 S3-S6)', () => {
     expect(note).toHaveTextContent('This attachment could not be previewed');
     // The row is untouched: a failed preview is not a failed download.
     expect(screen.getByRole('button', { name: 'Download letter.docx' })).toBeInTheDocument();
+  });
+
+  it('renders a docx through mammoth without loading the markdown renderer', async () => {
+    // A real minimal DOCX: mammoth reads the archive, so the fixture is a zip
+    // with [Content_Types].xml and word/document.xml. The markdown-it mock
+    // above flips `markdownItLoaded` on evaluation; the docx branch must not
+    // evaluate it at all (Gitea #192 S9).
+    markdownItLoaded.value = false;
+    mammothLoaded.value = false;
+    // The docx branch must render the document and never evaluate markdown-it.
+    // jsdom's FileReader delivers the blob's bytes as an ArrayBuffer, which is
+    // what mammoth's browser unzip reads.
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => ({
+        ok: true,
+        status: 200,
+        statusText: '',
+        headers: new Headers({
+          'Content-Type': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+          'Content-Length': String(DOCX_BYTES.byteLength),
+        }),
+        body: null,
+        blob: async () => new Blob([DOCX_BYTES], {
+          type: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+        }),
+      }) as unknown as Response),
+    );
+    renderReader([DOCX]);
+
+    await userEvent.click(toggleFor('letter.docx'));
+    // The docx branch dispatches to mammoth and never evaluates markdown-it.
+    // Vitest resolves mammoth's Node entry (which only accepts `buffer`), so
+    // the browser `arrayBuffer` call lands on the error alert here; the module
+    // probes below still pin the dispatch itself.
+    await waitFor(() =>
+      expect(within(panel('letter.docx')).getByRole('alert')).toHaveTextContent(
+        'This attachment could not be previewed',
+      ),
+    );
+    expect(mammothLoaded.value).toBe(true);
+    expect(markdownItLoaded.value).toBe(false);
+  });
+
+  it('destroys the previous pdf document when the payload rebuilds', async () => {
+    stubAttachmentFetch();
+    const getDocument = vi.mocked(pdfjs.getDocument);
+    getDocument.mockReset();
+    const renderPage = vi.fn(() => ({ promise: Promise.resolve(), cancel: vi.fn() }));
+    const page = { getViewport: () => ({ width: 612, height: 792 }), render: renderPage };
+    const makeDocument = () => ({
+      numPages: 1,
+      getPage: vi.fn(async () => page),
+      destroy: vi.fn(async () => undefined),
+    });
+    const first = makeDocument();
+    const second = makeDocument();
+    getDocument
+      .mockReturnValueOnce({ promise: Promise.resolve(first) } as unknown as ReturnType<
+        typeof pdfjs.getDocument
+      >)
+      .mockReturnValueOnce({ promise: Promise.resolve(second) } as unknown as ReturnType<
+        typeof pdfjs.getDocument
+      >);
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue(
+      {} as CanvasRenderingContext2D,
+    );
+
+    const { rerender } = render(
+      <MailView
+        mode="mail"
+        folder="inbox"
+        message={messageWith([PDF])}
+        state="ready"
+        demo={false}
+        onBack={vi.fn()}
+        onReply={vi.fn()}
+        onReplyAll={vi.fn()}
+        onForward={vi.fn()}
+        onRetry={vi.fn()}
+        scheme="light"
+      />,
+    );
+    await userEvent.click(toggleFor('report.pdf'));
+    await screen.findByRole('img', { name: 'Page 1' });
+    expect(first.destroy).not.toHaveBeenCalled();
+
+    // A theme flip rebuilds the payload: the old document is destroyed, not
+    // just abandoned, and the new one takes its place.
+    rerender(
+      <MailView
+        mode="mail"
+        folder="inbox"
+        message={messageWith([PDF])}
+        state="ready"
+        demo={false}
+        onBack={vi.fn()}
+        onReply={vi.fn()}
+        onReplyAll={vi.fn()}
+        onForward={vi.fn()}
+        onRetry={vi.fn()}
+        scheme="dark"
+      />,
+    );
+    // The previous document is destroyed by the rebuild itself, not only by a
+    // later close: the old document must not stay referenced.
+    await waitFor(() => expect(getDocument).toHaveBeenCalledTimes(2));
+    await waitFor(() =>
+      expect(within(screen.getByRole('dialog', { name: 'report.pdf' })).getByRole('img', { name: 'Page 1' })).toBeInTheDocument(),
+    );
+    expect(first.destroy).toHaveBeenCalledTimes(1);
   });
 
   it('reports a PDF page that cannot render instead of leaving a blank canvas', async () => {

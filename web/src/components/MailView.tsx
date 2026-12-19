@@ -1105,13 +1105,13 @@ export default function MailView({
     );
   };
 
-  // What the overflow menu offers for this message: each item keeps the guard
-  // its old bar button had, so a read-only surface still shows no actions.
+  // What the overflow menu offers for this message: the disclosure and its
+  // contents read from one source, so a read-only surface still shows no
+  // actions and the separator can never disagree with the items it divides.
   const menuHasRead = !isSent && onMarkRead !== undefined && effectiveMessage !== null;
-  const menuHasSpam = !isSent && onMove !== undefined && message !== null;
-  const menuHasTrash = !isSent && onMove !== undefined && message !== null;
+  const menuHasMove = !isSent && onMove !== undefined && message !== null;
   const menuHasDelete = onDelete !== undefined && message !== null;
-  const hasMenuActions = menuHasRead || menuHasSpam || menuHasTrash || menuHasDelete;
+  const hasMenuActions = menuHasRead || menuHasMove || menuHasDelete;
 
   return (
     <section className="reader" aria-label={readerLabel}>
@@ -1237,7 +1237,7 @@ export default function MailView({
                   aria-label={t('mail.moreActions')}
                   onKeyDown={onMenuKeyDown}
                 >
-                  {!isSent && onMarkRead !== undefined && effectiveMessage !== null ? (
+                  {menuHasRead ? (
                     <button
                       type="button"
                       role="menuitem"
@@ -1261,7 +1261,7 @@ export default function MailView({
                       </span>
                     </button>
                   ) : null}
-                  {!isSent && onMove !== undefined && message !== null ? (
+                  {menuHasMove ? (
                     <button
                       type="button"
                       role="menuitem"
@@ -1277,9 +1277,10 @@ export default function MailView({
                       </span>
                     </button>
                   ) : null}
-                  {(menuHasRead || menuHasSpam) && (menuHasTrash || menuHasDelete) ? (
+                  {menuHasRead && (menuHasMove || menuHasDelete) ? (
                     <span className="reader__menu-sep" role="separator" />
-                  ) : null}                  {!isSent && onMove !== undefined && message !== null ? (
+                  ) : null}
+                  {menuHasMove ? (
                     <button
                       type="button"
                       role="menuitem"
@@ -1293,7 +1294,7 @@ export default function MailView({
                       <span className="reader__bar-label">{t('mail.toTrash')}</span>
                     </button>
                   ) : null}
-                  {onDelete !== undefined && message !== null ? (
+                  {menuHasDelete ? (
                     <button
                       type="button"
                       role="menuitem"

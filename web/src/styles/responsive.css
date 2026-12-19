@@ -534,10 +534,9 @@
     padding-left: 44px;
   }
 
-  /* A 44px tap target for the row checkbox. The row actions have no touch
-     surface at all (Gitea #190): there is no hover to reveal them, and an
-     invisible destructive target under a tap is how mail got deleted by
-     accident. The bulk bar carries the same actions with visible labels. */
+  /* A 44px tap target for the row checkbox. On touch the recoverable row
+     actions stay visible below the row (Gitea #192 S7); permanent delete is
+     still absent outside Trash/Sent. */
   .mail-row__select {
     left: 0;
     width: 40px;

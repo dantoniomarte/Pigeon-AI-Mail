@@ -1563,7 +1563,8 @@ body {
   border: 1px solid var(--border);
   border-radius: 10px;
   background: var(--surface-2);
-  /* The preview panel (Gitea #188) is a full-width row of its own. */
+  /* The row wraps so its actions (preview trigger, confirm, cancel) keep their
+     own line beside the download button (Gitea #188/#190). */
   flex-wrap: wrap;
 }
 
@@ -1782,7 +1783,7 @@ body {
   line-height: 1.6;
 }
 
-/* Text-ish previews scroll inside the panel instead of stretching the reader. */
+/* Text-ish previews scroll inside the viewer instead of stretching the modal. */
 .attachment-preview__text {
   max-height: 420px;
   margin: 0;
@@ -1799,6 +1800,46 @@ body {
 .attachment-preview__table-wrap {
   max-height: 420px;
   overflow: auto;
+}
+
+/* Sheet selector (Gitea #192 S6): a workbook with more than one sheet picks
+   which one paints. Same panel look as the table and the notes: the label is
+   quiet meta text, the select is a real control with the panel's focus ring. */
+.attachment-preview__sheet {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--border);
+  background: var(--surface-2);
+}
+
+.attachment-preview__sheet-label {
+  color: var(--muted);
+  font-size: 11.5px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+}
+
+.attachment-preview__sheet-select {
+  min-width: 0;
+  max-width: 100%;
+  padding: 4px 8px;
+  border: 1px solid var(--border);
+  border-radius: 7px;
+  background: var(--surface);
+  color: var(--text);
+  font-size: 12px;
+  line-height: 1.4;
+}
+
+.attachment-preview__sheet-select:hover {
+  border-color: var(--border-strong, var(--border));
+}
+
+.attachment-preview__sheet-select:focus-visible {
+  outline: 2px solid var(--accent);
+  outline-offset: 2px;
 }
 
 .attachment-preview__table {
@@ -1837,7 +1878,7 @@ body {
 }
 
 /* Library-rendered HTML (docx, markdown): a frame with NO sandbox token and a
-   `default-src 'none'` document, so the panel can never reach the app or the
+   `default-src 'none'` document, so the viewer can never reach the app or the
    network from the attachment. */
 .attachment-preview__frame {
   display: block;
@@ -3924,7 +3965,9 @@ body[data-motion='on'] .compose__tool:active:not(:disabled) {
      does the date yield its slot.
 
    Selection alone reveals nothing, and a pointer that never hovers never gets
-   the corner panel: the reader carries the same actions with visible labels.
+   the corner panel: on `(hover: none)` the recoverable actions sit in normal
+   flow below the row, so the date stays visible and the actions stay tappable
+   (Gitea #192 S7).
    --------------------------------------------------------------------------- */
 
 .mail-group__list li {
@@ -3977,6 +4020,26 @@ body[data-motion='on'] .compose__tool:active:not(:disabled) {
   /* The one state in which the date gives up its slot. */
   .mail-group__list li:hover .mail-row__time {
     opacity: 0;
+  }
+}
+
+/* Touch screens never hover: the panel stays visible and tappable, stacked
+   below the row in normal flow instead of covering the date in the top-right
+   corner (Gitea #192 S7). Permanent delete is still absent from inbox/spam
+   rows, because MailList never renders that control there. */
+@media (hover: none) {
+  .mail-group__list li {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .mail-row__actions {
+    position: static;
+    align-self: flex-end;
+    display: flex;
+    opacity: 1;
+    pointer-events: auto;
+    margin: 0 8px 6px;
   }
 }
 

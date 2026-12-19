@@ -5,7 +5,6 @@ import { useTranslation } from 'react-i18next';
 import { Download, ExternalLink, X } from 'lucide-react';
 
 import type { PDFDocumentProxy } from 'pdfjs-dist';
-import type { WorkBook } from 'xlsx';
 
 import {
   type AttachmentMeta,
@@ -22,8 +21,13 @@ import {
   hasZipEndRecord,
   parseDelimitedRows,
   previewKindFor,
-  sheetPreviewRows,
 } from '../api';
+import {
+  claimsZipArchive,
+  parseSheetOnMainThread,
+  type SheetWorkerRequest,
+  type SheetWorkerResponse,
+} from './sheet-worker';
 
 /**
  * Sandbox of a preview document (Gitea #188): every token withheld.
@@ -73,6 +77,203 @@ export function pdfDocumentOptions(data: Uint8Array): {
     cMapUrl: pdfAssetUrl('cmaps'),
     cMapPacked: true,
   };
+}
+
+/** How long a workbook parse may run before the worker is terminated. */
+export const SHEET_WORKER_TIMEOUT_MS = 10_000;
+
+/** Options for the main-thread worker wrapper. */
+export interface ParseSheetOptions {
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** A worker-side failure envelope: the typed reason the worker reported. */
+function isSheetWorkerFailure(value: unknown): value is { error: string } {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  return typeof (value as Record<string, unknown>).error === 'string';
+}
+
+/**
+ * The worker could not be constructed or its module script failed to load.
+ *
+ * Distinct from a parse failure: only this error selects the bounded
+ * main-thread fallback (Gitea #192 R4-worker-no-fallback).
+ */
+class SheetWorkerUnavailableError extends Error {
+  constructor() {
+    super('sheet preview worker unavailable');
+    this.name = 'SheetWorkerUnavailableError';
+  }
+}
+
+/**
+ * Whether a worker `error` event is a module-script load failure.
+ *
+ * A browser reports a failed script fetch with a load/script message (or an
+ * empty message) and no source location; a runtime error inside the loaded
+ * worker carries its own message. Only the load failure takes the main-thread
+ * fallback — a parse/runtime failure keeps surfacing the alert.
+ */
+function isWorkerLoadFailure(event: ErrorEvent): boolean {
+  const message = typeof event.message === 'string' ? event.message : '';
+  if (message === '') {
+    return true;
+  }
+  return /failed to load|load(?:ing)? (?:module )?script|script error/i.test(message);
+}
+
+/**
+ * Whether a worker response is the bounded, plain-string shape the preview
+ * accepts. Anything else (a cell object, an oversized matrix) is rejected
+ * instead of painted, so the boundary carries strings and nothing else.
+ */
+function isSheetWorkerResponse(value: unknown): value is SheetWorkerResponse {
+  if (typeof value !== 'object' || value === null || Array.isArray(value)) {
+    return false;
+  }
+  const record = value as Record<string, unknown>;
+  if (!Array.isArray(record.sheets)) {
+    return false;
+  }
+  if (!record.sheets.every((name) => typeof name === 'string')) {
+    return false;
+  }
+  if (!Array.isArray(record.rows) || record.rows.length > PREVIEW_TABLE_MAX_ROWS) {
+    return false;
+  }
+  let characters = 0;
+  for (const row of record.rows) {
+    if (!Array.isArray(row) || row.length > PREVIEW_TABLE_MAX_COLUMNS) {
+      return false;
+    }
+    for (const cell of row) {
+      if (typeof cell !== 'string') {
+        return false;
+      }
+      characters += cell.length;
+    }
+  }
+  return characters <= PREVIEW_TEXT_MAX_CHARS && typeof record.truncated === 'boolean';
+}
+
+/**
+ * Run one workbook parse in a self-hosted module worker, bounded by a timeout.
+ *
+ * The worker is created from a Vite-bundled same-origin URL (never a `blob:`
+ * URL), so the webmail's `script-src 'self'` policy covers it without a new
+ * permission. On success, error, abort or timeout the worker is terminated and
+ * the promise settles exactly once; a response that is not plain bounded
+ * string rows is rejected instead of painted.
+ */
+export function parseSheetInWorker(
+  bytes: ArrayBuffer,
+  sheetName?: string,
+  options: ParseSheetOptions = {},
+  sheetIndex?: number,
+): Promise<SheetWorkerResponse> {
+  const timeoutMs = options.timeoutMs ?? SHEET_WORKER_TIMEOUT_MS;
+  return new Promise<SheetWorkerResponse>((resolve, reject) => {
+    if (options.signal?.aborted) {
+      reject(new Error('sheet preview aborted'));
+      return;
+    }
+    let worker: Worker;
+    try {
+      worker = new Worker(new URL('./sheet-worker.ts', import.meta.url), { type: 'module' });
+    } catch {
+      reject(new SheetWorkerUnavailableError());
+      return;
+    }
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const onAbort = (): void => {
+      settle(() => reject(new Error('sheet preview aborted')));
+    };
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+      }
+      options.signal?.removeEventListener('abort', onAbort);
+      worker.onmessage = null;
+      worker.onerror = null;
+      worker.onmessageerror = null;
+      worker.terminate();
+    };
+    const settle = (action: () => void): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      action();
+    };
+    timer = setTimeout(() => {
+      settle(() => reject(new Error('sheet preview timed out')));
+    }, timeoutMs);
+    options.signal?.addEventListener('abort', onAbort, { once: true });
+    worker.onmessage = (event: MessageEvent<unknown>) => {
+      const data = event.data;
+      if (isSheetWorkerResponse(data)) {
+        settle(() => resolve(data));
+      } else if (isSheetWorkerFailure(data)) {
+        // Preserve the worker's typed failure reason instead of collapsing it
+        // into a generic error (Gitea #192 R4-failure-envelope-dropped).
+        settle(() => reject(new Error(data.error)));
+      } else {
+        settle(() => reject(new Error('sheet preview failed')));
+      }
+    };
+    worker.onerror = (event) => {
+      if (isWorkerLoadFailure(event)) {
+        settle(() => reject(new SheetWorkerUnavailableError()));
+      } else {
+        settle(() => reject(new Error('sheet preview failed')));
+      }
+    };
+    worker.onmessageerror = () => {
+      settle(() => reject(new Error('sheet preview failed')));
+    };
+    try {
+      // A copy is transferred so the caller's bytes stay usable for another
+      // sheet selection.
+      const copy = bytes.slice(0);
+      worker.postMessage(
+        { bytes: copy, sheetName, sheetIndex } satisfies SheetWorkerRequest,
+        [copy],
+      );
+    } catch {
+      settle(() => reject(new Error('sheet preview failed')));
+    }
+  });
+}
+
+/**
+ * Parse a workbook in the worker, falling back to a bounded main-thread parse
+ * when the worker cannot be constructed or its module script fails to load.
+ *
+ * A parse error, timeout or abort still rejects: only the unavailability of
+ * the worker itself selects the fallback (Gitea #192 R4-worker-no-fallback).
+ */
+async function parseSheetWithFallback(
+  bytes: ArrayBuffer,
+  sheetName: string | undefined,
+  sheetIndex: number | undefined,
+  signal?: AbortSignal,
+): Promise<SheetWorkerResponse> {
+  try {
+    return await parseSheetInWorker(bytes, sheetName, { signal }, sheetIndex);
+  } catch (error) {
+    if (!(error instanceof SheetWorkerUnavailableError)) {
+      throw error;
+    }
+    if (signal?.aborted) {
+      throw new Error('sheet preview aborted');
+    }
+    return parseSheetOnMainThread(bytes, sheetName, sheetIndex);
+  }
 }
 
 /**
@@ -162,13 +363,19 @@ type PreviewPayload =
   | { kind: 'image'; url: string; revoke: boolean }
   | { kind: 'text'; text: string; truncated: boolean }
   | { kind: 'table'; rows: string[][]; truncated: boolean }
-  | { kind: 'sheet'; workbook: WorkBook; sheets: string[] }
+  | {
+      kind: 'sheet';
+      sheets: string[];
+      rows: string[][];
+      truncated: boolean;
+      bytes: ArrayBuffer;
+    }
   | { kind: 'frame'; html: string }
   | { kind: 'pdf'; document: PDFDocumentProxy; pages: number; capped: boolean };
 
 type PreviewStatus =
   | { state: 'loading' }
-  | { state: 'error' }
+  | { state: 'error'; reason: string }
   | { state: 'ready'; payload: PreviewPayload };
 
 export interface AttachmentPreviewProps {
@@ -234,23 +441,13 @@ function prettyJson(text: string): string {
   }
 }
 
-/**
- * Whether `bytes` open with the zip signature (`PK`), i.e. claim to be an archive.
- *
- * The distinction matters for the sheet guard below: a legacy BIFF `.xls` is an
- * OLE2 compound file (its own magic) and never takes SheetJS down the zip path,
- * so it must not be held to a zip trailer it cannot have.
- */
-function claimsZipArchive(bytes: Uint8Array): boolean {
-  return bytes.length >= 2 && bytes[0] === 0x50 && bytes[1] === 0x4b;
-}
-
 /** Turn bytes into a payload, per kind. Dynamic imports keep the reader lean. */
 async function buildPayload(
   kind: PreviewKind,
   blob: Blob,
   extension: string,
   scheme: 'light' | 'dark',
+  signal?: AbortSignal,
 ): Promise<PreviewPayload> {
   if (kind === 'image') {
     if (extension === 'svg') {
@@ -292,52 +489,63 @@ async function buildPayload(
     };
   }
   if (kind === 'sheet') {
-    const bytes = new Uint8Array(await readBlobBytes(blob));
+    const buffer = await readBlobBytes(blob);
+    const bytes = new Uint8Array(buffer);
     // A truncated workbook archive (a download cut short, a crafted 12-byte
     // "zip") sends SheetJS's zip reader into a loop instead of an error, which
-    // would freeze the reader: the parse runs on the main thread. The guard is
-    // keyed on the preview kind, never on the `.xlsx` extension, because the
-    // parser dispatches on the content: the same truncated zip renamed `.xls`
-    // would reach the same reader. Bytes that claim to be a zip must therefore
-    // carry the end-of-central-directory record that proves the archive is
-    // complete; a BIFF `.xls` is an OLE2 container, not a zip, and goes to the
-    // parser untouched.
+    // would freeze the reader. The guard stays on the main thread, keyed on the
+    // preview kind, never on the `.xlsx` extension, because the parser
+    // dispatches on the content: the same truncated zip renamed `.xls` would
+    // reach the same reader. Bytes that claim to be a zip must therefore carry
+    // the end-of-central-directory record that proves the archive is complete;
+    // a BIFF `.xls` is an OLE2 container, not a zip, and goes to the parser
+    // untouched.
     if (claimsZipArchive(bytes) && !hasZipEndRecord(bytes)) {
       throw new Error('incomplete sheet archive');
     }
-    // SheetJS is a lazy chunk like every other parser: a reader that never
-    // opens a workbook never downloads it. It is handed the raw byte array (an
-    // archive parser over a string would be wrong), formulas are not requested
-    // (CE never evaluates them either), and `cellHTML: false` keeps the
-    // library from building the HTML strings this reader would refuse to use.
-    const XLSX = await import('xlsx');
-    const workbook = XLSX.read(bytes, {
-      type: 'array',
-      cellFormula: false,
-      cellHTML: false,
-      cellStyles: false,
-      bookVBA: false,
-    });
-    // The parse succeeded but there is no sheet to paint: an empty workbook is
-    // shown as an empty table, not as a failure.
-    return { kind: 'sheet', workbook, sheets: [...workbook.SheetNames] };
+    // SheetJS runs inside the self-hosted module worker, bounded by its own
+    // timeout: only the capped row matrix crosses back to the main thread, so
+    // a hostile workbook can never freeze the reader or flood the DOM. If the
+    // worker cannot start, the same guarded, capped parse runs on the main
+    // thread instead (Gitea #192 R4-worker-no-fallback).
+    const result = await parseSheetWithFallback(buffer, undefined, undefined, signal);
+    return {
+      kind: 'sheet',
+      sheets: result.sheets,
+      rows: result.rows,
+      truncated: result.truncated,
+      bytes: buffer,
+    };
   }
-  if (kind === 'markdown' || kind === 'docx') {
-    const [{ default: DOMPurify }, { default: MarkdownIt }, mammoth] = await Promise.all([
+  if (kind === 'docx') {
+    // DOCX goes through mammoth only: the markdown renderer is never loaded
+    // for a Word document (Gitea #192 S9). mammoth never emits script, but it
+    // never guarantees anything either, so its output is treated exactly like
+    // markdown's and sanitized below.
+    const [{ default: DOMPurify }, mammoth] = await Promise.all([
+      import('dompurify'),
+      import('mammoth'),
+    ]);
+    const { value } = await mammoth.convertToHtml({ arrayBuffer: await readBlobBytes(blob) });
+    const clean = DOMPurify.sanitize(value, {
+      ALLOWED_TAGS: PREVIEW_ALLOWED_TAGS,
+      ALLOWED_ATTR: PREVIEW_ALLOWED_ATTR,
+      ALLOWED_URI_REGEXP: PREVIEW_ALLOWED_URI,
+      ALLOW_DATA_ATTR: false,
+      FORBID_TAGS: ['style'],
+      FORBID_ATTR: ['style'],
+    });
+    return { kind: 'frame', html: buildPreviewFrame(clean, scheme) };
+  }
+  if (kind === 'markdown') {
+    // markdown-it is loaded only for markdown: a docx preview must not pull
+    // the markdown renderer in (Gitea #192 S9).
+    const [{ default: DOMPurify }, { default: MarkdownIt }] = await Promise.all([
       import('dompurify'),
       import('markdown-it'),
-      kind === 'docx' ? import('mammoth') : Promise.resolve(null),
     ]);
-    let dirty: string;
-    if (kind === 'docx' && mammoth !== null) {
-      // mammoth never emits script; it also never guarantees anything, so the
-      // output is treated exactly like markdown's.
-      const { value } = await mammoth.convertToHtml({ arrayBuffer: await readBlobBytes(blob) });
-      dirty = value;
-    } else {
-      const markdown = new MarkdownIt({ html: false, linkify: false, breaks: true });
-      dirty = markdown.render(await readBlobText(blob));
-    }
+    const markdown = new MarkdownIt({ html: false, linkify: false, breaks: true });
+    const dirty = markdown.render(await readBlobText(blob));
     const clean = DOMPurify.sanitize(dirty, {
       ALLOWED_TAGS: PREVIEW_ALLOWED_TAGS,
       ALLOWED_ATTR: PREVIEW_ALLOWED_ATTR,
@@ -422,7 +630,7 @@ function PdfPage({
           return;
         }
         const unscaled = page.getViewport({ scale: 1 });
-        // Fit the panel width (a measured canvas is still unset on the first
+        // Fit the viewer width (a measured canvas is still unset on the first
         // paint, so the fallback keeps the aspect ratio sane), capped at 2x for
         // crisp text without an absurd backing store.
         const available = canvas.parentElement?.clientWidth ?? 0;
@@ -509,6 +717,8 @@ export default function AttachmentPreview({
   // the client parse hostile bytes.
   const [open, setOpen] = useState(false);
   const [status, setStatus] = useState<PreviewStatus>({ state: 'loading' });
+  // A sheet switch that fails keeps the last good table and shows this inline.
+  const [sheetError, setSheetError] = useState<string | null>(null);
   // The bytes behind the viewer, as soon as they arrived: the header's
   // Download/Open-in-new-tab actions reuse them instead of fetching again, and
   // they stay usable even when the renderer (not the transfer) failed.
@@ -519,6 +729,9 @@ export default function AttachmentPreview({
   // R4-002). They are released too, but on a delay — see `openInNewTab`.
   const openedTabUrls = useRef<string[]>([]);
   const pdfDocument = useRef<PDFDocumentProxy | null>(null);
+  // Invalidates an in-flight sheet-switch parse when the dialog closes or the
+  // attachment changes, so a late result can never paint into another preview.
+  const sheetRequest = useRef(0);
   // Focus choreography: the trigger opens, the dialog takes over and hands the
   // focus back to the trigger when it closes.
   const triggerRef = useRef<HTMLButtonElement | null>(null);
@@ -550,6 +763,7 @@ export default function AttachmentPreview({
   useEffect(() => {
     setOpen(false);
     setStatus({ state: 'loading' });
+    setSheetError(null);
     releaseResources();
   }, [messageId, attachment.id, releaseResources]);
 
@@ -560,6 +774,7 @@ export default function AttachmentPreview({
     let cancelled = false;
     const controller = new AbortController();
     setStatus({ state: 'loading' });
+    setSheetError(null);
     void (async () => {
       try {
         const blob = await fetchAttachment(apiKey, messageId, attachment.id, {
@@ -569,9 +784,9 @@ export default function AttachmentPreview({
           return;
         }
         setSourceBlob(blob);
-        const payload = await buildPayload(kind, blob, extension, scheme);
+        const payload = await buildPayload(kind, blob, extension, scheme, controller.signal);
         if (cancelled) {
-          // The panel was closed while the bytes were parsing.
+          // The dialog was closed while the bytes were parsing.
           if (payload.kind === 'image' && payload.revoke) {
             URL.revokeObjectURL(payload.url);
           }
@@ -584,25 +799,74 @@ export default function AttachmentPreview({
           objectUrls.current.push(payload.url);
         }
         if (payload.kind === 'pdf') {
+          // A rebuild (theme flip, message switch) replaces the document: the
+          // previous one is destroyed, not just dropped, so pdfjs releases its
+          // worker and buffers instead of keeping the old document referenced.
+          const previous = pdfDocument.current;
           pdfDocument.current = payload.document;
+          if (previous !== null && previous !== payload.document) {
+            void previous.destroy();
+          }
         }
         setStatus({ state: 'ready', payload });
-      } catch {
+      } catch (error) {
         if (!cancelled && !controller.signal.aborted) {
-          setStatus({ state: 'error' });
+          setStatus({
+            state: 'error',
+            reason: error instanceof Error ? error.message : 'sheet preview failed',
+          });
         }
       }
     })();
     return () => {
       cancelled = true;
       controller.abort();
+      sheetRequest.current += 1;
+      // The effect is rebuilding its payload (theme flip, message switch) or
+      // the dialog is closing: release what the previous payload held so no
+      // blob URL leaks and the old pdf document is not left referenced.
+      releaseResources();
     };
-  }, [open, apiKey, messageId, attachment.id, kind, extension, scheme]);
+  }, [open, apiKey, messageId, attachment.id, kind, extension, scheme, releaseResources]);
+
+  /** Re-parse the same workbook bytes for another sheet, off the main thread. */
+  const selectSheet = useCallback((bytes: ArrayBuffer, sheetName: string, sheetIndex: number) => {
+    const requestId = ++sheetRequest.current;
+    setSheetError(null);
+    void (async () => {
+      try {
+        // The index is what distinguishes two identically named sheets: the
+        // worker reads that sheet alone instead of resolving the name.
+        const result = await parseSheetWithFallback(bytes, sheetName, sheetIndex);
+        if (sheetRequest.current !== requestId) {
+          return;
+        }
+        setSheetError(null);
+        setStatus({
+          state: 'ready',
+          payload: {
+            kind: 'sheet',
+            sheets: result.sheets,
+            rows: result.rows,
+            truncated: result.truncated,
+            bytes,
+          },
+        });
+      } catch (error) {
+        if (sheetRequest.current === requestId) {
+          // Keep the last good rows and selector; surface the switch failure
+          // locally instead of replacing the working table (R4-sheet-switch-error-wipe).
+          setSheetError(error instanceof Error ? error.message : 'sheet preview failed');
+        }
+      }
+    })();
+  }, []);
 
   const close = useCallback(() => {
     setOpen(false);
     releaseResources();
     setStatus({ state: 'loading' });
+    setSheetError(null);
     // The trigger outlives the dialog, so it can take the focus back right
     // away: closing a modal must never drop the focus on the document body.
     triggerRef.current?.focus();
@@ -799,11 +1063,21 @@ export default function AttachmentPreview({
                       {t('mail.attachmentPreviewLoading')}
                     </p>
                   ) : status.state === 'error' ? (
-                    <p className="attachment-preview__note" role="alert">
+                    <p
+                      className="attachment-preview__note"
+                      role="alert"
+                      data-reason={status.reason}
+                    >
                       {t('mail.attachmentPreviewError')}
                     </p>
                   ) : (
-                    <PreviewBody payload={status.payload} label={label} attachment={attachment} />
+                    <PreviewBody
+                      payload={status.payload}
+                      label={label}
+                      attachment={attachment}
+                      onSelectSheet={selectSheet}
+                      sheetError={sheetError}
+                    />
                   )}
                 </div>
               </div>
@@ -820,10 +1094,14 @@ function PreviewBody({
   payload,
   label,
   attachment,
+  onSelectSheet,
+  sheetError,
 }: {
   payload: PreviewPayload;
   label: string;
   attachment: AttachmentMeta;
+  onSelectSheet: (bytes: ArrayBuffer, sheetName: string, sheetIndex: number) => void;
+  sheetError: string | null;
 }): JSX.Element {
   const { t } = useTranslation();
   if (payload.kind === 'image') {
@@ -843,7 +1121,15 @@ function PreviewBody({
     return <PreviewTable rows={payload.rows} truncated={payload.truncated} />;
   }
   if (payload.kind === 'sheet') {
-    return <SheetBody workbook={payload.workbook} sheets={payload.sheets} />;
+    return (
+      <SheetBody
+        sheets={payload.sheets}
+        rows={payload.rows}
+        truncated={payload.truncated}
+        sheetError={sheetError}
+        onSelect={(sheetName, sheetIndex) => onSelectSheet(payload.bytes, sheetName, sheetIndex)}
+      />
+    );
   }
   if (payload.kind === 'frame') {
     // Library-rendered HTML (docx, markdown): sanitized by DOMPurify, then
@@ -926,24 +1212,52 @@ function PreviewTable({
 }
 
 /**
+ * Display labels for the sheet selector.
+ *
+ * A repeated name gets an ordinal suffix ("Same (2)") so two crafted
+ * identical names stay distinguishable without a new translation key
+ * (Gitea #192 R3-002).
+ */
+function sheetLabels(sheets: string[]): string[] {
+  const totals = new Map<string, number>();
+  for (const name of sheets) {
+    totals.set(name, (totals.get(name) ?? 0) + 1);
+  }
+  const seen = new Map<string, number>();
+  return sheets.map((name) => {
+    if ((totals.get(name) ?? 0) <= 1) {
+      return name;
+    }
+    const occurrence = (seen.get(name) ?? 0) + 1;
+    seen.set(name, occurrence);
+    return occurrence === 1 ? name : `${name} (${occurrence})`;
+  });
+}
+
+/**
  * A parsed workbook: its first sheet, plus a selector when it carries more.
  *
- * The workbook stays in memory for as long as the dialog is open and the rows
- * are re-derived per sheet by [`sheetPreviewRows`], which is where the row,
- * column and character caps apply — a wide or long sheet cannot paint an
- * unbounded table, and the reader only ever renders what it shows.
+ * Only the bounded rows for the selected sheet ever cross the worker boundary;
+ * picking another sheet dispatches the worker again instead of keeping an
+ * unbounded workbook on the main thread.
  */
 function SheetBody({
-  workbook,
   sheets,
+  rows,
+  truncated,
+  sheetError,
+  onSelect,
 }: {
-  workbook: WorkBook;
   sheets: string[];
+  rows: string[][];
+  truncated: boolean;
+  sheetError: string | null;
+  onSelect: (sheetName: string, sheetIndex: number) => void;
 }): JSX.Element {
   const { t } = useTranslation();
   const [selected, setSelected] = useState(0);
-  const name = sheets[selected] ?? sheets[0];
-  const preview = useMemo(() => sheetPreviewRows(workbook, name), [workbook, name]);
+  const selectedIndex = selected < sheets.length ? selected : 0;
+  const labels = sheetLabels(sheets);
   return (
     <>
       {sheets.length > 1 ? (
@@ -953,18 +1267,33 @@ function SheetBody({
           </span>
           <select
             className="attachment-preview__sheet-select"
-            value={selected}
-            onChange={(event) => setSelected(Number(event.target.value))}
+            value={selectedIndex}
+            onChange={(event) => {
+              const index = Number(event.target.value);
+              setSelected(index);
+              const sheetName = sheets[index];
+              if (sheetName !== undefined) {
+                onSelect(sheetName, index);
+              }
+            }}
           >
             {sheets.map((sheet, index) => (
-              <option key={sheet} value={index}>
-                {sheet}
+              // Keyed and valued by INDEX, never by name: a crafted workbook
+              // can carry two identically named sheets, and a name key would
+              // collide and make the second entry unreachable (Gitea #192 S6).
+              <option key={index} value={index}>
+                {labels[index] ?? sheet}
               </option>
             ))}
           </select>
         </label>
       ) : null}
-      <PreviewTable rows={preview.rows} truncated={preview.truncated} />
+      {sheetError !== null ? (
+        <p className="attachment-preview__note" role="alert" data-reason={sheetError}>
+          {t('mail.attachmentPreviewError')}
+        </p>
+      ) : null}
+      <PreviewTable rows={rows} truncated={truncated} />
     </>
   );
 }

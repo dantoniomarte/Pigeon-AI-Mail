@@ -151,12 +151,8 @@ describe('inbox row date (Gitea #190 S1)', () => {
     // asks for one.
     expect(rest).toMatch(/\.mail-row__actions\s*\{[^{}]*display:\s*none/);
 
-    // A touch surface gets no hover-reveal block and no reserved gutter for one.
-    for (const block of blocks) {
-      if (/hover:\s*none|pointer:\s*coarse/.test(block.condition)) {
-        expect(block.body).not.toContain('.mail-row__actions');
-      }
-    }
+    // No reserved gutter for a hover panel: the touch reveal lives in normal
+    // flow below the row (Gitea #192 S7).
     expect(css).not.toContain('padding-right: 126px');
   });
 
@@ -188,6 +184,43 @@ describe('inbox row date (Gitea #190 S1)', () => {
     expect(date.getAttribute('aria-hidden')).toBeNull();
     expect(date.hasAttribute('hidden')).toBe(false);
     expect(date.getAttribute('style')).toBeNull();
+  });
+});
+
+describe('touch row actions (Gitea #192 S7)', () => {
+  it('keeps the recoverable actions visible and tappable below the row on touch', () => {
+    const css = readCss('components.css');
+    const blocks = mediaBlocks(css);
+    const touch = blocks.filter((block) => /hover:\s*none/.test(block.condition));
+    expect(touch.length).toBeGreaterThan(0);
+    const touchBody = touch.map((block) => block.body).join('\n');
+
+    // The panel is permanently revealed on a surface that never hovers.
+    expect(touchBody).toMatch(/\.mail-row__actions\s*\{[^{}]*display:\s*flex/);
+    expect(touchBody).toMatch(/\.mail-row__actions\s*\{[^{}]*opacity:\s*1/);
+    expect(touchBody).toMatch(/\.mail-row__actions\s*\{[^{}]*pointer-events:\s*auto/);
+
+    // It sits below the row in normal flow instead of taking the top-right
+    // corner over `.mail-row__time`, so the date stays visible on touch.
+    expect(touchBody).toMatch(/\.mail-row__actions\s*\{[^{}]*position:\s*static/);
+    expect(touchBody).not.toMatch(/\.mail-row__actions\s*\{[^{}]*top:\s*\d/);
+    expect(touchBody).not.toMatch(/\.mail-row__actions\s*\{[^{}]*right:\s*\d/);
+    expect(touchBody).not.toContain('li:hover');
+    expect(touchBody).not.toMatch(/\.mail-row__time/);
+  });
+
+  it('never exposes a permanent delete on inbox or spam rows, even on touch', () => {
+    for (const view of ['inbox', 'spam'] as const) {
+      const { container, unmount } = render(<MailList {...mailListProps({ view })} />);
+      const actions = container.querySelector('.mail-row__actions') as HTMLElement;
+      expect(actions).not.toBeNull();
+      const labels = within(actions)
+        .getAllByRole('button')
+        .map((button) => button.getAttribute('aria-label'));
+      expect(labels).not.toContain('Delete permanently');
+      expect(container.querySelector('.row-action--danger')).toBeNull();
+      unmount();
+    }
   });
 });
 

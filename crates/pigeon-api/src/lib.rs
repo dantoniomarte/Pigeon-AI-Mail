@@ -44,6 +44,7 @@ pub mod base32;
 pub mod db;
 pub mod dkim;
 pub mod dns;
+pub mod extraction_cooldown;
 pub mod handlers;
 pub mod ids;
 pub mod keys;

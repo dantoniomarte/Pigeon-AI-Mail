@@ -576,7 +576,7 @@ export default function MailList({
             canMarkRead={onMarkReadBulk !== undefined && view !== 'sent'}
             canSpam={onMoveBulk !== undefined && view !== 'sent' && view !== 'spam'}
             canTrash={onMoveBulk !== undefined && view !== 'sent' && view !== 'trash'}
-            canDelete={onDeleteBulk !== undefined}
+            canDelete={onDeleteBulk !== undefined && (view === 'trash' || view === 'sent')}
             onMarkRead={(read) => {
               if (onMarkReadBulk === undefined) {
                 return;

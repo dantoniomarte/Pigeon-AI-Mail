@@ -2607,9 +2607,9 @@ const ZIP_TRAILER_WINDOW = 22 + 0xffff;
  * archive is complete. The check exists because SheetJS 0.20.3 does not fail
  * fast on a truncated one: a 12-byte `PK\x03\x04` local header makes its zip
  * reader spin without ever returning (a download cut short, or a crafted file,
- * would freeze the tab — the parse runs on the main thread). The record lives
- * at most 22 bytes from the end plus a comment of up to 64 KiB, so the scan is
- * bounded by the trailer window rather than by the file size.
+ * would stall the worker until its timeout instead of failing fast). The
+ * record lives at most 22 bytes from the end plus a comment of up to 64 KiB,
+ * so the scan is bounded by the trailer window rather than by the file size.
  */
 export function hasZipEndRecord(bytes: Uint8Array): boolean {
   const start = Math.max(0, bytes.length - ZIP_TRAILER_WINDOW);
@@ -2650,9 +2650,29 @@ export interface SheetPreview {
  * SheetJS CE never evaluates a formula, and the component renders the strings
  * through React, so a cell spelling `<script>` stays characters.
  */
-export function sheetPreviewRows(workbook: WorkBook, sheetName?: string): SheetPreview {
-  const name = sheetName ?? workbook.SheetNames[0];
-  const sheet = name === undefined ? undefined : workbook.Sheets[name];
+export function sheetPreviewRows(
+  workbook: WorkBook,
+  sheetName?: string,
+  sheetIndex?: number,
+): SheetPreview {
+  // A duplicate sheet name collapses `workbook.Sheets` to one entry (SheetJS
+  // keys it by name), so a crafted workbook with two identically named sheets
+  // is only reachable by index: the caller reads one sheet at a time with
+  // `opts.sheets = index` and names it by position. The name stays the
+  // fallback for callers that only know the label.
+  const index =
+    sheetIndex !== undefined
+      ? sheetIndex
+      : sheetName !== undefined
+        ? workbook.SheetNames.indexOf(sheetName)
+        : 0;
+  const name = workbook.SheetNames[index];
+  // A name that is not in the workbook paints nothing instead of falling back
+  // to the first sheet.
+  const sheet =
+    name === undefined || (sheetName !== undefined && sheetName !== name)
+      ? undefined
+      : workbook.Sheets[name];
   const reference = sheet?.['!ref'];
   const range = typeof reference === 'string' ? decodeCellRange(reference) : null;
   if (sheet === undefined || range === null) {

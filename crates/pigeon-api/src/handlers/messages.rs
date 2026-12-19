@@ -22,10 +22,6 @@
 //! rewriting its sealed document (Gitea #150 S10). The work itself lives in
 //! [`crate::attachments`], shared with the MCP tools.
 
-use std::collections::HashMap;
-use std::sync::{LazyLock, Mutex};
-use std::time::{Duration, Instant};
-
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -38,6 +34,7 @@ use tokio_stream::StreamExt as _;
 use crate::attachments::{extract_missing, AttachmentExtraction};
 use crate::auth::ApiKeyContext;
 use crate::db::{StoredMessage, DEFAULT_ATTACHMENT_CONTENT_TYPE};
+use crate::extraction_cooldown::{self, FailureClass};
 use crate::handlers::{
     blocking, bool_param, enum_param, int_param, opt_param, Params, ProblemJson,
 };
@@ -580,7 +577,7 @@ pub async fn get_message(
         // already opened the document, so a scan that cannot write degrades the
         // read instead of failing it (see [`extraction_or_default`]).
         let extraction = if stored.direction == "in" {
-            extraction_or_default(stored.message_id, || {
+            extraction_or_default(context.account_id, stored.message_id, || {
                 extract_missing(
                     &state.db,
                     context.account_id,
@@ -821,61 +818,6 @@ fn stored_skipped_parts(state: &AppState, message_id: i64) -> Result<i64, Proble
         .unwrap_or(0))
 }
 
-/// How long one message's failed lazy extraction is remembered.
-///
-/// Long enough that a client reloading a mailbox does not re-parse every affected
-/// document, short enough that a transient cause — a full disk that was emptied, a
-/// `SQLITE_BUSY` writer that finished — recovers on its own, with no restart and
-/// no operator action.
-const EXTRACTION_FAILURE_COOLDOWN: Duration = Duration::from_secs(60);
-
-/// The messages whose lazy extraction failed recently, and when.
-///
-/// A failed scan leaves the completion marker unset — it wrote nothing, so it has
-/// nothing to mark — and that is what makes the next read retry. Without a memo
-/// the retry pays the whole cost every time: a decrypted read would decrypt,
-/// parse and re-seal up to 35 MiB of parts only to fail at the same write. This
-/// remembers the failure for [`EXTRACTION_FAILURE_COOLDOWN`], per message, so a
-/// read inside the window answers "not scanned" without doing the work.
-///
-/// In-process state, deliberately not a database column: it suppresses repeated
-/// **work** after a failure, never a first attempt, and a process that restarts
-/// may retry immediately. One map lookup on reads that are already succeeding.
-static EXTRACTION_FAILURES: LazyLock<Mutex<HashMap<i64, Instant>>> =
-    LazyLock::new(|| Mutex::new(HashMap::new()));
-
-/// When `message_id`'s last failed extraction was recorded, if that failure is
-/// still inside its cooldown window.
-fn recent_extraction_failure(message_id: i64) -> Option<Instant> {
-    let failures = EXTRACTION_FAILURES.lock().ok()?;
-    failures
-        .get(&message_id)
-        .copied()
-        .filter(|failed_at| failed_at.elapsed() < EXTRACTION_FAILURE_COOLDOWN)
-}
-
-/// Open (or restart) `message_id`'s cooldown window.
-fn remember_extraction_failure(message_id: i64) {
-    // A poisoned memo must not fail a read: the cooldown is an optimisation, so
-    // the read retries (and logs) exactly as it did before the memo existed.
-    let Ok(mut failures) = EXTRACTION_FAILURES.lock() else {
-        return;
-    };
-    let now = Instant::now();
-    // Drop windows that already closed so the map holds only the messages a read
-    // can still be skipped for: a long-lived process cannot grow it without
-    // bound, and every entry here is one whose cooldown ended.
-    failures.retain(|_, failed_at| now.duration_since(*failed_at) < EXTRACTION_FAILURE_COOLDOWN);
-    failures.insert(message_id, now);
-}
-
-/// Close `message_id`'s cooldown window: the scan wrote, so nothing is owed.
-fn forget_extraction_failure(message_id: i64) {
-    if let Ok(mut failures) = EXTRACTION_FAILURES.lock() {
-        failures.remove(&message_id);
-    }
-}
-
 /// Run a lazy attachment extraction, degrading a storage failure to "not
 /// scanned".
 ///
@@ -886,25 +828,30 @@ fn forget_extraction_failure(message_id: i64) {
 /// reports no skipped parts, and the completion marker stays unset, so a later
 /// authorized read runs the scan again.
 ///
-/// A failure opens a [`EXTRACTION_FAILURE_COOLDOWN`] window for that message: the
-/// reads inside it answer from the stored rows without re-parsing the document,
-/// which is what keeps a persistently failing store from paying the parse and the
-/// re-seal on every read. The first read after the window retries, and logs again
-/// only if it fails. A scan that succeeds closes the window at once.
+/// A failure opens a cooldown window for that `(account_id, message_id)` in the
+/// shared [`crate::extraction_cooldown`] policy: a transient store failure
+/// suppresses retries for [`crate::extraction_cooldown::TRANSIENT_COOLDOWN`], a
+/// permanent one for [`crate::extraction_cooldown::PERMANENT_COOLDOWN`]. Reads
+/// inside the window answer from the stored rows without re-parsing the
+/// document and log one debug line; the first read after the window retries,
+/// and logs again only if it fails. A scan that succeeds closes the window at
+/// once.
 fn extraction_or_default(
+    account_id: i64,
     message_id: i64,
     extract: impl FnOnce() -> Result<AttachmentExtraction, StoreError>,
 ) -> AttachmentExtraction {
-    if recent_extraction_failure(message_id).is_some() {
+    if extraction_cooldown::check(account_id, message_id).is_some() {
         return AttachmentExtraction::default();
     }
     match extract() {
         Ok(extraction) => {
-            forget_extraction_failure(message_id);
+            extraction_cooldown::clear(account_id, message_id);
             extraction
         }
         Err(error) => {
-            remember_extraction_failure(message_id);
+            let class = FailureClass::classify(&error);
+            extraction_cooldown::record(account_id, message_id, class);
             tracing::warn!(
                 message_id,
                 %error,
@@ -1199,8 +1146,11 @@ pub async fn export_folder(
 #[cfg(test)]
 mod tests {
     use std::cell::Cell;
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::extraction_cooldown::{self, FailureClass, PERMANENT_COOLDOWN, TRANSIENT_COOLDOWN};
 
     /// The failure the finding names: the scan cannot write. A read-only
     /// database, a full disk and a busy writer all reach the caller as a
@@ -1212,13 +1162,84 @@ mod tests {
         ))
     }
 
+    /// A failure that will not heal by retrying: the full 60 s window.
+    fn permanent_failure() -> StoreError {
+        StoreError::Corrupt("the attachment row does not decode".to_string())
+    }
+
+    /// One event captured by [`CapturingSubscriber`].
+    struct CapturedEvent {
+        level: tracing::Level,
+        fields: String,
+    }
+
+    /// Minimal `tracing` subscriber for asserting the cooldown log contract
+    /// without adding a test-only dependency.
+    struct CapturingSubscriber {
+        events: Arc<Mutex<Vec<CapturedEvent>>>,
+    }
+
+    struct FieldVisitor(String);
+
+    impl tracing::field::Visit for FieldVisitor {
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={:?} ", field.name(), value);
+        }
+
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={:?} ", field.name(), value);
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={} ", field.name(), value);
+        }
+
+        fn record_i64(&mut self, field: &tracing::field::Field, value: i64) {
+            use std::fmt::Write as _;
+            let _ = write!(self.0, "{}={} ", field.name(), value);
+        }
+    }
+
+    impl tracing::Subscriber for CapturingSubscriber {
+        fn enabled(&self, metadata: &tracing::Metadata<'_>) -> bool {
+            *metadata.level() <= tracing::Level::DEBUG
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut visitor = FieldVisitor(String::new());
+            event.record(&mut visitor);
+            self.events
+                .lock()
+                .expect("captured events")
+                .push(CapturedEvent {
+                    level: *event.metadata().level(),
+                    fields: visitor.0,
+                });
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
     #[test]
     fn a_failed_lazy_extraction_leaves_the_read_with_no_attachments() {
         // The decrypted read has already opened the document when it asks for
         // the lazy scan, so a scan that cannot write must degrade to "nothing
         // stored, no scan recorded" instead of failing a readable message.
         // The id is unique per test: the failure memo is process-wide.
-        let extraction = extraction_or_default(8_101, || Err(write_refused()));
+        let extraction = extraction_or_default(8_000, 8_101, || Err(write_refused()));
         assert_eq!(
             extraction,
             AttachmentExtraction::default(),
@@ -1230,6 +1251,7 @@ mod tests {
             extraction.skipped_parts, 0,
             "no scan ran, so nothing was skipped by a policy"
         );
+        extraction_cooldown::clear(8_000, 8_101);
     }
 
     #[test]
@@ -1239,7 +1261,10 @@ mod tests {
             stored: 2,
             skipped_parts: 1,
         };
-        assert_eq!(extraction_or_default(8_102, || Ok(completed)), completed);
+        assert_eq!(
+            extraction_or_default(8_000, 8_102, || Ok(completed)),
+            completed
+        );
     }
 
     #[test]
@@ -1249,15 +1274,16 @@ mod tests {
         // fail at the same write. The first failure opens a per-message cooldown;
         // a read inside it answers "not scanned" without the work.
         let attempts = Cell::new(0);
+        let account_id = 8_000;
         let message_id = 8_103; // unique: the memo is process-wide
-        let first = extraction_or_default(message_id, || {
+        let first = extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
             Err(write_refused())
         });
         assert_eq!(first, AttachmentExtraction::default());
         assert_eq!(attempts.get(), 1, "the first read runs the scan once");
 
-        let second = extraction_or_default(message_id, || {
+        let second = extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
             Err(write_refused())
         });
@@ -1267,31 +1293,158 @@ mod tests {
             1,
             "the read inside the cooldown does not re-run the scan"
         );
+        extraction_cooldown::clear(account_id, message_id);
+    }
+
+    #[test]
+    fn a_transient_failure_opens_a_short_window() {
+        let account_id = 8_000;
+        let message_id = 8_105;
+        let attempts = Cell::new(0);
+        let failed = extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(write_refused())
+        });
+        assert_eq!(failed, AttachmentExtraction::default());
+        assert_eq!(attempts.get(), 1);
+
+        let active = extraction_cooldown::check(account_id, message_id)
+            .expect("a transient failure opens a window");
+        assert_eq!(active.class, FailureClass::Transient);
+        assert!(
+            active.remaining <= TRANSIENT_COOLDOWN,
+            "the transient window is short"
+        );
+        assert_eq!(TRANSIENT_COOLDOWN, Duration::from_secs(5));
+
+        // Two seconds in, the transient window still suppresses the read.
+        extraction_cooldown::record_at(
+            account_id,
+            message_id,
+            FailureClass::Transient,
+            Instant::now() - Duration::from_secs(2),
+        );
+        extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(write_refused())
+        });
+        assert_eq!(attempts.get(), 1, "2 s into a 5 s window is suppressed");
+
+        // Six seconds in, the same transient failure has expired and the read
+        // retries instead of hiding attachments for the full 60 s.
+        extraction_cooldown::record_at(
+            account_id,
+            message_id,
+            FailureClass::Transient,
+            Instant::now() - Duration::from_secs(6),
+        );
+        extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(write_refused())
+        });
+        assert_eq!(attempts.get(), 2, "6 s into a 5 s window retries");
+        extraction_cooldown::clear(account_id, message_id);
+    }
+
+    #[test]
+    fn a_permanent_failure_keeps_the_full_window() {
+        let account_id = 8_000;
+        let message_id = 8_106;
+        let attempts = Cell::new(0);
+        extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(permanent_failure())
+        });
+        assert_eq!(attempts.get(), 1);
+
+        let active = extraction_cooldown::check(account_id, message_id)
+            .expect("a permanent failure opens a window");
+        assert_eq!(active.class, FailureClass::Permanent);
+        assert!(active.remaining > Duration::from_secs(55));
+        assert_eq!(PERMANENT_COOLDOWN, Duration::from_secs(60));
+
+        // Thirty seconds in, a permanent failure is still suppressed.
+        extraction_cooldown::record_at(
+            account_id,
+            message_id,
+            FailureClass::Permanent,
+            Instant::now() - Duration::from_secs(30),
+        );
+        extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(permanent_failure())
+        });
+        assert_eq!(attempts.get(), 1, "30 s into a 60 s window is suppressed");
+
+        // Past sixty seconds, the read retries.
+        extraction_cooldown::record_at(
+            account_id,
+            message_id,
+            FailureClass::Permanent,
+            Instant::now() - Duration::from_secs(61),
+        );
+        extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(permanent_failure())
+        });
+        assert_eq!(attempts.get(), 2, "61 s into a 60 s window retries");
+        extraction_cooldown::clear(account_id, message_id);
+    }
+
+    #[test]
+    fn the_memo_is_keyed_by_account_and_message() {
+        let account_id = 8_000;
+        let message_id = 8_107;
+        let attempts = Cell::new(0);
+        extraction_or_default(account_id, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Err(permanent_failure())
+        });
+        assert_eq!(attempts.get(), 1);
+
+        // Another message in the same account and the same message id in
+        // another account each run their own scan.
+        extraction_or_default(account_id, message_id + 1, || {
+            attempts.set(attempts.get() + 1);
+            Ok(AttachmentExtraction::default())
+        });
+        extraction_or_default(account_id + 1, message_id, || {
+            attempts.set(attempts.get() + 1);
+            Ok(AttachmentExtraction::default())
+        });
+        assert_eq!(attempts.get(), 3);
+        assert!(extraction_cooldown::check(account_id, message_id + 1).is_none());
+        assert!(extraction_cooldown::check(account_id + 1, message_id).is_none());
+        assert!(extraction_cooldown::check(account_id, message_id).is_some());
+        extraction_cooldown::clear(account_id, message_id);
     }
 
     #[test]
     fn an_elapsed_cooldown_retries_and_a_success_clears_the_memo() {
-        let attempts = Cell::new(0);
+        let account_id = 8_000;
         let message_id = 8_104;
-        let failed = extraction_or_default(message_id, || {
+        let attempts = Cell::new(0);
+        let failed = extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
             Err(write_refused())
         });
         assert_eq!(failed, AttachmentExtraction::default());
         assert_eq!(attempts.get(), 1);
         assert!(
-            recent_extraction_failure(message_id).is_some(),
+            extraction_cooldown::check(account_id, message_id).is_some(),
             "a fresh failure opens the window"
         );
 
-        // Move the recorded failure out of the window the way 60 seconds of wall
-        // clock would, without making the test wait for them.
-        EXTRACTION_FAILURES
-            .lock()
-            .expect("memo")
-            .insert(message_id, Instant::now() - EXTRACTION_FAILURE_COOLDOWN);
+        // Move the recorded failure out of the window the way the wall clock
+        // would, without making the test wait for it.
+        extraction_cooldown::record_at(
+            account_id,
+            message_id,
+            FailureClass::Transient,
+            Instant::now() - TRANSIENT_COOLDOWN - Duration::from_millis(1),
+        );
         assert!(
-            recent_extraction_failure(message_id).is_none(),
+            extraction_cooldown::check(account_id, message_id).is_none(),
             "an elapsed window stops blocking"
         );
 
@@ -1300,19 +1453,69 @@ mod tests {
             stored: 1,
             skipped_parts: 0,
         };
-        let retried = extraction_or_default(message_id, || {
+        let retried = extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
             Ok(completed)
         });
         assert_eq!(retried, completed, "the read after the window retries");
         assert_eq!(attempts.get(), 2);
         assert!(
-            !EXTRACTION_FAILURES
-                .lock()
-                .expect("memo")
-                .contains_key(&message_id),
+            extraction_cooldown::check(account_id, message_id).is_none(),
             "a success leaves no stale cooldown behind"
         );
+    }
+
+    #[test]
+    fn a_suppressed_read_logs_one_debug_line_and_the_failure_warns_once() {
+        let account_id = 8_000;
+        let message_id = 8_108;
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let subscriber = CapturingSubscriber {
+            events: Arc::clone(&events),
+        };
+        let attempts = Cell::new(0);
+        tracing::subscriber::with_default(subscriber, || {
+            // First read fails and warns; the next two reads are suppressed and
+            // each emits exactly one debug line.
+            for _ in 0..3 {
+                extraction_or_default(account_id, message_id, || {
+                    attempts.set(attempts.get() + 1);
+                    Err(write_refused())
+                });
+            }
+        });
+        assert_eq!(attempts.get(), 1);
+
+        let events = events.lock().expect("captured events");
+        let warns: Vec<_> = events
+            .iter()
+            .filter(|event| event.level == tracing::Level::WARN)
+            .collect();
+        let debugs: Vec<_> = events
+            .iter()
+            .filter(|event| event.level == tracing::Level::DEBUG)
+            .collect();
+        assert_eq!(warns.len(), 1, "one warn per failed attempt");
+        assert_eq!(debugs.len(), 2, "one debug per suppressed read");
+        for event in debugs {
+            assert!(
+                event.fields.contains(&format!("message_id={message_id}")),
+                "the debug line names the message: {}",
+                event.fields
+            );
+            assert!(
+                event.fields.contains("failure_class=\"transient\""),
+                "the debug line names the failure class: {}",
+                event.fields
+            );
+            assert!(
+                event.fields.contains("remaining_ms="),
+                "the debug line carries the remaining window: {}",
+                event.fields
+            );
+        }
+        drop(events);
+        extraction_cooldown::clear(account_id, message_id);
     }
 
     #[test]
