@@ -1613,6 +1613,55 @@ mod tests {
     }
 
     #[test]
+    fn text_plain_mime_message_still_yields_its_text() {
+        let document = b"Content-Type: text/plain; charset=utf-8\r\n\
+            \r\n\
+            readable body\r\n";
+        let (text, html) = split_parts(document);
+        assert_eq!(text.as_deref(), Some("readable body"));
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn text_html_mime_message_still_yields_its_html() {
+        let document = b"Content-Type: text/html; charset=utf-8\r\n\
+            \r\n\
+            <p>readable html</p>\r\n";
+        let (text, html) = split_parts(document);
+        assert!(text.is_none());
+        assert_eq!(html.as_deref(), Some("<p>readable html</p>"));
+    }
+
+    #[test]
+    fn headerless_pgp_armor_keeps_the_verbatim_fallback() {
+        // Not a MIME message (no header block): the bytes stay visible
+        // verbatim, trailing line break included, instead of being parsed as
+        // a text/plain part.
+        let document = b"-----BEGIN PGP MESSAGE-----\r\n\
+            hQEMA\r\n\
+            -----END PGP MESSAGE-----\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 armor");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a non-MIME document must surface verbatim"
+        );
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn mime_document_with_no_readable_part_and_no_attachment_keeps_the_verbatim_fallback() {
+        // Invariant: never report an empty body when the reader has nothing
+        // else to show.
+        let document = b"Content-Type: text/plain\r\n\r\n   \r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(text.as_deref(), Some(expected));
+        assert!(html.is_none());
+    }
+
+    #[test]
     fn a_message_without_a_wrapped_key_is_reported_as_such() {
         let stored = StoredMessage {
             message_id: 1,

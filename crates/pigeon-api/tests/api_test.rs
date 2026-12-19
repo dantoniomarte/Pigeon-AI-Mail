@@ -3092,6 +3092,353 @@ async fn received_mime_messages_read_as_text_not_wire() {
     assert!(!text.contains("Received:"), "trace header leaked: {text}");
 }
 
+/// Gitea #196: a single-part attachment-only message (a Google DMARC report
+/// zip) has no text/html part. The decrypted HTTP view must omit both body
+/// fields and list the attachment, never expose the raw headers/base64 wire.
+#[tokio::test]
+async fn attachment_only_mime_message_reads_with_an_empty_body() {
+    let app = TestApp::new();
+    let document = "Received: from mail.example.org by mx.test\r\n\
+        DKIM-Signature: v=1; a=rsa-sha256; d=google.com; b=abc\r\n\
+        Content-Type: application/zip; name=\"google.com!example.com!123.zip\"\r\n\
+        Content-Disposition: attachment; filename=\"google.com!example.com!123.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "DMARC report", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert!(
+        view.body.get("body_text").is_none() && view.body.get("body_html").is_none(),
+        "attachment-only mail must not invent a body from the wire: {:?}",
+        view.body
+    );
+    let attachments = view.body["attachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attachments must be listed: {:?}", view.body));
+    assert_eq!(attachments.len(), 1, "{:?}", view.body);
+    assert_eq!(
+        attachments[0]["filename"], "google.com!example.com!123.zip",
+        "{:?}",
+        view.body
+    );
+}
+
+/// Rule 2: the gate is deliberately narrow. Multipart attachment-only mail
+/// keeps the baseline verbatim body; the attachment stays listed.
+#[tokio::test]
+async fn multipart_attachment_only_message_keeps_the_verbatim_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+        \r\n\
+        --m\r\n\
+        Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n\
+        --m--\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "Multipart zip", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], document,
+        "multipart attachment-only mail must keep the verbatim body: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+    let attachments = view.body["attachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attachments must be listed: {:?}", view.body));
+    assert!(
+        attachments
+            .iter()
+            .any(|attachment| attachment["filename"] == "report.zip"),
+        "the zip attachment must stay listed: {:?}",
+        view.body
+    );
+}
+
+/// Rule 4: a single-part attachment without Content-Disposition: attachment
+/// is not listed as an attachment, so the HTTP view keeps the verbatim body.
+#[tokio::test]
+async fn single_part_attachment_without_disposition_keeps_the_verbatim_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "No disposition", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], document,
+        "a part without explicit attachment disposition must surface verbatim: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+}
+
+/// Rule 3: text/plain is a body type the reader shows even when the sender
+/// marked it as an attachment.
+#[tokio::test]
+async fn single_part_text_attachment_still_reads_as_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: text/plain; charset=utf-8\r\n\
+        Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+        \r\n\
+        readable text\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "Text attachment", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], "readable text",
+        "text/plain must still read as the body: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+}
+
+/// R1-001: a readable text/* part the body walk does not render as
+/// text/plain or text/html (here text/calendar) must not be dropped when the
+/// message also carries an attachment. The HTTP view keeps the verbatim body.
+#[tokio::test]
+async fn calendar_part_with_attachment_keeps_the_verbatim_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+        \r\n\
+        --m\r\n\
+        Content-Type: text/calendar; charset=utf-8\r\n\
+        \r\n\
+        BEGIN:VCALENDAR\r\n\
+        END:VCALENDAR\r\n\
+        --m\r\n\
+        Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n\
+        --m--\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "Calendar", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], document,
+        "calendar content must stay reachable verbatim: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+    let attachments = view.body["attachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attachments must be listed: {:?}", view.body));
+    assert!(
+        attachments
+            .iter()
+            .any(|attachment| attachment["filename"] == "report.zip"),
+        "the zip attachment must stay listed: {:?}",
+        view.body
+    );
+}
+
+/// The #196 finding: an inline application/xhtml+xml part is a body the
+/// reader does not claim as text/html and not an explicit attachment. The HTTP
+/// view must keep the verbatim body and still list the zip attachment.
+#[tokio::test]
+async fn xhtml_part_with_attachment_keeps_the_verbatim_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+        \r\n\
+        --m\r\n\
+        Content-Type: application/xhtml+xml; charset=utf-8\r\n\
+        \r\n\
+        <html><body>report</body></html>\r\n\
+        --m\r\n\
+        Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n\
+        --m--\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "XHTML", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], document,
+        "xhtml content must stay reachable verbatim: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+    let attachments = view.body["attachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attachments must be listed: {:?}", view.body));
+    assert!(
+        attachments
+            .iter()
+            .any(|attachment| attachment["filename"] == "report.zip"),
+        "the zip attachment must stay listed: {:?}",
+        view.body
+    );
+}
+
+/// Every content-bearing leaf is an explicit attachment: the csv is listed for
+/// download, so the HTTP view omits both body fields.
+#[tokio::test]
+async fn explicit_csv_attachment_only_reads_with_an_empty_body_and_lists_the_attachment() {
+    let app = TestApp::new();
+    let document = "Content-Type: text/csv; name=\"report.csv\"\r\n\
+        Content-Disposition: attachment; filename=\"report.csv\"\r\n\
+        \r\n\
+        name,value\r\n\
+        a,1\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "CSV", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert!(
+        view.body.get("body_text").is_none() && view.body.get("body_html").is_none(),
+        "an explicit attachment is not a body: {:?}",
+        view.body
+    );
+    let attachments = view.body["attachments"]
+        .as_array()
+        .unwrap_or_else(|| panic!("attachments must be listed: {:?}", view.body));
+    assert_eq!(attachments.len(), 1, "{:?}", view.body);
+    assert_eq!(attachments[0]["filename"], "report.csv", "{:?}", view.body);
+}
+
+/// R1-001: a PGP/MIME message has no text/html part, but its armor is the
+/// payload. The decrypted HTTP view must keep the verbatim fallback instead of
+/// reporting an empty body.
+#[tokio::test]
+async fn pgp_mime_message_keeps_the_verbatim_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: multipart/encrypted; boundary=\"pgp\"\r\n\
+        \r\n\
+        --pgp\r\n\
+        Content-Type: application/pgp-encrypted\r\n\
+        \r\n\
+        Version: 1\r\n\
+        --pgp\r\n\
+        Content-Type: application/octet-stream\r\n\
+        \r\n\
+        -----BEGIN PGP MESSAGE-----\r\n\
+        hQEMA\r\n\
+        --pgp--\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "Encrypted", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], document,
+        "PGP/MIME armor must surface verbatim: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+}
+
+/// R4-001: a multipart without a boundary parameter is unreadable wire, not an
+/// attachment-only message. The HTTP reader must keep the verbatim fallback.
+#[tokio::test]
+async fn malformed_multipart_message_keeps_the_verbatim_body() {
+    let app = TestApp::new();
+    let document = "Content-Type: multipart/mixed\r\n\
+        \r\n\
+        --x\r\n\
+        Content-Type: text/plain\r\n\
+        \r\n\
+        body\r\n\
+        --x--\r\n";
+    let (_, public_id) = seed_inbound_document(&app, app.account_id, "Malformed", document);
+
+    let view = app
+        .get(
+            &format!("/v1/messages/{public_id}?sealed=false"),
+            Some(&app.full_key),
+        )
+        .await;
+    assert_eq!(view.status, StatusCode::OK, "{:?}", view.body);
+    assert_eq!(
+        view.body["body_text"], document,
+        "unreadable MIME must surface verbatim: {:?}",
+        view.body
+    );
+    assert!(
+        view.body.get("body_html").is_none(),
+        "no html part exists: {:?}",
+        view.body
+    );
+}
+
 /// A helper that seeds a complete inbound message (message row + lifecycle
 /// row with a wrapped content key) with an arbitrary RFC822 document — the
 /// shape the inbound SMTP path produces.

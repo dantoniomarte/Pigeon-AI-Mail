@@ -265,6 +265,19 @@ describe('inbound attachment download (Gitea #150 S7)', () => {
     expect(URL.createObjectURL).toHaveBeenCalledWith(bytes);
   });
 
+  it('renders the attachment row and an empty-body note when the message has no body', () => {
+    // Gitea #196: an attachment-only message has neither body_text nor
+    // body_html; the reader must still list the attachment and show the
+    // neutral empty-body note instead of crashing.
+    const bodyless = inboundMessage();
+    delete bodyless.body_text;
+    delete bodyless.body_html;
+    render(reader(bodyless, 'pk_test_key'));
+
+    expect(screen.getByRole('button', { name: 'Download DTE-2026-0001.pdf' })).toBeInTheDocument();
+    expect(screen.getByText('This message has no readable body.')).toBeInTheDocument();
+  });
+
   it('reports a 404 for a part the server has not extracted yet instead of failing silently', async () => {
     // A historical inbound message answers 404 on the download route until a
     // `decrypt`-authorized message read has extracted its parts (Gitea #150

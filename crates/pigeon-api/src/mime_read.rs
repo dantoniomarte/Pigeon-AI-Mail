@@ -20,8 +20,9 @@
 /// First `text/plain` and first `text/html` part of an RFC822 document.
 ///
 /// Returns `(None, None)` when the document holds no readable text part
-/// (PGP/MIME armor, binary bodies): the caller falls back to exposing the
-/// payload verbatim rather than silently truncating it.
+/// (PGP/MIME armor, binary bodies): [`split_parts`] decides whether the
+/// document is a single-part attachment-only MIME message (empty body) or
+/// keeps the verbatim fallback.
 pub fn extract_parts(document: &[u8]) -> (Option<String>, Option<String>) {
     let mut found = Found::default();
     walk(split_entity(document), 0, &mut found);
@@ -87,8 +88,31 @@ pub fn extract_attachments(document: &[u8]) -> Vec<ExtractedAttachment> {
 /// seals [`crate::mime::build`] output. Clients read a message, not the wire:
 /// [`extract_parts`] walks the document and extracts the text/html parts.
 /// The JSON part pair (`{"text": …, "html": …}`) is kept as the first
-/// branch for historical payloads, and a document with no readable text part
-/// (PGP armor, binary bodies) is exposed verbatim rather than truncated.
+/// branch for historical payloads.
+///
+/// A "single-part attachment mail" has no readable body: it yields
+/// `(None, None)` instead of exposing the headers and encoded payload. The
+/// rule is deliberately narrow and applies only when ALL of these hold:
+///
+/// 1. the document is MIME (a header block carrying `Content-Type` or
+///    `MIME-Version`);
+/// 2. the document is single-part: its top-level `Content-Type` is neither
+///    `multipart/*` nor `message/rfc822` (no nesting, no boundary, no inner
+///    parts);
+/// 3. its `Content-Type` is neither `text/plain` nor `text/html` (those are
+///    body types the reader shows);
+/// 4. its `Content-Disposition` is explicitly `attachment`;
+/// 5. its decoded body is non-blank.
+///
+/// Because there is exactly one part in the document and it is an attachment
+/// the reader lists and can download, there is no other content that could be
+/// lost. No count comparison and no media-type enumeration is involved.
+///
+/// The gate is deliberately narrow: multipart attachment-only mail keeps the
+/// verbatim fallback, which is the baseline behaviour and not a regression.
+/// Every other document also keeps the baseline verbatim fallback byte-for-
+/// byte — a non-MIME document, PGP/MIME, a malformed parse, a `message/rfc822`
+/// wrapper, or a document with no readable body.
 ///
 /// One reader for every transport: the HTTP `?sealed=false` view and the MCP
 /// `get_message` tool both call this, so an agent and the webmail can never
@@ -104,16 +128,60 @@ pub fn split_parts(plaintext: &[u8]) -> (Option<String>, Option<String>) {
     match serde_json::from_slice::<Parts>(plaintext) {
         Ok(parts) => (parts.text, parts.html),
         Err(_) => {
-            let (text, html) = extract_parts(plaintext);
-            if text.is_none() && html.is_none() {
-                // Nothing readable in the document (PGP armor, opaque binary
-                // parts): expose it as-is instead of silently truncating.
-                (Some(String::from_utf8_lossy(plaintext).into_owned()), None)
-            } else {
-                (text, html)
+            let entity = split_entity(plaintext);
+            if entity.headers.is_empty() {
+                // No header block: not a MIME message (PGP armor, bare binary,
+                // legacy plain body). Keep the bytes verbatim instead of
+                // parsing them as a text/plain part.
+                return (Some(String::from_utf8_lossy(plaintext).into_owned()), None);
             }
+            let is_mime = header_value(&entity.headers, "Content-Type").is_some()
+                || header_value(&entity.headers, "MIME-Version").is_some();
+            if is_mime && is_single_part_attachment(&entity) {
+                return (None, None);
+            }
+            let mut found = Found::default();
+            walk(entity, 0, &mut found);
+            if found.text.is_some() || found.html.is_some() {
+                return (found.text, found.html);
+            }
+            // Everything else — non-MIME, multipart mail, PGP/MIME armor, a
+            // malformed or truncated parse, or a document with no attachments
+            // — keeps the verbatim fallback rather than silently losing bytes.
+            (Some(String::from_utf8_lossy(plaintext).into_owned()), None)
         }
     }
+}
+
+/// Whether `entity` is a single-part attachment mail: the top-level part is
+/// not `multipart/*` or `message/rfc822`, not `text/plain` or `text/html`,
+/// carries an explicit `Content-Disposition: attachment`, and has a non-blank
+/// decoded body.
+fn is_single_part_attachment(entity: &Entity<'_>) -> bool {
+    let content_type = header_value(&entity.headers, "Content-Type")
+        .map(str::to_string)
+        .unwrap_or_else(|| "text/plain".to_string());
+    let (ctype, params) = parse_content_type(&content_type);
+    if ctype.starts_with("multipart/")
+        || ctype == "message/rfc822"
+        || ctype == "text/plain"
+        || ctype == "text/html"
+    {
+        return false;
+    }
+    let disposition = header_value(&entity.headers, "Content-Disposition")
+        .map(|value| parse_content_type(value).0)
+        .unwrap_or_else(|| "inline".to_string());
+    if disposition != "attachment" {
+        return false;
+    }
+    let decoded = decode_cte(
+        entity.body,
+        header_value(&entity.headers, "Content-Transfer-Encoding"),
+    );
+    !charset_to_string(&decoded, param(&params, "charset"))
+        .trim()
+        .is_empty()
 }
 
 /// Hard cap on multipart/message nesting. Real mail nests a handful of levels;
@@ -1550,5 +1618,434 @@ mod tests {
                 .collect::<Vec<_>>(),
             vec!["passwd", "evil.exe"]
         );
+    }
+
+    #[test]
+    fn split_parts_single_part_attachment_mail_has_no_body() {
+        // Gitea #196 primary case: a single-part attachment-only message (a
+        // Google DMARC report zip) is one part, and it is an explicit
+        // attachment the reader lists and can download. No other content can
+        // be lost.
+        let document = b"Received: from mail.example.org by mx.test\r\n\
+            DKIM-Signature: v=1; a=rsa-sha256; d=google.com; b=abc\r\n\
+            Content-Type: application/zip; name=\"google.com!example.com!123.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"google.com!example.com!123.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n";
+        let (text, html) = split_parts(document);
+        assert!(text.is_none(), "got {text:?}");
+        assert!(html.is_none(), "got {html:?}");
+    }
+
+    #[test]
+    fn split_parts_single_part_attachment_without_disposition_keeps_verbatim() {
+        // Rule 4: without an explicit Content-Disposition: attachment the part
+        // is not an attachment the reader lists; keep the wire verbatim.
+        let document = b"Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(text.as_deref(), Some(expected));
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn split_parts_single_part_text_plain_attachment_still_shows_text() {
+        // Rule 3: text/plain is a body type the reader shows even when the
+        // sender marked it as an attachment.
+        let document = b"Content-Type: text/plain; charset=utf-8\r\n\
+            Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+            \r\n\
+            readable text\r\n";
+        let (text, html) = split_parts(document);
+        assert_eq!(text.as_deref(), Some("readable text"));
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn split_parts_multipart_attachment_only_keeps_verbatim() {
+        // Rule 2: the gate is deliberately narrow. Multipart attachment-only
+        // mail keeps the baseline verbatim fallback; that is not a regression.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(text.as_deref(), Some(expected));
+        assert!(html.is_none());
+
+        // Even when the sender puts an attachment disposition on the multipart
+        // container itself, rule 2 keeps the document verbatim: only a
+        // single-part document is eligible.
+        let container_attachment = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(container_attachment);
+        let expected = std::str::from_utf8(container_attachment).expect("UTF-8 wire");
+        assert_eq!(text.as_deref(), Some(expected));
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn split_parts_keeps_verbatim_when_a_non_body_text_part_has_content() {
+        // Rule 2: a multipart document keeps the verbatim fallback, so a
+        // text/calendar part the body walk does not render as text/plain or
+        // text/html stays reachable.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: text/calendar; charset=utf-8\r\n\
+            \r\n\
+            BEGIN:VCALENDAR\r\n\
+            END:VCALENDAR\r\n\
+            --m\r\n\
+            Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a non-body text part must keep the verbatim fallback"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_keeps_verbatim_when_an_inline_non_text_part_has_content() {
+        // Rule 2: a multipart document keeps the verbatim fallback, so an
+        // inline application/xhtml+xml body part is never hidden behind the
+        // attachment list.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/xhtml+xml; charset=utf-8\r\n\
+            \r\n\
+            <html><body>report</body></html>\r\n\
+            --m\r\n\
+            Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "an inline non-text body part must keep the verbatim fallback"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_keeps_verbatim_for_inline_json_body_with_pdf_attachment() {
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/json; charset=utf-8\r\n\
+            \r\n\
+            {\"report\":\"ok\"}\r\n\
+            --m\r\n\
+            Content-Type: application/pdf; name=\"report.pdf\"\r\n\
+            Content-Disposition: attachment; filename=\"report.pdf\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            JVBERi0=\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "an inline JSON body part must keep the verbatim fallback"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_explicit_text_attachment_only_has_no_body() {
+        // Single-part text/csv explicitly marked as an attachment: rule 3
+        // excludes only text/plain and text/html, so the reader lists it and
+        // has no body.
+        let document = b"Content-Type: text/csv; name=\"report.csv\"\r\n\
+            Content-Disposition: attachment; filename=\"report.csv\"\r\n\
+            \r\n\
+            name,value\r\n\
+            a,1\r\n";
+        let (text, html) = split_parts(document);
+        assert!(
+            text.is_none(),
+            "an explicit attachment is not body text: {text:?}"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments.len(),
+            1,
+            "the csv must stay listed: {attachments:?}"
+        );
+        assert_eq!(attachments[0].filename, "report.csv");
+        assert_eq!(attachments[0].content_type, "text/csv");
+    }
+
+    #[test]
+    fn split_parts_inline_image_only_keeps_verbatim() {
+        // Rule 4: an inline image has no explicit attachment disposition, so
+        // it keeps the verbatim fallback instead of an empty body.
+        let document = b"Content-Type: image/png; name=\"pixel.png\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            iVBORw==\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "an inline-only image has no explicit attachment to show"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_single_part_blank_attachment_keeps_verbatim() {
+        // Rule 5: a blank explicit attachment has no content to show, so the
+        // verbatim fallback stays.
+        let document = b"Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"empty.bin\"\r\n\
+            \r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a blank explicit attachment has no content to show"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_blank_explicit_attachment_does_not_hide_inline_xhtml() {
+        // Rule 2: a multipart document keeps the verbatim fallback, so a
+        // blank explicit attachment can never hide an inline xhtml part.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"empty.bin\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/xhtml+xml; charset=utf-8\r\n\
+            \r\n\
+            <html><body>report</body></html>\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a blank explicit attachment must not hide inline xhtml content"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+        let attachments = extract_attachments(document);
+        assert!(
+            attachments
+                .iter()
+                .any(|part| part.filename == "empty.bin" && part.bytes.is_empty()),
+            "the blank attachment stays listed: {attachments:?}"
+        );
+    }
+
+    #[test]
+    fn split_parts_blank_explicit_attachment_does_not_hide_inline_calendar() {
+        // Rule 2: a multipart document keeps the verbatim fallback, so a
+        // blank explicit attachment can never hide an inline calendar part.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"empty.bin\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: text/calendar; charset=utf-8\r\n\
+            \r\n\
+            BEGIN:VCALENDAR\r\n\
+            END:VCALENDAR\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a blank explicit attachment must not hide inline calendar content"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_lone_blank_explicit_attachment_keeps_verbatim() {
+        // Rules 2 and 5: a multipart with only a blank attachment keeps the
+        // verbatim fallback even though the blank attachment is listed.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/octet-stream\r\n\
+            Content-Disposition: attachment; filename=\"empty.bin\"\r\n\
+            \r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a lone blank attachment has no content to show"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+        let attachments = extract_attachments(document);
+        assert_eq!(
+            attachments.len(),
+            1,
+            "the blank attachment stays listed: {attachments:?}"
+        );
+    }
+
+    #[test]
+    fn split_parts_explicit_message_rfc822_with_inline_xhtml_keeps_verbatim() {
+        // Rule 2: a multipart carrying an explicit message/rfc822 attachment
+        // and an inline xhtml part keeps the verbatim fallback.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: message/rfc822\r\n\
+            Content-Disposition: attachment; filename=\"forwarded.eml\"\r\n\
+            \r\n\
+            Subject: inner\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/xhtml+xml; charset=utf-8\r\n\
+            \r\n\
+            <html><body>report</body></html>\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(text.as_deref(), Some(expected));
+        assert!(html.is_none());
+    }
+
+    #[test]
+    fn split_parts_malformed_multipart_keeps_verbatim() {
+        // Rule 2: a multipart document keeps the verbatim fallback, including
+        // a malformed nested multipart with an explicit attachment.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n\
+            --m\r\n\
+            Content-Type: multipart/mixed\r\n\
+            \r\n\
+            --x\r\n\
+            Content-Type: text/plain\r\n\
+            \r\n\
+            hidden body\r\n\
+            --x--\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a malformed multipart must stay verbatim even when counts match"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_depth_capped_keeps_verbatim() {
+        // Rule 2: a multipart document keeps the verbatim fallback, including
+        // one nested past the depth cap beside an explicit attachment.
+        let mut document = String::from(
+            "Content-Type: multipart/mixed; boundary=\"b0\"\r\n\r\n\
+             --b0\r\n\
+             Content-Type: application/zip; name=\"report.zip\"\r\n\
+             Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+             Content-Transfer-Encoding: base64\r\n\r\n\
+             UEsDBAoAAAAAAA==\r\n\
+             --b0\r\n\
+             Content-Type: multipart/mixed; boundary=\"b1\"\r\n\r\n\
+             --b1\r\n",
+        );
+        for level in 2..64 {
+            document.push_str(&format!(
+                "Content-Type: multipart/mixed; boundary=\"b{level}\"\r\n\r\n--b{level}\r\n"
+            ));
+        }
+        document.push_str("Content-Type: text/plain\r\n\r\ncore\r\n");
+        for level in (1..64).rev() {
+            document.push_str(&format!("--b{level}--\r\n"));
+        }
+        document.push_str("--b0--\r\n");
+        let (text, html) = split_parts(document.as_bytes());
+        assert_eq!(
+            text.as_deref(),
+            Some(document.as_str()),
+            "a depth-capped parse must stay verbatim even when counts match"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    #[test]
+    fn split_parts_pgp_mime_keeps_verbatim() {
+        // Rule 2: multipart/encrypted keeps the verbatim fallback beside an
+        // explicit attachment.
+        let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+            \r\n\
+            --m\r\n\
+            Content-Type: application/zip; name=\"report.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            UEsDBAoAAAAAAA==\r\n\
+            --m\r\n\
+            Content-Type: multipart/encrypted; boundary=\"pgp\"\r\n\
+            \r\n\
+            --pgp\r\n\
+            Content-Type: application/pgp-encrypted\r\n\
+            \r\n\
+            --pgp--\r\n\
+            --m--\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "PGP/MIME must stay verbatim even when counts match"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
     }
 }

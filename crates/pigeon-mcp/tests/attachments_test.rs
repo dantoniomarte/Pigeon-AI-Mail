@@ -25,6 +25,30 @@ const PDF_BYTES: &[u8] = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n1 0 obj\n<< /Type /Catal
 /// The document's second part: bytes that are not valid UTF-8 anywhere.
 const BIN_BYTES: &[u8] = &[0x00, 0xff, 0x10, 0x80, 0x7f, 0x0a, 0x41, 0x00, 0xfe];
 
+/// The only part of an attachment-only message: a zip payload (Gitea #196).
+const DMARC_ZIP_BYTES: &[u8] = b"PK\x03\x04\x14\x00\x00\x00\x08\x00report";
+
+/// A single-part attachment-only message: no text/html part anywhere.
+fn attachment_only_document() -> Vec<u8> {
+    let mut document = Vec::new();
+    document.extend_from_slice(
+        b"From: noreply-dmarc-support@google.com\r\n\
+          To: admin@pigeon.local\r\n\
+          Subject: Report domain: example.com\r\n\
+          MIME-Version: 1.0\r\n\
+          Content-Type: application/zip; name=\"google.com!example.com!123.zip\"\r\n\
+          Content-Disposition: attachment; filename=\"google.com!example.com!123.zip\"\r\n\
+          Content-Transfer-Encoding: base64\r\n\r\n",
+    );
+    document.extend_from_slice(
+        base64::engine::general_purpose::STANDARD
+            .encode(DMARC_ZIP_BYTES)
+            .as_bytes(),
+    );
+    document.extend_from_slice(b"\r\n");
+    document
+}
+
 /// A received MIME document: one plain-text body and two attachment parts.
 fn inbound_document() -> Vec<u8> {
     let mut document = Vec::new();
@@ -195,6 +219,250 @@ async fn get_message_lazily_extracts_a_historical_inbound_message() {
             .len(),
         2
     );
+}
+
+/// Gitea #196: an attachment-only message (a Google DMARC report zip) has no
+/// text/html part. `get_message` uses the same `split_parts` reader as HTTP,
+/// so it must omit both body fields and still list the attachment.
+#[tokio::test]
+async fn get_message_attachment_only_mail_has_no_body_and_lists_the_attachment() {
+    let fixture = Fixture::new();
+    let message_id = fixture.seed_inbound(1, &attachment_only_document());
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    assert!(
+        view.get("text").is_none(),
+        "the wire must not become body text: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+    let zip = find_attachment(&view, "google.com!example.com!123.zip");
+    assert_eq!(zip["content_type"], "application/zip", "{zip}");
+    assert_eq!(zip["size"], DMARC_ZIP_BYTES.len() as u64, "{zip}");
+}
+
+/// Rule 2: the gate is deliberately narrow. Multipart attachment-only mail
+/// keeps the baseline verbatim body; the attachment stays listed.
+#[tokio::test]
+async fn get_message_multipart_attachment_only_keeps_the_verbatim_body() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+        \r\n\
+        --m\r\n\
+        Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n\
+        --m--\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+    assert_eq!(
+        view["text"].as_str(),
+        Some(expected),
+        "multipart attachment-only mail must keep the verbatim body: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+    let zip = find_attachment(&view, "report.zip");
+    assert_eq!(zip["content_type"], "application/zip", "{zip}");
+}
+
+/// Rule 4: a single-part attachment without Content-Disposition: attachment
+/// is not listed as an attachment, so `get_message` keeps the verbatim body.
+#[tokio::test]
+async fn get_message_single_part_attachment_without_disposition_keeps_the_verbatim_body() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+    assert_eq!(
+        view["text"].as_str(),
+        Some(expected),
+        "a part without explicit attachment disposition must surface verbatim: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+}
+
+/// Rule 3: text/plain is a body type the reader shows even when the sender
+/// marked it as an attachment.
+#[tokio::test]
+async fn get_message_single_part_text_attachment_still_reads_as_text() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: text/plain; charset=utf-8\r\n\
+        Content-Disposition: attachment; filename=\"notes.txt\"\r\n\
+        \r\n\
+        readable text\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    assert_eq!(
+        view["text"].as_str(),
+        Some("readable text"),
+        "text/plain must still read as the body: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+}
+
+/// The #196 finding: an inline application/xhtml+xml part is not an explicit
+/// attachment, so `get_message` keeps the verbatim body and lists the zip.
+#[tokio::test]
+async fn get_message_xhtml_part_with_attachment_keeps_the_verbatim_body() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: multipart/mixed; boundary=\"m\"\r\n\
+        \r\n\
+        --m\r\n\
+        Content-Type: application/xhtml+xml; charset=utf-8\r\n\
+        \r\n\
+        <html><body>report</body></html>\r\n\
+        --m\r\n\
+        Content-Type: application/zip; name=\"report.zip\"\r\n\
+        Content-Disposition: attachment; filename=\"report.zip\"\r\n\
+        Content-Transfer-Encoding: base64\r\n\
+        \r\n\
+        UEsDBAoAAAAAAA==\r\n\
+        --m--\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+    assert_eq!(
+        view["text"].as_str(),
+        Some(expected),
+        "xhtml content must surface verbatim: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+    let zip = find_attachment(&view, "report.zip");
+    assert_eq!(zip["content_type"], "application/zip", "{zip}");
+}
+
+/// Every content-bearing leaf is an explicit attachment: `get_message` omits
+/// both body fields and still lists the csv for download.
+#[tokio::test]
+async fn get_message_explicit_csv_attachment_only_has_no_body_and_lists_the_attachment() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: text/csv; name=\"report.csv\"\r\n\
+        Content-Disposition: attachment; filename=\"report.csv\"\r\n\
+        \r\n\
+        name,value\r\n\
+        a,1\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    assert!(
+        view.get("text").is_none(),
+        "the wire must not become body text: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+    let csv = find_attachment(&view, "report.csv");
+    assert_eq!(csv["content_type"], "text/csv", "{csv}");
+}
+
+/// R1-001: a PGP/MIME message has no text/html part, but its armor is the
+/// payload. `get_message` must keep the verbatim fallback instead of reporting
+/// an empty body.
+#[tokio::test]
+async fn get_message_pgp_mime_mail_keeps_the_verbatim_body() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: multipart/encrypted; boundary=\"pgp\"\r\n\
+        \r\n\
+        --pgp\r\n\
+        Content-Type: application/pgp-encrypted\r\n\
+        \r\n\
+        Version: 1\r\n\
+        --pgp\r\n\
+        Content-Type: application/octet-stream\r\n\
+        \r\n\
+        -----BEGIN PGP MESSAGE-----\r\n\
+        hQEMA\r\n\
+        --pgp--\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+    assert_eq!(
+        view["text"].as_str(),
+        Some(expected),
+        "PGP/MIME armor must surface verbatim: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
+}
+
+/// R4-001: a multipart without a boundary parameter is unreadable wire, not an
+/// attachment-only message. `get_message` must keep the verbatim fallback.
+#[tokio::test]
+async fn get_message_malformed_multipart_keeps_the_verbatim_body() {
+    let fixture = Fixture::new();
+    let document = b"Content-Type: multipart/mixed\r\n\
+        \r\n\
+        --x\r\n\
+        Content-Type: text/plain\r\n\
+        \r\n\
+        body\r\n\
+        --x--\r\n";
+    let message_id = fixture.seed_inbound(1, document);
+
+    let view = call(
+        &fixture.state,
+        "get_message",
+        json!({ "id": aux::message_public_id(message_id) }),
+    )
+    .await;
+
+    let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+    assert_eq!(
+        view["text"].as_str(),
+        Some(expected),
+        "unreadable MIME must surface verbatim: {view}"
+    );
+    assert!(view.get("html").is_none(), "no html part exists: {view}");
 }
 
 /// S6/R5: the same read that lists an attachment can fetch its bytes, byte for
