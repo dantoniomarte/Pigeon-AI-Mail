@@ -24,28 +24,6 @@ const parseCssColor = (value: string): Rgb => {
   throw new Error(`unparseable color: ${value}`);
 };
 
-const toHsl = ({ r, g, b }: Rgb): { h: number; s: number; l: number } => {
-  const rn = r / 255;
-  const gn = g / 255;
-  const bn = b / 255;
-  const max = Math.max(rn, gn, bn);
-  const min = Math.min(rn, gn, bn);
-  const l = (max + min) / 2;
-  const d = max - min;
-  if (d === 0) return { h: 0, s: 0, l };
-  const s = l > 0.5 ? d / (2 - max - min) : d / (max + min);
-  let h: number;
-  if (max === rn) h = ((gn - bn) / d + (gn < bn ? 6 : 0)) * 60;
-  else if (max === gn) h = ((bn - rn) / d + 2) * 60;
-  else h = ((rn - gn) / d + 4) * 60;
-  return { h, s, l };
-};
-
-const hueDistance = (a: number, b: number): number => {
-  const diff = Math.abs(a - b) % 360;
-  return diff > 180 ? 360 - diff : diff;
-};
-
 const srgbChannel = (channel: number): number => {
   const c = channel / 255;
   return c <= 0.03928 ? c / 12.92 : ((c + 0.055) / 1.055) ** 2.4;
@@ -236,10 +214,9 @@ describe('dark painted surfaces preservation', () => {
     const rule = surfaceRules(doc).get(cell?.getAttribute('data-pk') ?? '');
     expect(rule).toBeDefined();
     if (rule === undefined) throw new Error('missing surface rule');
-    const mapped = toHsl(parseCssColor(rule.bg));
-    const original = toHsl({ r: 24, g: 119, b: 242 });
-    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
-    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    // Independent oracle: #1877f2 (chroma 218/255) clamps to full saturation
+    // at L=0.22 on its own hue, yielding rgb(0, 49, 112).
+    expect(rule.bg).toBe('rgb(0, 49, 112)');
     expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
     expect(doc).toContain('color:rgb(255, 255, 255)!important');
   });
@@ -669,10 +646,9 @@ describe('email corpus render pins (S3)', () => {
     const rule = surfaceRules(dark).get('1');
     expect(rule).toBeDefined();
     if (rule === undefined) throw new Error('missing surface rule');
-    const mapped = toHsl(parseCssColor(rule.bg));
-    const original = toHsl({ r: 238, g: 242, b: 255 });
-    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
-    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    // Independent oracle: #eef2ff (chroma 17/255) keeps its subtle spread at
+    // L=0.22 on its own hue, yielding rgb(48, 52, 65).
+    expect(rule.bg).toBe('rgb(48, 52, 65)');
     expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
   });
 
@@ -756,23 +732,42 @@ describe('dark mode coloured surfaces (Gitea #194)', () => {
     const rule = surfaceRules(doc).get(pk ?? '');
     expect(rule).toBeDefined();
     if (rule === undefined) throw new Error('missing header surface rule');
-    const original = toHsl({ r: 0x55, g: 0x74, b: 0xe5 });
-    const mapped = toHsl(parseCssColor(rule.bg));
-    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
-    expect(mapped.l).toBeLessThanOrEqual(0.23);
-    expect(mapped.l).toBeLessThan(original.l);
+    // Independent oracle: #5574e5 (chroma 144/255) clamps to full saturation
+    // at L=0.22 on its own hue, yielding rgb(0, 24, 112).
+    expect(rule.bg).toBe('rgb(0, 24, 112)');
     expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
+  });
+
+  it('preserves absolute chroma: near-white tints stay subtle while vivid fills stay vivid', () => {
+    const doc = buildEmailFrame(fixture, false, 'dark');
+    const parsed = new DOMParser().parseFromString(doc, 'text/html');
+    const rules = surfaceRules(doc);
+    const spread = (color: Rgb): number =>
+      Math.max(color.r, color.g, color.b) - Math.min(color.r, color.g, color.b);
+    const nearWhite = findElement(parsed, 'td', 'Next scheduled backup runs tomorrow morning');
+    const vivid = findElement(parsed, 'td', 'A Quick Reminder About Your VPS Backup');
+    const nearWhiteRule = rules.get(nearWhite.getAttribute('data-pk') ?? '');
+    const vividRule = rules.get(vivid.getAttribute('data-pk') ?? '');
+    expect(nearWhiteRule).toBeDefined();
+    expect(vividRule).toBeDefined();
+    if (nearWhiteRule === undefined || vividRule === undefined) {
+      throw new Error('missing surface rules');
+    }
+    // #f0f4ff has 15/255 chroma: its dark variant must keep that subtle spread.
+    expect(spread(parseCssColor(nearWhiteRule.bg))).toBeLessThanOrEqual(20);
+    // #5574E5 has 144/255 chroma: its dark variant stays vivid.
+    expect(spread(parseCssColor(vividRule.bg))).toBeGreaterThanOrEqual(100);
   });
 
   it('maps tinted table rows to dark tinted fills', () => {
     const doc = buildEmailFrame(fixture, false, 'dark');
     const parsed = new DOMParser().parseFromString(doc, 'text/html');
     const rules = surfaceRules(doc);
-    const rows: [string, string][] = [
-      ['Backup status: completed at 03:00 UTC', '#e8f0fe'],
-      ['Next scheduled backup runs tomorrow morning at the same time.', '#f0f4ff'],
+    const rows: [string, string, string][] = [
+      ['Backup status: completed at 03:00 UTC', '#e8f0fe', 'rgb(45, 53, 67)'],
+      ['Next scheduled backup runs tomorrow morning at the same time.', '#f0f4ff', 'rgb(49, 53, 64)'],
     ];
-    for (const [text, hex] of rows) {
+    for (const [text, hex, expectedBg] of rows) {
       const cell = findElement(parsed, 'td', text);
       expect((cell.textContent ?? '').trim().length, text).toBeGreaterThan(40);
       const pk = cell.getAttribute('data-pk');
@@ -780,10 +775,9 @@ describe('dark mode coloured surfaces (Gitea #194)', () => {
       const rule = rules.get(pk ?? '');
       expect(rule, text).toBeDefined();
       if (rule === undefined) throw new Error(`missing row surface rule for ${text}`);
-      const original = toHsl(parseCssColor(hex));
-      const mapped = toHsl(parseCssColor(rule.bg));
-      expect(hueDistance(mapped.h, original.h), text).toBeLessThanOrEqual(12);
-      expect(mapped.l, text).toBeLessThanOrEqual(0.23);
+      // Independent oracle: #e8f0fe (chroma 22/255) at L=0.22 ->
+      // rgb(45, 53, 67); #f0f4ff (chroma 15/255) -> rgb(49, 53, 64).
+      expect(rule.bg, `${text} (${hex})`).toBe(expectedBg);
       expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg)), text).toBeGreaterThanOrEqual(4.5);
     }
   });
@@ -798,10 +792,9 @@ describe('dark mode coloured surfaces (Gitea #194)', () => {
     const rule = surfaceRules(doc).get(pk ?? '');
     expect(rule).toBeDefined();
     if (rule === undefined) throw new Error('missing warning surface rule');
-    const original = toHsl(parseCssColor('#fffbf0'));
-    const mapped = toHsl(parseCssColor(rule.bg));
-    expect(hueDistance(mapped.h, original.h)).toBeLessThanOrEqual(12);
-    expect(mapped.l).toBeLessThanOrEqual(0.23);
+    // Independent oracle: #fffbf0 (chroma 15/255) keeps its subtle spread at
+    // L=0.22 on its own hue, yielding rgb(64, 60, 49).
+    expect(rule.bg).toBe('rgb(64, 60, 49)');
     expect(contrastRatio(parseCssColor(rule.bg), parseCssColor(rule.fg))).toBeGreaterThanOrEqual(4.5);
   });
 

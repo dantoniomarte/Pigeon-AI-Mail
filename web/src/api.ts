@@ -1127,14 +1127,24 @@ const URL_PATTERN = /https?:\/\/[^\s<>"')\]]+|www\.[^\s<>"')\]]+/gi;
     return { h, s, l };
   };
 
-  /// Dark-mode equivalent of a saturated fill: same hue (and saturation),
-  /// lightness clamped into the dark surface range so the band reads as an
-  /// intentional dark surface instead of a bright patch.
+  /// Dark-mode equivalent of a saturated fill: same hue, lightness clamped
+  /// into the dark surface range so the band reads as an intentional dark
+  /// surface instead of a bright patch. The fill's absolute chroma is
+  /// preserved instead of its HSL saturation: HSL saturation overstates
+  /// near-white tints (e.g. #f0f4ff has S=1 with only 15/255 chroma), which
+  /// would turn a subtle tint into a fully saturated vivid fill. Keeping the
+  /// channel spread constant means setting
+  /// `s_new = (chroma / 255) / (1 - |2 * L_new - 1|)`, clamped to [0, 1].
   const DARK_SURFACE_MAX_LIGHTNESS = 0.22;
 
   const darkVariant = (fill: ParsedFill): { r: number; g: number; b: number } => {
     const hsl = rgbToHsl(fill);
-    return hslToRgb(hsl.h, hsl.s, Math.min(hsl.l, DARK_SURFACE_MAX_LIGHTNESS));
+    const lightness = Math.min(hsl.l, DARK_SURFACE_MAX_LIGHTNESS);
+    const chroma = fillChroma(fill) / 255;
+    const denominator = 1 - Math.abs(2 * lightness - 1);
+    const saturation =
+      denominator === 0 ? 0 : Math.min(1, Math.max(0, chroma / denominator));
+    return hslToRgb(hsl.h, saturation, lightness);
   };
 
   // Dark mode is not "strip all paint": intentional painted surfaces — CTA
@@ -1152,10 +1162,11 @@ const URL_PATTERN = /https?:\/\/[^\s<>"')\]]+|www\.[^\s<>"')\]]+/gi;
       const fillValue = declaredFill(element);
       const fill = fillValue !== null ? parseFill(fillValue) : null;
       const text = (element.textContent ?? '').trim();
-      const opaque = fill !== null && fill.a >= 0.5;
-      const saturated = opaque && fill !== null && isSaturatedFill(fill);
+      // A declared fill is visible at alpha >= 0.5; the emitted rule forces full opacity.
+      const visibleFill = fill !== null && fill.a >= 0.5;
+      const saturated = visibleFill && fill !== null && isSaturatedFill(fill);
       const shortNeutral =
-        opaque &&
+        visibleFill &&
         fill !== null &&
         !saturated &&
         text.length > 0 &&

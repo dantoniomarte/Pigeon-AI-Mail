@@ -157,6 +157,10 @@ pub fn split_parts(plaintext: &[u8]) -> (Option<String>, Option<String>) {
 /// not `multipart/*` or `message/rfc822`, not `text/plain` or `text/html`,
 /// carries an explicit `Content-Disposition: attachment`, and has a non-blank
 /// decoded body.
+///
+/// The blank check streams the Content-Transfer-Encoding and returns at the
+/// first non-whitespace decoded byte, so a multi-megabyte attachment costs a
+/// handful of decoded bytes instead of a full decode and `String` allocation.
 fn is_single_part_attachment(entity: &Entity<'_>) -> bool {
     let content_type = header_value(&entity.headers, "Content-Type")
         .map(str::to_string)
@@ -175,13 +179,13 @@ fn is_single_part_attachment(entity: &Entity<'_>) -> bool {
     if disposition != "attachment" {
         return false;
     }
-    let decoded = decode_cte(
-        entity.body,
-        header_value(&entity.headers, "Content-Transfer-Encoding"),
-    );
-    !charset_to_string(&decoded, param(&params, "charset"))
-        .trim()
-        .is_empty()
+    let cte = header_value(&entity.headers, "Content-Transfer-Encoding");
+    let charset = param(&params, "charset");
+    let blank = match charset {
+        None => decoded_body_is_blank(entity.body, cte),
+        Some(charset) => decoded_body_is_blank_with_charset(entity.body, cte, Some(charset)),
+    };
+    !blank
 }
 
 /// Hard cap on multipart/message nesting. Real mail nests a handful of levels;
@@ -440,6 +444,335 @@ fn hex_value(byte: u8) -> Option<u8> {
         b'a'..=b'f' => Some(byte - b'a' + 10),
         b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
+    }
+}
+
+/// Whether the decoded body is blank, deciding from a stream of decoded bytes
+/// and stopping at the first non-whitespace decoded byte instead of
+/// materialising the whole payload.
+///
+/// This is the charset-agnostic form (UTF-8 whitespace rules). The attachment
+/// gate uses [`decoded_body_is_blank_with_charset`] so its verdict stays
+/// identical to the previous full-decode path for every charset.
+fn decoded_body_is_blank(body: &[u8], cte: Option<&str>) -> bool {
+    decoded_body_is_blank_with_charset(body, cte, None)
+}
+
+/// Whether the decoded body is blank under `charset`, streaming the
+/// Content-Transfer-Encoding and returning as soon as one non-whitespace
+/// decoded byte appears.
+///
+/// The byte classification mirrors `charset_to_string(...).trim().is_empty()`
+/// without allocating a `String` or decoding the rest of the body. Unknown
+/// Content-Transfer-Encoding tokens fall back to the existing full decode so
+/// the verdict never changes.
+fn decoded_body_is_blank_with_charset(
+    body: &[u8],
+    cte: Option<&str>,
+    charset: Option<&str>,
+) -> bool {
+    let mode = WhitespaceMode::for_charset(charset);
+    let mut checker = BlankChecker::new(mode);
+    let normalized = cte.map(|value| value.trim().to_ascii_lowercase());
+    match normalized.as_deref() {
+        Some("base64") => {
+            if !stream_base64(body, &mut checker) {
+                // Invalid canonical base64: `decode_base64` falls back to the
+                // raw body bytes, so classify those instead.
+                checker = BlankChecker::new(mode);
+                stream_identity(body, &mut checker);
+            }
+        }
+        Some("quoted-printable") => stream_quoted_printable(body, &mut checker),
+        Some("7bit" | "8bit" | "binary") | None => stream_identity(body, &mut checker),
+        Some(_) => {
+            // Unknown CTE token: fall back to the existing full decode so the
+            // verdict stays identical.
+            let decoded = decode_cte(body, cte);
+            stream_identity(&decoded, &mut checker);
+        }
+    }
+    checker.finish()
+}
+
+#[derive(Clone, Copy)]
+enum WhitespaceMode {
+    Utf8,
+    Latin1,
+    Windows1252,
+}
+
+impl WhitespaceMode {
+    fn for_charset(charset: Option<&str>) -> Self {
+        match charset.map(|value| value.trim().to_ascii_lowercase()) {
+            Some(ref value) if value == "iso-8859-1" || value == "latin1" || value == "latin-1" => {
+                Self::Latin1
+            }
+            Some(ref value) if value == "windows-1252" => Self::Windows1252,
+            _ => Self::Utf8,
+        }
+    }
+}
+
+/// Streaming whitespace classifier matching the old `charset_to_string` +
+/// `str::trim()` verdict without allocating the decoded body.
+struct BlankChecker {
+    mode: WhitespaceMode,
+    non_blank: bool,
+    utf8: [u8; 3],
+    utf8_len: usize,
+    utf8_expected: usize,
+}
+
+impl BlankChecker {
+    fn new(mode: WhitespaceMode) -> Self {
+        Self {
+            mode,
+            non_blank: false,
+            utf8: [0; 3],
+            utf8_len: 0,
+            utf8_expected: 0,
+        }
+    }
+
+    /// Feed one decoded byte. Returns `false` once a non-whitespace byte (or
+    /// invalid UTF-8 sequence) is seen, so the caller can stop decoding.
+    fn feed(&mut self, byte: u8) -> bool {
+        if self.non_blank {
+            return false;
+        }
+        match self.mode {
+            WhitespaceMode::Latin1 => {
+                if matches!(byte, 0x09..=0x0D | 0x20 | 0x85 | 0xA0) {
+                    true
+                } else {
+                    self.non_blank = true;
+                    false
+                }
+            }
+            WhitespaceMode::Windows1252 => {
+                if matches!(byte, 0x09..=0x0D | 0x20 | 0xA0) {
+                    true
+                } else {
+                    self.non_blank = true;
+                    false
+                }
+            }
+            WhitespaceMode::Utf8 => self.feed_utf8(byte),
+        }
+    }
+
+    fn feed_utf8(&mut self, byte: u8) -> bool {
+        if self.utf8_len > 0 {
+            if !(0x80..=0xBF).contains(&byte) {
+                self.non_blank = true;
+                return false;
+            }
+            self.utf8[self.utf8_len] = byte;
+            self.utf8_len += 1;
+            if self.utf8_len == self.utf8_expected {
+                let whitespace = std::str::from_utf8(&self.utf8[..self.utf8_len])
+                    .ok()
+                    .and_then(|text| text.chars().next())
+                    .is_some_and(char::is_whitespace);
+                self.utf8_len = 0;
+                self.utf8_expected = 0;
+                if !whitespace {
+                    self.non_blank = true;
+                    return false;
+                }
+            }
+            return true;
+        }
+        match byte {
+            0x09..=0x0D | 0x20 => true,
+            0xC2..=0xDF => {
+                self.utf8[0] = byte;
+                self.utf8_len = 1;
+                self.utf8_expected = 2;
+                true
+            }
+            0xE0..=0xEF => {
+                self.utf8[0] = byte;
+                self.utf8_len = 1;
+                self.utf8_expected = 3;
+                true
+            }
+            _ => {
+                // ASCII non-whitespace, invalid lead byte, or a 4-byte lead
+                // byte (no Unicode whitespace needs four bytes): non-blank.
+                self.non_blank = true;
+                false
+            }
+        }
+    }
+
+    fn finish(&self) -> bool {
+        !self.non_blank && self.utf8_len == 0
+    }
+}
+
+enum Base64Scan {
+    Continue,
+    NonBlank,
+    Invalid,
+}
+
+/// Stream canonical base64 into `checker`. Returns `false` when the input is
+/// not valid canonical base64 and the caller must classify the raw body bytes.
+fn stream_base64(body: &[u8], checker: &mut BlankChecker) -> bool {
+    let mut quad = [0u8; 4];
+    let mut quad_len = 0usize;
+    let mut padding_started = false;
+    let mut ended = false;
+
+    for &byte in body {
+        let is_alphabet = byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/' | b'=');
+        if !is_alphabet {
+            continue;
+        }
+        if ended {
+            return false;
+        }
+        if byte == b'=' {
+            if !(2..4).contains(&quad_len) {
+                return false;
+            }
+            quad[quad_len] = b'=';
+            quad_len += 1;
+            padding_started = true;
+            if quad_len == 4 {
+                match decode_base64_quad(&quad, checker) {
+                    Base64Scan::Continue => {
+                        ended = true;
+                        quad_len = 0;
+                        padding_started = false;
+                    }
+                    Base64Scan::NonBlank => return true,
+                    Base64Scan::Invalid => return false,
+                }
+            }
+            continue;
+        }
+        if padding_started {
+            return false;
+        }
+        quad[quad_len] = byte;
+        quad_len += 1;
+        if quad_len == 4 {
+            match decode_base64_quad(&quad, checker) {
+                Base64Scan::Continue => quad_len = 0,
+                Base64Scan::NonBlank => return true,
+                Base64Scan::Invalid => return false,
+            }
+        }
+    }
+
+    if quad_len != 0 {
+        // Incomplete final quad (including unpadded base64), which the
+        // canonical STANDARD engine rejects.
+        return false;
+    }
+    true
+}
+
+fn decode_base64_quad(quad: &[u8; 4], checker: &mut BlankChecker) -> Base64Scan {
+    let padded = quad.iter().filter(|&&byte| byte == b'=').count();
+    let data_len = 4 - padded;
+    if data_len < 2 || padded > 2 {
+        return Base64Scan::Invalid;
+    }
+    let mut values = [0u8; 4];
+    for (index, &byte) in quad[..data_len].iter().enumerate() {
+        match base64_value(byte) {
+            Some(value) => values[index] = value,
+            None => return Base64Scan::Invalid,
+        }
+    }
+    match data_len {
+        4 => {
+            let bytes = [
+                (values[0] << 2) | (values[1] >> 4),
+                ((values[1] & 0x0F) << 4) | (values[2] >> 2),
+                ((values[2] & 0x03) << 6) | values[3],
+            ];
+            feed_bytes(&bytes, checker)
+        }
+        3 => {
+            if values[2] & 0x03 != 0 {
+                return Base64Scan::Invalid;
+            }
+            let bytes = [
+                (values[0] << 2) | (values[1] >> 4),
+                ((values[1] & 0x0F) << 4) | (values[2] >> 2),
+            ];
+            feed_bytes(&bytes, checker)
+        }
+        2 => {
+            if values[1] & 0x0F != 0 {
+                return Base64Scan::Invalid;
+            }
+            let bytes = [(values[0] << 2) | (values[1] >> 4)];
+            feed_bytes(&bytes, checker)
+        }
+        _ => Base64Scan::Invalid,
+    }
+}
+
+fn feed_bytes(bytes: &[u8], checker: &mut BlankChecker) -> Base64Scan {
+    for &byte in bytes {
+        if !checker.feed(byte) {
+            return Base64Scan::NonBlank;
+        }
+    }
+    Base64Scan::Continue
+}
+
+fn base64_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'A'..=b'Z' => Some(byte - b'A'),
+        b'a'..=b'z' => Some(byte - b'a' + 26),
+        b'0'..=b'9' => Some(byte - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    }
+}
+
+fn stream_quoted_printable(body: &[u8], checker: &mut BlankChecker) {
+    let mut i = 0;
+    while i < body.len() {
+        if body[i] == b'=' {
+            if body.get(i + 1) == Some(&b'\r') && body.get(i + 2) == Some(&b'\n') {
+                i += 3;
+                continue;
+            }
+            if body.get(i + 1) == Some(&b'\n') {
+                i += 2;
+                continue;
+            }
+            if let (Some(high), Some(low)) = (body.get(i + 1), body.get(i + 2)) {
+                if let (Some(high), Some(low)) = (hex_value(*high), hex_value(*low)) {
+                    if !checker.feed(high * 16 + low) {
+                        return;
+                    }
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if !checker.feed(body[i]) {
+            return;
+        }
+        i += 1;
+    }
+}
+
+fn stream_identity(body: &[u8], checker: &mut BlankChecker) {
+    for &byte in body {
+        if !checker.feed(byte) {
+            return;
+        }
     }
 }
 
@@ -2045,6 +2378,282 @@ mod tests {
             text.as_deref(),
             Some(expected),
             "PGP/MIME must stay verbatim even when counts match"
+        );
+        assert!(html.is_none(), "no html part exists: {html:?}");
+    }
+
+    // ------------------------------------------- streaming blank predicate
+
+    fn old_full_decode_verdict(body: &[u8], cte: Option<&str>) -> bool {
+        old_full_decode_verdict_with_charset(body, cte, None)
+    }
+
+    fn old_full_decode_verdict_with_charset(
+        body: &[u8],
+        cte: Option<&str>,
+        charset: Option<&str>,
+    ) -> bool {
+        let decoded = decode_cte(body, cte);
+        charset_to_string(&decoded, charset).trim().is_empty()
+    }
+
+    #[test]
+    fn decoded_body_is_blank_classifies_empty_and_identity_whitespace() {
+        assert!(decoded_body_is_blank(b"", None));
+        assert!(decoded_body_is_blank(b"", Some("base64")));
+        assert!(decoded_body_is_blank(b"", Some("quoted-printable")));
+        assert!(decoded_body_is_blank(b"", Some("7bit")));
+        assert!(decoded_body_is_blank(b" \t\r\n", None));
+        assert!(decoded_body_is_blank(b" \t\r\n", Some("7bit")));
+        assert!(decoded_body_is_blank(b" \t\r\n", Some("8bit")));
+        assert!(decoded_body_is_blank(b" \t\r\n", Some("binary")));
+        assert!(!decoded_body_is_blank(b"body", None));
+        assert!(!decoded_body_is_blank(b"body", Some("7bit")));
+    }
+
+    #[test]
+    fn decoded_body_is_blank_classifies_base64_spaces_and_padding() {
+        // "ICAg" is three spaces; "IA==" and "ICA=" are one and two spaces
+        // with canonical padding; the line-wrapped form exercises skipping.
+        assert!(decoded_body_is_blank(b"ICAg", Some("base64")));
+        assert!(decoded_body_is_blank(b"IA==", Some("base64")));
+        assert!(decoded_body_is_blank(b"ICA=", Some("base64")));
+        assert!(decoded_body_is_blank(b"IC\r\nAg", Some("base64")));
+        assert!(decoded_body_is_blank(b" \r\n\t", Some("base64")));
+        assert!(decoded_body_is_blank(b"!!!!", Some("base64")));
+    }
+
+    #[test]
+    fn decoded_body_is_blank_classifies_base64_zip_magic_as_non_blank() {
+        // PK\x03\x04 is the start of a zip attachment.
+        assert!(!decoded_body_is_blank(b"UEsDBAoAAAAAAA==", Some("base64")));
+        assert!(!decoded_body_is_blank(b"UEsDBA==", Some("base64")));
+        assert!(!decoded_body_is_blank(
+            b"SG9sYSBkZSBsYSBwcnVlYmE=",
+            Some("base64")
+        ));
+    }
+
+    #[test]
+    fn decoded_body_is_blank_classifies_quoted_printable() {
+        assert!(decoded_body_is_blank(b"   \r\n", Some("quoted-printable")));
+        assert!(decoded_body_is_blank(
+            b"  =\r\n  ",
+            Some("quoted-printable")
+        ));
+        assert!(decoded_body_is_blank(
+            b"=20=09=0D=0A",
+            Some("quoted-printable")
+        ));
+        assert!(!decoded_body_is_blank(
+            b"caf=C3=A9",
+            Some("quoted-printable")
+        ));
+        assert!(!decoded_body_is_blank(b"a", Some("quoted-printable")));
+    }
+
+    #[test]
+    fn decoded_body_is_blank_unknown_cte_matches_full_decode_path() {
+        for (body, cte) in [
+            (&b" \t\r\n"[..], Some("x-unknown")),
+            (&b"content"[..], Some("x-unknown")),
+            (&b"   "[..], Some("x-unknown")),
+            (&b"===="[..], Some("x-unknown")),
+            (&b""[..], Some("x-unknown")),
+        ] {
+            assert_eq!(
+                decoded_body_is_blank(body, cte),
+                old_full_decode_verdict(body, cte),
+                "unknown CTE must match full decode for {body:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_body_is_blank_padding_only_matches_old_verdict() {
+        // The empty input is the only padding-only input that decodes to
+        // nothing. "====" is invalid canonical base64, so the old full decode
+        // falls back to the raw body bytes, which are non-blank; the streaming
+        // predicate must keep that exact verdict.
+        assert!(decoded_body_is_blank(b"", Some("base64")));
+        assert_eq!(
+            decoded_body_is_blank(b"====", Some("base64")),
+            old_full_decode_verdict(b"====", Some("base64"))
+        );
+        assert!(!decoded_body_is_blank(b"====", Some("base64")));
+    }
+
+    #[test]
+    fn decoded_body_is_blank_matches_full_decode_over_fixture_corpus() {
+        let corpus: &[(&[u8], Option<&str>)] = &[
+            // Empty and identity payloads.
+            (b"", None),
+            (b"", Some("7bit")),
+            (b" ", Some("7bit")),
+            (b" \t\r\n", Some("8bit")),
+            (b" \t\r\n", Some("binary")),
+            (b"\x0B\x0C", None),
+            (b"\r\n", None),
+            (b"\rX", None),
+            (b"X\r", None),
+            (b"\x00", None),
+            (b"\x7F", None),
+            (b"\x1F", None),
+            (b"\xC2\xA0", None),
+            (b"\xC2\x85", None),
+            (b"\xE2\x80\x80", None),
+            (b"\xE3\x80\x80", None),
+            (b"\xFF", None),
+            (b"\xC2", None),
+            (b"\xE0\x80\xA0", None),
+            (b"\x85", None),
+            (b"\xA0", None),
+            (b"body", None),
+            (b"plain body", None),
+            // Base64 fixtures and edge cases.
+            (b"", Some("base64")),
+            (b"ICAg", Some("base64")),
+            (b"IA==", Some("base64")),
+            (b"ICA=", Some("base64")),
+            (b"IC\r\nAg", Some("base64")),
+            (b" \r\n\t", Some("base64")),
+            (b"!!!!", Some("base64")),
+            (b"UEsDBAoAAAAAAA==", Some("base64")),
+            (b"UEsDBA==", Some("base64")),
+            (b"SG9sYSBkZSBsYSBwcnVlYmE=", Some("base64")),
+            (b"JVBERi0=", Some("base64")),
+            (b"JVBERi0xLjQK", Some("base64")),
+            (b"AAEC", Some("base64")),
+            (b"AwQF", Some("base64")),
+            (b"iVBORw==", Some("base64")),
+            (b"AA==", Some("base64")),
+            (b"Cw==", Some("base64")),
+            (b"DA==", Some("base64")),
+            (b"Hw==", Some("base64")),
+            (b"wqA=", Some("base64")),
+            (b"4oCA", Some("base64")),
+            (b"44CA", Some("base64")),
+            (b"/w==", Some("base64")),
+            (b"!!!not base64!!!", Some("base64")),
+            (b"====", Some("base64")),
+            (b"==", Some("base64")),
+            (b"A", Some("base64")),
+            (b"AA", Some("base64")),
+            (b"AAA", Some("base64")),
+            (b"IB==", Some("base64")),
+            (b"IAA=", Some("base64")),
+            (b"AAAA", Some("base64")),
+            (b"AAAAAA==", Some("base64")),
+            (b"AAAA====", Some("base64")),
+            (b"AAA=AAAA", Some("base64")),
+            (b"IA==AAAA", Some("base64")),
+            (b"IA==\r\n", Some("base64")),
+            (b" BASE64 ", Some("base64")),
+            // Quoted-printable fixtures and edge cases.
+            (b"", Some("quoted-printable")),
+            (b"   \r\n", Some("quoted-printable")),
+            (b"  =\r\n  ", Some("quoted-printable")),
+            (b"=20=09=0D=0A", Some("quoted-printable")),
+            (b"=0B=0C", Some("quoted-printable")),
+            (b"=\r\n", Some("quoted-printable")),
+            (b"=\n", Some("quoted-printable")),
+            (b"=20", Some("quoted-printable")),
+            (b"=09", Some("quoted-printable")),
+            (b"=0D=0A", Some("quoted-printable")),
+            (b"=C2=A0", Some("quoted-printable")),
+            (b"=E2=80=80", Some("quoted-printable")),
+            (b"=00", Some("quoted-printable")),
+            (b"=FF", Some("quoted-printable")),
+            (b"=ZZ", Some("quoted-printable")),
+            (b"= ", Some("quoted-printable")),
+            (b"=", Some("quoted-printable")),
+            (b"=2", Some("quoted-printable")),
+            (b"caf=C3=A9", Some("quoted-printable")),
+            (b"line one=\r\nline two=0Aend", Some("quoted-printable")),
+            (b"<p>Hola=2C qu=C3=A9 tal</p>", Some("quoted-printable")),
+            (
+                b"nombre;valor\r\ncaf=C3=A9;1\r\nlinea dos=3D2",
+                Some("quoted-printable"),
+            ),
+            (b" Quoted-Printable ", Some("quoted-printable")),
+            // Unknown CTE tokens fall back to the full decode path.
+            (b"", Some("x-unknown")),
+            (b" \t\r\n", Some("x-unknown")),
+            (b"body", Some("x-unknown")),
+            (b"ICAg", Some("x-unknown")),
+            (b"====", Some("x-unknown")),
+            (b"", Some("")),
+            (b"body", Some("")),
+            (b" ", Some("7BIT")),
+        ];
+        for (body, cte) in corpus {
+            assert_eq!(
+                decoded_body_is_blank(body, *cte),
+                old_full_decode_verdict(body, *cte),
+                "body={body:?} cte={cte:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn decoded_body_is_blank_matches_full_decode_for_every_charset() {
+        let charsets = [
+            None,
+            Some("utf-8"),
+            Some("iso-8859-1"),
+            Some("latin1"),
+            Some("windows-1252"),
+        ];
+        let bodies: &[&[u8]] = &[
+            b"",
+            b" \t\r\n",
+            b"\x85",
+            b"\xA0",
+            b"\xC2\xA0",
+            b"\xC2\x85",
+            b"\xE2\x80\x80",
+            b"\xE3\x80\x80",
+            b"\xFF",
+            b"\x00",
+            b"\x0B",
+            b"\x0C",
+            b" \xA0 ",
+            b" \x85 ",
+            b"body",
+        ];
+        let ctes = [
+            None,
+            Some("base64"),
+            Some("quoted-printable"),
+            Some("8bit"),
+            Some("x-unknown"),
+        ];
+        for charset in charsets {
+            for body in bodies {
+                for cte in ctes {
+                    assert_eq!(
+                        decoded_body_is_blank_with_charset(body, cte, charset),
+                        old_full_decode_verdict_with_charset(body, cte, charset),
+                        "body={body:?} cte={cte:?} charset={charset:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn split_parts_single_part_whitespace_base64_attachment_keeps_verbatim() {
+        let document = b"Content-Type: application/zip; name=\"blank.zip\"\r\n\
+            Content-Disposition: attachment; filename=\"blank.zip\"\r\n\
+            Content-Transfer-Encoding: base64\r\n\
+            \r\n\
+            IA==\r\n";
+        let (text, html) = split_parts(document);
+        let expected = std::str::from_utf8(document).expect("UTF-8 wire");
+        assert_eq!(
+            text.as_deref(),
+            Some(expected),
+            "a whitespace-only base64 attachment has no content to show"
         );
         assert!(html.is_none(), "no html part exists: {html:?}");
     }
