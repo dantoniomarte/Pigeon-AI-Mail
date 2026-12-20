@@ -1152,6 +1152,30 @@ mod tests {
     use super::*;
     use crate::extraction_cooldown::{self, FailureClass, PERMANENT_COOLDOWN, TRANSIENT_COOLDOWN};
 
+    // # Id allocation
+    //
+    // Ids are unique per test: the extraction-failure memo is process-wide,
+    // keyed by (account_id, message_id), and cargo runs these tests in
+    // parallel. A test therefore touches only its own block below and never
+    // probes an id a neighbour owns — a shared id lets one test's recorded
+    // failure suppress the other's scan, or its success clear the other's
+    // window, which makes both order-dependent.
+    //
+    // | block                                          | test |
+    // |------------------------------------------------|------|
+    // | (8_000, 8_101)                                 | a_failed_lazy_extraction_leaves_the_read_with_no_attachments |
+    // | (8_000, 8_102)                                 | a_completed_lazy_extraction_is_returned_unchanged |
+    // | (8_000, 8_103)                                 | a_failed_lazy_extraction_is_not_retried_inside_its_cooldown |
+    // | (8_000, 8_104)                                 | an_elapsed_cooldown_retries_and_a_success_clears_the_memo |
+    // | (8_000, 8_105)                                 | a_transient_failure_opens_a_short_window |
+    // | (8_000, 8_106)                                 | a_permanent_failure_keeps_the_full_window |
+    // | (8_000, 8_108)                                 | a_suppressed_read_logs_one_debug_line_and_the_failure_warns_once |
+    // | (8_000, 8_201) (8_000, 8_202) (8_001, 8_201)  | the_memo_is_keyed_by_account_and_message |
+    //
+    // The keying test owns three ids because proving the key needs a probe of
+    // the next message and of the same message in the next account. A new test
+    // appends its own block instead of reusing a free-looking id.
+
     /// The failure the finding names: the scan cannot write. A read-only
     /// database, a full disk and a busy writer all reach the caller as a
     /// `StoreError::Sqlite`, so that is the shape the read has to survive.
@@ -1233,6 +1257,55 @@ mod tests {
         fn exit(&self, _span: &tracing::span::Id) {}
     }
 
+    /// Keeps every `tracing` callsite interested for the whole test process.
+    ///
+    /// `tracing` caches one interest value per callsite per process: a
+    /// callsite first touched while no subscriber is installed caches
+    /// `Interest::never()`, and a thread-local [`CapturingSubscriber`]
+    /// installed afterwards never sees that event. Under parallel tests the
+    /// capture below would then depend on which test reached the callsite
+    /// first. A global default written once — before any capture — rebuilds
+    /// that cache when it is installed and answers "always interested" for
+    /// every callsite registered later, so capture is deterministic without
+    /// changing what the read path logs.
+    struct InterestEnabler;
+
+    impl tracing::Subscriber for InterestEnabler {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn register_callsite(
+            &self,
+            _metadata: &'static tracing::Metadata<'static>,
+        ) -> tracing::subscriber::Interest {
+            tracing::subscriber::Interest::always()
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, _event: &tracing::Event<'_>) {}
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// Install [`InterestEnabler`] once per test process.
+    fn install_interest_enabler() {
+        static INSTALLED: std::sync::Once = std::sync::Once::new();
+        INSTALLED.call_once(|| {
+            tracing::subscriber::set_global_default(InterestEnabler)
+                .expect("the pigeon-api test process installs one global tracing subscriber");
+        });
+    }
+
     #[test]
     fn a_failed_lazy_extraction_leaves_the_read_with_no_attachments() {
         // The decrypted read has already opened the document when it asks for
@@ -1261,6 +1334,7 @@ mod tests {
             stored: 2,
             skipped_parts: 1,
         };
+        // The id is unique per test: the failure memo is process-wide.
         assert_eq!(
             extraction_or_default(8_000, 8_102, || Ok(completed)),
             completed
@@ -1299,7 +1373,7 @@ mod tests {
     #[test]
     fn a_transient_failure_opens_a_short_window() {
         let account_id = 8_000;
-        let message_id = 8_105;
+        let message_id = 8_105; // unique: the memo is process-wide
         let attempts = Cell::new(0);
         let failed = extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
@@ -1349,7 +1423,7 @@ mod tests {
     #[test]
     fn a_permanent_failure_keeps_the_full_window() {
         let account_id = 8_000;
-        let message_id = 8_106;
+        let message_id = 8_106; // unique: the memo is process-wide
         let attempts = Cell::new(0);
         extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
@@ -1393,8 +1467,10 @@ mod tests {
 
     #[test]
     fn the_memo_is_keyed_by_account_and_message() {
+        // Block (8_000, 8_201) plus its two probes, (8_000, 8_202) and
+        // (8_001, 8_201): unique per test, the memo is process-wide.
         let account_id = 8_000;
-        let message_id = 8_107;
+        let message_id = 8_201;
         let attempts = Cell::new(0);
         extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
@@ -1417,12 +1493,16 @@ mod tests {
         assert!(extraction_cooldown::check(account_id + 1, message_id).is_none());
         assert!(extraction_cooldown::check(account_id, message_id).is_some());
         extraction_cooldown::clear(account_id, message_id);
+        // The probes succeeded, so they stored nothing; clear them anyway so a
+        // stricter probe later cannot inherit a window from this test.
+        extraction_cooldown::clear(account_id, message_id + 1);
+        extraction_cooldown::clear(account_id + 1, message_id);
     }
 
     #[test]
     fn an_elapsed_cooldown_retries_and_a_success_clears_the_memo() {
         let account_id = 8_000;
-        let message_id = 8_104;
+        let message_id = 8_104; // unique: the memo is process-wide
         let attempts = Cell::new(0);
         let failed = extraction_or_default(account_id, message_id, || {
             attempts.set(attempts.get() + 1);
@@ -1467,8 +1547,9 @@ mod tests {
 
     #[test]
     fn a_suppressed_read_logs_one_debug_line_and_the_failure_warns_once() {
+        install_interest_enabler();
         let account_id = 8_000;
-        let message_id = 8_108;
+        let message_id = 8_108; // unique: the memo is process-wide
         let events = Arc::new(Mutex::new(Vec::new()));
         let subscriber = CapturingSubscriber {
             events: Arc::clone(&events),
