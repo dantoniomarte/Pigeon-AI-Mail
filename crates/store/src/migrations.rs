@@ -248,6 +248,16 @@ use crate::error::Result;
 /// parts by the send path, so the upgrade backfills them as scanned; inbound
 /// rows keep the default and wait for lazy extraction over their sealed
 /// document.
+///
+/// `0024` adds `smtp_rejections`: the durable record of inbound SMTP refusals
+/// (Gitea #198). A refused message has no `messages` row (and must never store
+/// a body or headers), and `events` requires a `message_id` that does not exist
+/// for a refusal, so the envelope metadata and verdict get their own table.
+/// `helo`, `mail_from` and `rcpt_to` are nullable because a refusal can happen
+/// before the corresponding command was accepted (a sequence error before
+/// HELO/MAIL, or a malformed RCPT that never parsed into an address). The
+/// retention sweep deletes by `created_at`; the operator lookup matches
+/// `lower(rcpt_to)` so case-only differences still find the row.
 pub const MIGRATIONS: &[&str] = &[
     // ---------------------------------------------------------------- 0001
     r#"
@@ -873,6 +883,39 @@ ALTER TABLE messages ADD COLUMN skipped_parts INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE messages ADD COLUMN attachments_extracted INTEGER NOT NULL DEFAULT 0;
 
 UPDATE messages SET attachments_extracted = 1 WHERE direction = 'out';
+"#,
+    // ---------------------------------------------------------------- 0024
+    r#"
+-- Durable inbound SMTP rejections (Gitea #198).
+--
+-- Rejections cannot live in `messages` (a refused message has no row, and a
+-- body must never be stored) nor in `events` (events require a message_id and
+-- cascade with the message). This table records only the envelope metadata and
+-- the refusal verdict an operator needs to answer "did a message to X arrive
+-- and get refused, and why": no body, no headers.
+--
+-- `created_at` uses the same database clock as every other table, so the
+-- retention sweep (on insert) and the read path share one time source.
+CREATE TABLE IF NOT EXISTS smtp_rejections (
+    id         INTEGER PRIMARY KEY AUTOINCREMENT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    peer_ip    TEXT NOT NULL,
+    helo       TEXT NULL,
+    mail_from  TEXT NULL,
+    rcpt_to    TEXT NULL,
+    code       INTEGER NOT NULL,
+    reason     TEXT NOT NULL,
+    policy     TEXT NOT NULL
+);
+
+-- The retention sweep deletes by age.
+CREATE INDEX IF NOT EXISTS idx_smtp_rejections_created_at
+    ON smtp_rejections (created_at);
+
+-- The operator read path matches a recipient case-insensitively on the local
+-- part; the expression index keeps that lookup from scanning the table.
+CREATE INDEX IF NOT EXISTS idx_smtp_rejections_rcpt_to
+    ON smtp_rejections (lower(rcpt_to));
 "#,
 ];
 

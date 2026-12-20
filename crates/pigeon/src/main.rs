@@ -86,7 +86,7 @@ use pigeon_smtp::{
     DeliveryConfig, InboundSmtpServer, MxResolver, OutboundSmtpClient, QueueWorker, ServerConfig,
     WorkerConfig,
 };
-use store::{SqliteStorage, Storage};
+use store::{SqliteStorage, Storage, MAX_SMTP_REJECTION_PRUNE, SMTP_REJECTION_RETENTION_DAYS};
 use tower_http::trace::TraceLayer;
 
 /// How often the trash purge worker sweeps the database (6 hours).
@@ -225,6 +225,10 @@ async fn serve(config: Config, api_config: ApiConfig) -> Result<(), Box<dyn Erro
     // One database file, two handles: `AppState` owns the `Storage` seam and the
     // API's auxiliary connection, and the SMTP engine borrows both.
     let state = pigeon_api::AppState::open(&config.db_path, master_key, api_config)?;
+    // Retention of the inbound-rejection table is partly the insert path's job;
+    // do the startup half before any listener accepts work (Gitea #198 review,
+    // R1-retention-insert-only).
+    sweep_expired_smtp_rejections(&state.store);
     let mut app = pigeon_api::router(state.clone()).layer(TraceLayer::new_for_http());
     if config.webmail {
         // Serve the built webmail bundle (web/dist) at /, behind every API
@@ -458,6 +462,33 @@ fn purge_expired_trash_once(store: &SqliteStorage) -> store::Result<(usize, usiz
         tracing::warn!(failed, "trash purge completed with per-account failures");
     }
     Ok((accounts.len(), deleted))
+}
+
+/// One bounded retention sweep of `smtp_rejections` at process start (Gitea #198
+/// review, R1-retention-insert-only).
+///
+/// The rejection writer prunes after every insert, which keeps the table bounded
+/// while refusals keep arriving — but it is only a side effect of a refusal. An
+/// instance whose refusals stop (the instance that stopped producing rows) would
+/// keep the rows it already holds past the 30-day window forever, and a writer
+/// whose sweep keeps failing while logging would let the same rows pile up. Every
+/// deployment reaches startup, so one pass here gives retention a second trigger.
+///
+/// A failure is logged and never fatal: retention is housekeeping, and a store
+/// that cannot prune must still serve mail.
+fn sweep_expired_smtp_rejections(store: &SqliteStorage) {
+    match store.prune_smtp_rejections(SMTP_REJECTION_RETENTION_DAYS, MAX_SMTP_REJECTION_PRUNE) {
+        Ok(0) => {}
+        Ok(removed) => {
+            tracing::info!(
+                removed,
+                "inbound SMTP rejections: expired rows pruned at startup"
+            )
+        }
+        Err(error) => {
+            tracing::warn!(%error, "inbound SMTP rejections: the startup sweep failed")
+        }
+    }
 }
 
 /// Resolve once the shared stop channel is set (or its sender is gone, which
@@ -1630,5 +1661,113 @@ mod tests {
         assert!(master_key_mode_is_safe(0o640, 1000, Some(1000)));
         assert!(!master_key_mode_is_safe(0o604, 1000, Some(1000)));
         assert!(master_key_mode_is_safe(0o600, 2000, Some(1000)));
+    }
+
+    // ------------------------------------------------ rejection retention
+
+    /// One refusal as the inbound server writes it: envelope metadata plus the
+    /// verdict, never a body or a header.
+    fn stored_rejection(peer_ip: &str) -> store::NewSmtpRejection {
+        store::NewSmtpRejection {
+            peer_ip: peer_ip.to_string(),
+            helo: Some("sender.example".to_string()),
+            mail_from: Some("dana@example.org".to_string()),
+            rcpt_to: Some("ghost@example.com".to_string()),
+            code: 550,
+            reason: "5.1.1 no such mailbox here".to_string(),
+            policy: "local_resolution".to_string(),
+        }
+    }
+
+    /// Move one stored rejection row `days` into the past.
+    ///
+    /// The store has no age setter — a row's age is the clock — so the test moves
+    /// the row the way a long-running instance accumulates expired rows.
+    fn age_rejection(path: &std::path::Path, id: i64, days: i64) {
+        rusqlite::Connection::open(path)
+            .expect("open db")
+            .execute(
+                "UPDATE smtp_rejections SET created_at = datetime('now', ?1) WHERE id = ?2",
+                rusqlite::params![format!("-{days} days"), id],
+            )
+            .expect("age the rejection row");
+    }
+
+    /// The stored rejections for the test recipient, newest first.
+    fn stored_rejections(store: &SqliteStorage) -> Vec<store::SmtpRejectionRow> {
+        store
+            .list_smtp_rejections("ghost@example.com", 50)
+            .expect("list rejections")
+    }
+
+    /// R1-retention-insert-only: retention cannot depend on the insert path
+    /// alone. An instance whose refusals stop arriving would otherwise keep the
+    /// rows it already holds past the 30-day window forever, because the only
+    /// sweep is the one an insert triggers. `serve` therefore sweeps once at
+    /// startup, with no insert and no protocol session involved.
+    #[test]
+    fn the_startup_sweep_prunes_expired_rejections_without_an_insert() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = SqliteStorage::open(&path).expect("open store");
+        for peer in ["203.0.113.10", "203.0.113.11", "203.0.113.12"] {
+            store
+                .record_smtp_rejection(&stored_rejection(peer))
+                .expect("record rejection");
+        }
+        // Age the oldest row past the window; the two younger rows stay inside
+        // it, so the sweep has to choose, not just empty the table.
+        age_rejection(&path, 1, store::SMTP_REJECTION_RETENTION_DAYS + 1);
+        assert_eq!(stored_rejections(&store).len(), 3);
+
+        // No insert after this point: the startup sweep is the only writer.
+        sweep_expired_smtp_rejections(&store);
+
+        let kept = stored_rejections(&store);
+        assert_eq!(kept.len(), 2, "exactly the expired row is removed");
+        assert_eq!(
+            kept.iter()
+                .map(|row| row.peer_ip.as_str())
+                .collect::<Vec<_>>(),
+            vec!["203.0.113.12", "203.0.113.11"],
+            "newest first: the expired (oldest) row is the one that went"
+        );
+
+        // Idempotent: a second start finds nothing expired and keeps the rest.
+        sweep_expired_smtp_rejections(&store);
+        assert_eq!(stored_rejections(&store).len(), 2);
+    }
+
+    /// A sweep that cannot delete is logged and never fatal: retention is
+    /// housekeeping, and an instance that cannot prune its diagnostics table must
+    /// still serve mail. Reaching the assertion is the evidence — the failure was
+    /// swallowed instead of propagating out of startup.
+    #[test]
+    fn a_failing_startup_sweep_is_not_fatal() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("pigeon.db");
+        let store = SqliteStorage::open(&path).expect("open store");
+        store
+            .record_smtp_rejection(&stored_rejection("203.0.113.20"))
+            .expect("record rejection");
+        age_rejection(&path, 1, store::SMTP_REJECTION_RETENTION_DAYS + 1);
+        // A trigger that aborts every delete stands in for a store that cannot
+        // prune (a locked file, a corrupt index): the fault the sweep must
+        // survive.
+        rusqlite::Connection::open(&path)
+            .expect("open db")
+            .execute_batch(
+                "CREATE TRIGGER refuse_the_prune BEFORE DELETE ON smtp_rejections
+                 BEGIN SELECT RAISE(ABORT, 'the prune is blocked'); END;",
+            )
+            .expect("install the failing sweep");
+
+        sweep_expired_smtp_rejections(&store);
+
+        assert_eq!(
+            stored_rejections(&store).len(),
+            1,
+            "the row the sweep could not delete is still there, and startup did not fail"
+        );
     }
 }

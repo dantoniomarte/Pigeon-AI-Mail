@@ -72,6 +72,12 @@ pub const INVITATION_PREFIX_LEN: usize = 8;
 /// comparison date SQLite computes well inside its range.
 pub const MAX_TRASH_RETENTION_DAYS: i64 = 365;
 
+/// How long inbound SMTP rejections are kept, in days (Gitea #198).
+pub const SMTP_REJECTION_RETENTION_DAYS: i64 = 30;
+
+/// Most expired SMTP rejection rows one prune pass deletes (Gitea #198).
+pub const MAX_SMTP_REJECTION_PRUNE: i64 = 1000;
+
 /// Characters a base64url alphabet uses (RFC 4648 §5, no padding).
 const B64URL_ALPHABET: &[u8; 64] =
     b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
@@ -82,6 +88,35 @@ pub type ApiKeyLookup = (i64, String, Vec<ApiKeyScope>);
 
 /// `(kind, detail, created_at)` as returned by [`Storage::list_events`].
 pub type EventEntry = (String, String, String);
+
+/// One inbound SMTP refusal to persist (Gitea #198).
+///
+/// Envelope metadata and the refusal verdict only: never a message body or
+/// headers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NewSmtpRejection {
+    pub peer_ip: String,
+    pub helo: Option<String>,
+    pub mail_from: Option<String>,
+    pub rcpt_to: Option<String>,
+    pub code: u16,
+    pub reason: String,
+    pub policy: String,
+}
+
+/// One persisted inbound SMTP refusal (Gitea #198).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SmtpRejectionRow {
+    pub id: i64,
+    pub created_at: String,
+    pub peer_ip: String,
+    pub helo: Option<String>,
+    pub mail_from: Option<String>,
+    pub rcpt_to: Option<String>,
+    pub code: u16,
+    pub reason: String,
+    pub policy: String,
+}
 
 /// Sentinel status of a listed row that no longer decodes (see
 /// [`Storage::list_messages`]). It is never written by this crate.
@@ -787,6 +822,26 @@ pub trait Storage {
 
     /// Append a delivery event.
     fn record_event(&self, message_id: i64, kind: &str, detail: &str) -> Result<()>;
+
+    /// Persist one inbound SMTP refusal (Gitea #198) and return its row id.
+    ///
+    /// Bounded by construction: rows older than
+    /// [`SMTP_REJECTION_RETENTION_DAYS`] are pruned in the same call, at most
+    /// [`MAX_SMTP_REJECTION_PRUNE`] per pass. Only envelope metadata and the
+    /// verdict are stored; message bodies and headers never reach this seam.
+    fn record_smtp_rejection(&self, rejection: &NewSmtpRejection) -> Result<i64>;
+
+    /// Rejections addressed to `recipient` (case-insensitive exact match),
+    /// newest first, up to `limit` (clamped to `1..=MAX_PAGE_LIMIT`).
+    fn list_smtp_rejections(&self, recipient: &str, limit: i64) -> Result<Vec<SmtpRejectionRow>>;
+
+    /// Delete rejection rows older than `retention_days`, at most `max_rows`,
+    /// returning how many were deleted.
+    ///
+    /// `retention_days` is clamped into `1..=365` and `max_rows` into
+    /// `1..=MAX_SMTP_REJECTION_PRUNE`, so a caller cannot turn one prune pass
+    /// into an unbounded delete.
+    fn prune_smtp_rejections(&self, retention_days: i64, max_rows: i64) -> Result<usize>;
 
     /// Events for a message, oldest first.
     fn list_events(&self, message_id: i64) -> Result<Vec<EventEntry>>;
@@ -2035,6 +2090,38 @@ fn purge_expired_org_claims(conn: &rusqlite::Connection) {
     );
 }
 
+/// The retention sweep: delete at most `?2` rejection rows older than the
+/// `?1` modifier (for example `-30 days`) and leave the rest for the next pass.
+///
+/// The row cap is served by the `created_at` index: the subquery is an ordered
+/// range scan that stops after `?2` index entries, so one pass costs the same
+/// whether the expired backlog holds a thousand rows or a million.
+///
+/// Why it is a named constant: a test asserts its query plan, and the plan is
+/// only meaningful for the statement the store actually runs.
+pub(crate) const PRUNE_SMTP_REJECTIONS_SQL: &str = "DELETE FROM smtp_rejections
+          WHERE id IN (
+              SELECT id FROM smtp_rejections
+               WHERE created_at < datetime('now', ?1)
+               ORDER BY created_at
+               LIMIT ?2
+          )";
+
+/// Delete at most `max_rows` SMTP rejection rows older than `retention_days`.
+///
+/// The cap keeps one prune pass bounded even on a table that accumulated a long
+/// backlog (a busy or abandoned instance): the next insert continues the sweep
+/// instead of locking the connection for an unbounded delete.
+fn prune_smtp_rejections_on(
+    conn: &Connection,
+    retention_days: i64,
+    max_rows: i64,
+) -> Result<usize> {
+    let modifier = format!("-{retention_days} days");
+    let removed = conn.execute(PRUNE_SMTP_REJECTIONS_SQL, params![modifier, max_rows])?;
+    Ok(removed)
+}
+
 impl Storage for SqliteStorage {
     fn create_account(&self, account: &EmailAddress) -> Result<i64> {
         let mut conn = self.lock();
@@ -2668,6 +2755,72 @@ impl Storage for SqliteStorage {
             params![message_id, kind, detail],
         )?;
         Ok(())
+    }
+
+    fn record_smtp_rejection(&self, rejection: &NewSmtpRejection) -> Result<i64> {
+        let conn = self.lock();
+        conn.execute(
+            "INSERT INTO smtp_rejections
+                (peer_ip, helo, mail_from, rcpt_to, code, reason, policy)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![
+                rejection.peer_ip,
+                rejection.helo,
+                rejection.mail_from,
+                rejection.rcpt_to,
+                i64::from(rejection.code),
+                rejection.reason,
+                rejection.policy,
+            ],
+        )?;
+        let id = conn.last_insert_rowid();
+        // The sweep runs after the row is durable, never before it: retention is
+        // housekeeping, and a transient failure to delete an expired row must not
+        // cost the refusal it was called to record (Gitea #198 review, R1-002).
+        if let Err(error) = prune_smtp_rejections_on(
+            &conn,
+            SMTP_REJECTION_RETENTION_DAYS,
+            MAX_SMTP_REJECTION_PRUNE,
+        ) {
+            tracing::warn!(%error, "could not prune expired inbound SMTP rejections");
+        }
+        Ok(id)
+    }
+
+    fn list_smtp_rejections(&self, recipient: &str, limit: i64) -> Result<Vec<SmtpRejectionRow>> {
+        let limit = limit.clamp(1, MAX_PAGE_LIMIT);
+        let conn = self.lock();
+        let mut stmt = conn.prepare(
+            "SELECT id, created_at, peer_ip, helo, mail_from, rcpt_to, code, reason, policy
+               FROM smtp_rejections
+              WHERE lower(rcpt_to) = lower(?1)
+              ORDER BY id DESC
+              LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![recipient, limit], |row| {
+                let code: i64 = row.get(6)?;
+                Ok(SmtpRejectionRow {
+                    id: row.get(0)?,
+                    created_at: row.get(1)?,
+                    peer_ip: row.get(2)?,
+                    helo: row.get(3)?,
+                    mail_from: row.get(4)?,
+                    rcpt_to: row.get(5)?,
+                    code: u16::try_from(code).unwrap_or(0),
+                    reason: row.get(7)?,
+                    policy: row.get(8)?,
+                })
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        Ok(rows)
+    }
+
+    fn prune_smtp_rejections(&self, retention_days: i64, max_rows: i64) -> Result<usize> {
+        let retention_days = retention_days.clamp(1, 365);
+        let max_rows = max_rows.clamp(1, MAX_SMTP_REJECTION_PRUNE);
+        let conn = self.lock();
+        prune_smtp_rejections_on(&conn, retention_days, max_rows)
     }
 
     fn list_events(&self, message_id: i64) -> Result<Vec<EventEntry>> {

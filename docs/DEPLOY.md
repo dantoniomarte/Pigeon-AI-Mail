@@ -479,6 +479,74 @@ events and queue rows follow), so a trash item older than the window is gone.
   Widen the window *before* it expires if the mail matters; a restore afterwards
   is a backup restore.
 
+## Diagnosing inbound SMTP rejections
+
+Container logs are lost on every deploy, so the inbound refusals that carry a
+verdict about a message are also written to the `smtp_rejections` table in
+`pigeon.db` (Gitea #198). A row answers "did a message to X arrive and get
+refused, and why". Exactly these refusals are recorded:
+
+- every `5xx` at `RCPT` — the sequence (`503`), parse (`501`) and
+  no-such-mailbox (`550 5.1.1`) refusals;
+- a `MAIL FROM` whose declared `SIZE=` exceeds the limit (`552`);
+- the `DATA` refusals of a transaction that had at least one accepted
+  recipient, **one row per recipient**: an over-long line (`500`), the size cap
+  (`552`), a recipient that disappeared between `RCPT` and `DATA` (`550`) and a
+  DMARC `p=reject` verdict (`550 5.7.1`).
+
+The `DATA` sequence refusals (`503`, no `MAIL` or no `RCPT` yet), the
+`HELO`/`EHLO` and unknown-verb `5xx`, the per-connection `421` close, `452 too
+many recipients` and the transient `451`/`452` deferrals are **not** rows: they
+are logged, and a deferral is simply retried by the sender. The row is written
+right after the reply, never before it (a slow database must not delay the SMTP
+answer), so it can be lost if the process dies in that window, and a refusal
+flood that overflows the writer queue drops rows with a warning in the log.
+
+| Column | Meaning |
+|---|---|
+| `created_at` | When the refusal happened (SQLite UTC clock). |
+| `peer_ip` | Connecting MTA address (no port). |
+| `helo` | Sanitized HELO/EHLO name, when the session had one. |
+| `mail_from` | Envelope sender (`<>` for a null reverse-path): the accepted `MAIL FROM`, or the sender of one refused for a declared oversize. |
+| `rcpt_to` | Envelope recipient, or the sanitized `RCPT` argument for a malformed command. |
+| `code` | Numeric SMTP reply code (`550`, `552`, `503`, `501`, `500`). |
+| `reason` | Reply text, including the enhanced status code (for example `5.1.1 no such mailbox here`). |
+| `policy` | Which rule fired: `local_resolution`, `dmarc_reject`, `size_cap`, `sequence` or `parse`. |
+
+No message body or headers are stored. The table is bounded: rows older than
+30 days are pruned after every insert **and once at every process start** (at
+most 1000 expired rows per pass, and a pass stops after those 1000 index entries
+whatever the backlog size, so it never holds the write lock for an unbounded
+delete). The startup pass covers the instance whose refusals stop arriving — the
+rows it already holds would otherwise outlive the window forever. Both triggers
+log a failure and never fail the caller: a prune that cannot run never costs the
+row that triggered it, and never stops the server from starting.
+
+There is no instance-wide admin HTTP endpoint yet — API keys are scoped to one
+account, not to the deployment — so the operator read path is the
+`Storage::list_smtp_rejections(recipient, limit)` store method or a read-only
+SQLite query against the database:
+
+```sh
+# Did mail to this recipient arrive and get refused? (case-insensitive)
+sqlite3 /var/lib/pigeon/pigeon.db \
+  "SELECT created_at, peer_ip, helo, mail_from, rcpt_to, code, reason, policy
+     FROM smtp_rejections
+    WHERE lower(rcpt_to) = lower('ghost@example.com')
+    ORDER BY id DESC LIMIT 50;"
+
+# Most recent refusals across all recipients
+sqlite3 /var/lib/pigeon/pigeon.db \
+  "SELECT created_at, peer_ip, rcpt_to, code, reason, policy
+     FROM smtp_rejections ORDER BY id DESC LIMIT 50;"
+```
+
+If `PIGEON_DB_PATH` overrides the default, use that path instead of
+`/var/lib/pigeon/pigeon.db`. For a Docker deployment the database lives in the
+`pigeon-data` volume mounted at `/var/lib/pigeon`; point `sqlite3` at the host
+path or copy the database out of the volume first. Never edit the live database
+directly — run read-only queries, and use the API for changes.
+
 ## Sender aliases and catch-all routing
 
 Both are **data, not configuration**: no environment variable, no restart. Create

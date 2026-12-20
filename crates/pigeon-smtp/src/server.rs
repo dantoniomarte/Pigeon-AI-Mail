@@ -78,12 +78,41 @@
 //! on one connection. The counter belongs to the connection, not the
 //! transaction: `RSET` and `EHLO` do not reset it.
 //!
-//! Because a refused recipient is never recorded, `DATA` after a transaction
-//! whose every recipient was refused is a plain `503`: the 35 MiB body is never
-//! uploaded for a message that cannot be stored.
+//! Because a refused recipient is never recorded in the envelope, `DATA` after a
+//! transaction whose every recipient was refused is a plain `503`: the 35 MiB
+//! body is never uploaded for a message that cannot be stored.
+//!
+//! # Rejection diagnostics (Gitea #198)
+//!
+//! The refusals that carry a verdict about a message are persisted to
+//! `store`'s `smtp_rejections` table through [`RejectionSink`]: peer, HELO,
+//! MAIL FROM, RCPT TO, reply code/reason and the policy that fired. Exactly
+//! these are recorded:
+//!
+//! * every `5xx` at `RCPT` — the `sequence` (`503`), `parse` (`501`) and
+//!   `local_resolution` (`550`) refusals;
+//! * a `MAIL FROM:` whose declared `SIZE=` exceeds the limit (`552`,
+//!   `size_cap`);
+//! * a `DATA` refusal for an envelope that had at least one accepted
+//!   recipient, one row per recipient — an over-long line (`500`, `parse`), the
+//!   size cap (`552`, `size_cap`), a local recipient that vanished between
+//!   `RCPT` and `DATA` (`550`, `local_resolution`) and a DMARC `p=reject`
+//!   verdict (`550`, `dmarc_reject`).
+//!
+//! Not recorded, because they are not a verdict about a message: the
+//! `DATA`-phase sequence refusals (`503`, no `MAIL` or no `RCPT` yet), the
+//! `HELO`/`EHLO` and verb-level `5xx`, the per-connection `421` close, `452 too
+//! many recipients`, and the transient `451`/`452` answers that only defer the
+//! mail.
+//!
+//! The write is best-effort and never on the protocol path: rows are queued
+//! (bounded, a full queue drops the row with a warning) and one background
+//! worker persists them on the blocking pool, so a storage error is logged and
+//! the original SMTP reply still goes out (availability first).
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::sync::OnceLock;
 use std::time::Duration;
 
 use base64::Engine as _;
@@ -94,9 +123,10 @@ use pigeon_core::EmailAddress;
 use pigeon_core::MessageFolder;
 use pigeon_crypto::MasterKey;
 use rustls_pemfile;
-use store::{CatchallAssignmentRow, CatchallRuleRow, SqliteStorage, Storage};
+use store::{CatchallAssignmentRow, CatchallRuleRow, NewSmtpRejection, SqliteStorage, Storage};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
+use tokio::sync::mpsc;
 
 /// The transport of one SMTP connection: plaintext TCP or the TLS stream
 /// after a STARTTLS handshake (issue #118). Both halves of the loop share
@@ -324,6 +354,12 @@ pub(crate) struct Session {
     /// True after a successful STARTTLS handshake: a second STARTTLS is
     /// rejected (RFC 3207 §4) and EHLO stops advertising the capability.
     tls_active: bool,
+    /// Refusals produced by this session, drained by the connection loop after
+    /// each command and handed to the background rejection writer (Gitea #198).
+    /// The state machine stays free of I/O: it records what happened, and the
+    /// loop enqueues the rows without waiting for the store, which writes them
+    /// off the protocol path.
+    rejections: Vec<NewSmtpRejection>,
 }
 
 impl Session {
@@ -338,6 +374,7 @@ impl Session {
             refused_recipients: 0,
             commands: 0,
             tls_active: false,
+            rejections: Vec::new(),
         }
     }
 
@@ -449,21 +486,26 @@ impl Session {
             Ok(parsed) => parsed,
             Err(text) => return Action::Reply(Reply::new(501, text)),
         };
+        let reverse_path = match parsed.sender {
+            Some(sender) => ReversePath::Mailbox(sender),
+            None => ReversePath::Null,
+        };
         if let Some(size) = parsed.size {
             if size > self.config.max_message_size as u64 {
-                return Action::Reply(Reply::new(
+                let reply = Reply::new(
                     552,
                     format!(
                         "5.3.4 message size {size} exceeds the {}-byte limit",
                         self.config.max_message_size
                     ),
-                ));
+                );
+                // The same spelling the `RCPT`/`DATA` rows use, so a null
+                // reverse-path is written as one thing only (Gitea #198 review).
+                self.push_rejection(&reply, Some(reverse_path.label()), None, "size_cap");
+                return Action::Reply(reply);
             }
         }
-        self.mail_from = Some(match parsed.sender {
-            Some(sender) => ReversePath::Mailbox(sender),
-            None => ReversePath::Null,
-        });
+        self.mail_from = Some(reverse_path);
         Action::Reply(Reply::new(250, "2.1.0 Ok"))
     }
 
@@ -475,11 +517,21 @@ impl Session {
             return Action::Close(Reply::new(421, "4.7.0 too many refused recipients"));
         }
         if self.mail_from.is_none() {
-            return Action::Reply(self.refuse_rcpt(Reply::new(503, "5.5.1 need MAIL before RCPT")));
+            return Action::Reply(self.refuse_rcpt(
+                Reply::new(503, "5.5.1 need MAIL before RCPT"),
+                rcpt_to_label(argument),
+                "sequence",
+            ));
         }
         let recipient = match parse_rcpt_to(argument) {
             Ok(recipient) => recipient,
-            Err(text) => return Action::Reply(self.refuse_rcpt(Reply::new(501, text))),
+            Err(text) => {
+                return Action::Reply(self.refuse_rcpt(
+                    Reply::new(501, text),
+                    rcpt_to_label(argument),
+                    "parse",
+                ))
+            }
         };
         if self.recipients.len() >= self.config.max_recipients {
             return Action::Reply(Reply::new(
@@ -507,16 +559,45 @@ impl Session {
         Reply::new(250, "2.1.5 Ok")
     }
 
-    /// Count one refused `RCPT TO` and answer it (issue #139).
+    /// Count one refused `RCPT TO`, queue its durable record and answer it
+    /// (issues #139 and #198).
     ///
     /// Every 5xx the `RCPT` phase produces passes through here — the sequence
     /// (`503`), parse (`501`) and local-resolution (`550`) refusals — and the
     /// connection closes on the next `RCPT` once
     /// [`MAX_REFUSED_RECIPIENTS`] are counted. Building the refusal and its
-    /// accounting in one place is what keeps them from drifting apart.
-    fn refuse_rcpt(&mut self, reply: Reply) -> Reply {
+    /// accounting in one place is what keeps them from drifting apart; the
+    /// connection loop drains [`Session::take_rejections`] and enqueues each row
+    /// for the background writer without ever changing the reply.
+    fn refuse_rcpt(&mut self, reply: Reply, rcpt_to: Option<String>, policy: &str) -> Reply {
         self.refused_recipients += 1;
+        let mail_from = self.mail_from.as_ref().map(ReversePath::label);
+        self.push_rejection(&reply, mail_from, rcpt_to, policy);
         reply
+    }
+
+    /// Queue one refusal for the connection loop to persist (Gitea #198).
+    fn push_rejection(
+        &mut self,
+        reply: &Reply,
+        mail_from: Option<String>,
+        rcpt_to: Option<String>,
+        policy: &str,
+    ) {
+        self.rejections.push(NewSmtpRejection {
+            peer_ip: self.peer.ip().to_string(),
+            helo: self.helo.clone(),
+            mail_from,
+            rcpt_to,
+            code: reply.code,
+            reason: reply.text(),
+            policy: policy.to_string(),
+        });
+    }
+
+    /// Hand the queued refusals to the connection loop, which owns the store.
+    fn take_rejections(&mut self) -> Vec<NewSmtpRejection> {
+        std::mem::take(&mut self.rejections)
     }
 
     fn data(&mut self) -> Action {
@@ -573,6 +654,15 @@ impl ReversePath {
         match self {
             ReversePath::Null => None,
             ReversePath::Mailbox(address) => Some(address),
+        }
+    }
+
+    /// How the reverse-path is stored in a rejection row: the address, or the
+    /// RFC 5321 `<>` spelling for a bounce/DSN.
+    fn label(&self) -> String {
+        match self {
+            ReversePath::Null => "<>".to_string(),
+            ReversePath::Mailbox(address) => address.to_string(),
         }
     }
 }
@@ -639,6 +729,26 @@ pub(crate) fn parse_mail_from(argument: &str) -> std::result::Result<MailFromArg
     Ok(MailFromArgs { sender, size })
 }
 
+/// What to store as `rcpt_to` for a refused `RCPT`: the parsed address when it
+/// parses, otherwise the sanitized raw argument (bounded, no control bytes) so
+/// a malformed command is still diagnosable (Gitea #198).
+fn rcpt_to_label(argument: &str) -> Option<String> {
+    if let Ok(address) = parse_rcpt_to(argument) {
+        return Some(address.to_string());
+    }
+    let cleaned: String = argument
+        .chars()
+        .filter(|character| !character.is_control())
+        .take(320)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Parse the argument of `RCPT TO:` (`TO:<addr>`), ignoring `NOTIFY`/`ORCPT`.
 pub(crate) fn parse_rcpt_to(argument: &str) -> std::result::Result<EmailAddress, String> {
     let rest = strip_keyword(argument, "TO").ok_or_else(|| "5.5.4 expected TO:".to_string())?;
@@ -702,6 +812,132 @@ impl std::fmt::Debug for StoreCatchall {
     }
 }
 
+/// Where inbound SMTP refusals are persisted (Gitea #198).
+///
+/// The seam exists for the same reason [`CatchallSource`] does: the protocol
+/// loop never reaches into a table itself, and a test can make the write fail
+/// deterministically. The production implementation is [`StoreRejections`].
+pub trait RejectionSink: Send + Sync + std::fmt::Debug {
+    /// Persist one refusal. The caller logs an error and never changes the
+    /// SMTP reply: availability first.
+    fn record(&self, rejection: &NewSmtpRejection) -> Result<()>;
+}
+
+/// The production [`RejectionSink`]: `store`'s `smtp_rejections` table.
+pub struct StoreRejections {
+    store: Arc<SqliteStorage>,
+}
+
+impl StoreRejections {
+    /// Build a sink over the shared store.
+    pub fn new(store: Arc<SqliteStorage>) -> Self {
+        Self { store }
+    }
+}
+
+impl RejectionSink for StoreRejections {
+    fn record(&self, rejection: &NewSmtpRejection) -> Result<()> {
+        self.store
+            .record_smtp_rejection(rejection)
+            .map(|_| ())
+            .map_err(SmtpError::from)
+    }
+}
+
+impl std::fmt::Debug for StoreRejections {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("StoreRejections").finish_non_exhaustive()
+    }
+}
+
+/// How many refusals may wait for the rejection writer before new ones are
+/// dropped (Gitea #198 review).
+///
+/// A refusal is small (envelope metadata plus the verdict), so the queue costs
+/// a few hundred kilobytes when it is full — and a full queue is a diagnostics
+/// outage, not a mail outage: dropping a row never changes a reply.
+pub const REJECTION_QUEUE_CAPACITY: usize = 1024;
+
+/// The hand-off between the protocol path and the rejection writer (Gitea #198).
+///
+/// The reply never waits for SQLite: a refusal is enqueued and one background
+/// worker performs the blocking write, in protocol order. That matters because
+/// the store is a single `rusqlite` connection behind one mutex: writing inline
+/// meant every `RCPT`/`DATA` refusal serialized a prune plus an insert against
+/// a mutex the delivery path also holds, so a refusal flood could delay replies
+/// behind disk I/O.
+///
+/// The queue is bounded ([`REJECTION_QUEUE_CAPACITY`]): when it is full the row
+/// is dropped with a warning rather than growing memory without limit. A failed
+/// write is logged by the worker and never reaches the protocol path, so the
+/// refusal a client sees is always the one the state machine decided.
+struct RejectionWriter {
+    sink: Arc<dyn RejectionSink>,
+    /// Started on first use, not in [`InboundSmtpServer::new`]: the server is
+    /// built outside a runtime in places, and the worker needs one.
+    sender: OnceLock<mpsc::Sender<NewSmtpRejection>>,
+}
+
+impl RejectionWriter {
+    fn new(sink: Arc<dyn RejectionSink>) -> Self {
+        Self {
+            sink,
+            sender: OnceLock::new(),
+        }
+    }
+
+    /// Queue one refusal and return immediately.
+    fn enqueue(&self, rejection: NewSmtpRejection) {
+        let sender = self.sender.get_or_init(|| self.start());
+        queue_or_drop(sender, rejection);
+    }
+
+    /// Spawn the single writer task and return the queue's sending half.
+    fn start(&self) -> mpsc::Sender<NewSmtpRejection> {
+        let (sender, mut receiver) = mpsc::channel::<NewSmtpRejection>(REJECTION_QUEUE_CAPACITY);
+        let sink = Arc::clone(&self.sink);
+        tokio::spawn(async move {
+            // One row at a time, in the order the protocol produced them: the
+            // store serializes its writes anyway, and the queue is what keeps
+            // the protocol path out of that line.
+            while let Some(rejection) = receiver.recv().await {
+                let sink = Arc::clone(&sink);
+                match tokio::task::spawn_blocking(move || sink.record(&rejection)).await {
+                    Ok(Ok(())) => {}
+                    Ok(Err(error)) => {
+                        tracing::warn!(%error, "could not persist inbound SMTP rejection")
+                    }
+                    Err(error) => {
+                        tracing::warn!(%error, "inbound SMTP rejection task failed")
+                    }
+                }
+            }
+        });
+        sender
+    }
+}
+
+/// Hand one refusal to the writer, degrading the two failure modes to a log line.
+///
+/// Split from [`RejectionWriter::enqueue`] so both degradation branches — a full
+/// queue and a writer that is gone — are reachable from a test without a live
+/// protocol session (Gitea #198 review, R3-002). Neither branch may ever change
+/// the reply the client already received, so neither returns anything: the row is
+/// diagnostics, and a dropped row is a line in the log.
+fn queue_or_drop(sender: &mpsc::Sender<NewSmtpRejection>, rejection: NewSmtpRejection) {
+    match sender.try_send(rejection) {
+        Ok(()) => {}
+        Err(mpsc::error::TrySendError::Full(_)) => tracing::warn!(
+            capacity = REJECTION_QUEUE_CAPACITY,
+            "inbound SMTP rejection queue is full; dropping the row"
+        ),
+        Err(mpsc::error::TrySendError::Closed(_)) => tracing::warn!(
+            state = "stopped",
+            "inbound SMTP rejection writer is gone; dropping the row"
+        ),
+    }
+}
+
 /// Inbound server: owns the listener and the storage handles.
 pub struct InboundSmtpServer {
     store: Arc<SqliteStorage>,
@@ -712,6 +948,8 @@ pub struct InboundSmtpServer {
     /// Where `email.received` events go (webhooks). [`NoWebhooks`] until a caller
     /// opts in, so the default constructor stays unchanged for every test.
     webhooks: Arc<dyn WebhookEmitter>,
+    /// Where inbound SMTP refusals are persisted (Gitea #198).
+    rejections: Arc<RejectionWriter>,
 }
 
 impl InboundSmtpServer {
@@ -727,6 +965,7 @@ impl InboundSmtpServer {
         config: ServerConfig,
     ) -> Self {
         let catchall: Arc<dyn CatchallSource> = Arc::new(StoreCatchall::new(Arc::clone(&store)));
+        let rejections: Arc<dyn RejectionSink> = Arc::new(StoreRejections::new(Arc::clone(&store)));
         Self {
             store,
             db,
@@ -734,6 +973,7 @@ impl InboundSmtpServer {
             config: Arc::new(config),
             catchall,
             webhooks: Arc::new(NoWebhooks),
+            rejections: Arc::new(RejectionWriter::new(rejections)),
         }
     }
 
@@ -750,6 +990,12 @@ impl InboundSmtpServer {
     /// Replace the catch-all source (tests, or a deployment with another store).
     pub fn with_catchall(mut self, catchall: Arc<dyn CatchallSource>) -> Self {
         self.catchall = catchall;
+        self
+    }
+
+    /// Replace the rejection sink (tests, or a deployment with another store).
+    pub fn with_rejections(mut self, rejections: Arc<dyn RejectionSink>) -> Self {
+        self.rejections = Arc::new(RejectionWriter::new(rejections));
         self
     }
 
@@ -843,11 +1089,13 @@ impl InboundSmtpServer {
 
             match session.handle_line(&line) {
                 Action::Reply(reply) => {
+                    self.flush_session_rejections(&mut session);
                     if !write(&mut write_half, &reply).await {
                         break;
                     }
                 }
                 Action::Close(reply) => {
+                    self.flush_session_rejections(&mut session);
                     write(&mut write_half, &reply).await;
                     break;
                 }
@@ -895,6 +1143,7 @@ impl InboundSmtpServer {
                 }
                 Action::ResolveRcpt(recipient) => {
                     let reply = self.resolve_recipient(recipient, &mut session).await;
+                    self.flush_session_rejections(&mut session);
                     if !write(&mut write_half, &reply).await {
                         break;
                     }
@@ -915,15 +1164,19 @@ impl InboundSmtpServer {
                     match read_data(&mut reader, &self.config, timeout).await {
                         Ok(DataEvent::Complete(data)) => {
                             let reply = if data.line_too_long {
-                                Reply::new(500, "5.5.2 line too long")
+                                let reply = Reply::new(500, "5.5.2 line too long");
+                                self.record_data_rejection(&envelope, &reply, "parse");
+                                reply
                             } else if data.oversized {
-                                Reply::new(
+                                let reply = Reply::new(
                                     552,
                                     format!(
                                         "5.3.4 message exceeds the {}-byte limit",
                                         self.config.max_message_size
                                     ),
-                                )
+                                );
+                                self.record_data_rejection(&envelope, &reply, "size_cap");
+                                reply
                             } else {
                                 let raw = data.bytes;
                                 self.ingest(envelope, raw).await
@@ -998,7 +1251,39 @@ impl InboundSmtpServer {
                 recipient = %recipient,
                 "inbound recipient has no local account; refused at RCPT"
             );
-            session.refuse_rcpt(Reply::new(550, "5.1.1 no such mailbox here"))
+            session.refuse_rcpt(
+                Reply::new(550, "5.1.1 no such mailbox here"),
+                Some(recipient.to_string()),
+                "local_resolution",
+            )
+        }
+    }
+
+    /// Hand every refusal the session queued to the background writer
+    /// (Gitea #198).
+    ///
+    /// Deliberately not `async`: queueing must never let the store delay the
+    /// reply it belongs to (see [`RejectionWriter`]).
+    fn flush_session_rejections(&self, session: &mut Session) {
+        for rejection in session.take_rejections() {
+            self.rejections.enqueue(rejection);
+        }
+    }
+
+    /// Queue a DATA-level refusal for every accepted recipient of the
+    /// transaction (size cap, overlong line), one row per recipient so a
+    /// per-recipient lookup still finds a multi-recipient refusal.
+    fn record_data_rejection(&self, envelope: &Envelope, reply: &Reply, policy: &str) {
+        for recipient in &envelope.recipients {
+            self.rejections.enqueue(NewSmtpRejection {
+                peer_ip: envelope.peer.ip().to_string(),
+                helo: Some(envelope.helo.clone()),
+                mail_from: Some(envelope.mail_from.label()),
+                rcpt_to: Some(recipient.to_string()),
+                code: reply.code,
+                reason: reply.text(),
+                policy: policy.to_string(),
+            });
         }
     }
 
@@ -1011,6 +1296,7 @@ impl InboundSmtpServer {
         let auth_enforce = self.config.auth_enforce;
         let catchall = Arc::clone(&self.catchall);
         let webhooks = Arc::clone(&self.webhooks);
+        let rejections = Arc::clone(&self.rejections);
 
         let outcome = tokio::task::spawn_blocking(move || {
             let context = IngestContext {
@@ -1018,6 +1304,7 @@ impl InboundSmtpServer {
                 auth_enforce,
                 catchall: catchall.as_ref(),
                 webhooks: webhooks.as_ref(),
+                rejections: rejections.as_ref(),
             };
             ingest_message(&store, &db, &master_key, &context, &envelope, raw)
         })
@@ -1048,6 +1335,8 @@ struct IngestContext<'a> {
     catchall: &'a dyn CatchallSource,
     /// Where the stored copies announce themselves (webhooks).
     webhooks: &'a dyn WebhookEmitter,
+    /// Where inbound refusals are handed to the writer (Gitea #198).
+    rejections: &'a RejectionWriter,
 }
 
 fn ingest_message(
@@ -1128,7 +1417,20 @@ fn ingest_message(
         }
     }
     if copies.is_empty() && discarded == 0 {
-        return Ok(Reply::new(550, "5.1.1 no such mailbox here"));
+        let reply = Reply::new(550, "5.1.1 no such mailbox here");
+        let reason = reply.text();
+        for recipient in &envelope.recipients {
+            context.rejections.enqueue(NewSmtpRejection {
+                peer_ip: envelope.peer.ip().to_string(),
+                helo: Some(envelope.helo.clone()),
+                mail_from: Some(envelope.mail_from.label()),
+                rcpt_to: Some(recipient.to_string()),
+                code: reply.code,
+                reason: reason.clone(),
+                policy: "local_resolution".to_string(),
+            });
+        }
+        return Ok(reply);
     }
 
     let from = parsed
@@ -1212,10 +1514,25 @@ fn ingest_message(
             policy = "reject",
             "inbound message refused: DMARC policy enforcement (PIGEON_DMARC_ENFORCE)"
         );
-        return Ok(Reply::new(
+        let reply = Reply::new(
             550,
             "5.7.1 message rejected by DMARC policy of the From domain",
-        ));
+        );
+        let reason = reply.text();
+        // One row per recipient: the operator question is per address, so a
+        // multi-recipient DMARC refusal must be findable for each of them.
+        for recipient in &envelope.recipients {
+            context.rejections.enqueue(NewSmtpRejection {
+                peer_ip: envelope.peer.ip().to_string(),
+                helo: Some(envelope.helo.clone()),
+                mail_from: Some(envelope.mail_from.label()),
+                rcpt_to: Some(recipient.to_string()),
+                code: reply.code,
+                reason: reason.clone(),
+                policy: "dmarc_reject".to_string(),
+            });
+        }
+        return Ok(reply);
     }
 
     let stored_ids = crate::local::store_local_copies(
@@ -2209,5 +2526,769 @@ mod tests {
             decode_rfc2047(parsed.header("Subject").unwrap_or_default()),
             "Product pulse \u{2014} February"
         );
+    }
+
+    // ------------------------------------------------ inbound rejection rows
+
+    struct TestEnv {
+        _dir: tempfile::TempDir,
+        /// Database file, so a test can also read a row `Storage` cannot look up
+        /// (a MAIL-phase refusal has no recipient to search by).
+        path: std::path::PathBuf,
+        store: Arc<SqliteStorage>,
+        db: Arc<ApiDb>,
+        master_key: Arc<MasterKey>,
+    }
+
+    impl TestEnv {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let path = dir.path().join("pigeon.db");
+            let store = Arc::new(SqliteStorage::open(&path).expect("store opens"));
+            let db = Arc::new(ApiDb::open(&path).expect("api db opens"));
+            let master_key = Arc::new(MasterKey::parse(&[7u8; 32]).expect("master key"));
+            Self {
+                _dir: dir,
+                path,
+                store,
+                db,
+                master_key,
+            }
+        }
+
+        fn account(&self, email: &str) -> i64 {
+            self.store
+                .create_account(&EmailAddress::parse(email).expect("address"))
+                .expect("account")
+        }
+    }
+
+    async fn start_test_server(
+        env: &TestEnv,
+        config: ServerConfig,
+        rejections: Option<Arc<dyn RejectionSink>>,
+    ) -> (SocketAddr, tokio::sync::oneshot::Sender<()>) {
+        let mut server = InboundSmtpServer::new(
+            Arc::clone(&env.store),
+            Arc::clone(&env.db),
+            Arc::clone(&env.master_key),
+            config,
+        );
+        if let Some(rejections) = rejections {
+            server = server.with_rejections(rejections);
+        }
+        let server = Arc::new(server);
+        let (listener, address) = server.bind("127.0.0.1:0").await.expect("binds");
+        let (stop, stopped) = tokio::sync::oneshot::channel();
+        tokio::spawn(async move {
+            server
+                .serve_with_shutdown(listener, async {
+                    let _ = stopped.await;
+                })
+                .await;
+        });
+        (address, stop)
+    }
+
+    /// The stored rejection rows, oldest first, read from the database file.
+    ///
+    /// `Storage::list_smtp_rejections` looks rows up by recipient, and a
+    /// MAIL-phase refusal has none (`rcpt_to` is NULL), so the emission tests
+    /// read the table itself.
+    fn rejection_rows(conn: &rusqlite::Connection) -> Vec<store::SmtpRejectionRow> {
+        let mut stmt = conn
+            .prepare(
+                "SELECT id, created_at, peer_ip, helo, mail_from, rcpt_to, code, reason, policy
+                   FROM smtp_rejections ORDER BY id",
+            )
+            .expect("prepare rejection rows");
+        stmt.query_map([], |row| {
+            let code: i64 = row.get(6)?;
+            Ok(store::SmtpRejectionRow {
+                id: row.get(0)?,
+                created_at: row.get(1)?,
+                peer_ip: row.get(2)?,
+                helo: row.get(3)?,
+                mail_from: row.get(4)?,
+                rcpt_to: row.get(5)?,
+                code: u16::try_from(code).unwrap_or(0),
+                reason: row.get(7)?,
+                policy: row.get(8)?,
+            })
+        })
+        .expect("query rejection rows")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read rejection rows")
+    }
+
+    /// Wait (bounded) for the background rejection writer, then return the rows.
+    ///
+    /// A refusal is answered before its row is written (the protocol path never
+    /// waits for the store), so an emission test waits for the writer instead of
+    /// assuming the row is already there.
+    async fn persisted_rejections(
+        path: &std::path::Path,
+        expected: usize,
+    ) -> Vec<store::SmtpRejectionRow> {
+        let conn = rusqlite::Connection::open(path).expect("open db");
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        loop {
+            let rows = rejection_rows(&conn);
+            if rows.len() >= expected || std::time::Instant::now() >= deadline {
+                return rows;
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    struct TestClient {
+        stream: tokio::net::TcpStream,
+        buffer: Vec<u8>,
+    }
+
+    impl TestClient {
+        async fn connect(address: SocketAddr) -> Self {
+            let stream = tokio::net::TcpStream::connect(address)
+                .await
+                .expect("connect");
+            Self {
+                stream,
+                buffer: Vec::new(),
+            }
+        }
+
+        async fn read_line(&mut self) -> String {
+            use tokio::io::AsyncReadExt;
+            loop {
+                if let Some(position) = self.buffer.iter().position(|byte| *byte == b'\n') {
+                    let line = String::from_utf8_lossy(&self.buffer[..position]).into_owned();
+                    self.buffer.drain(..=position);
+                    return line.trim_end_matches('\r').to_string();
+                }
+                let mut chunk = [0u8; 1024];
+                let read = self.stream.read(&mut chunk).await.expect("read");
+                assert_ne!(read, 0, "peer closed the connection unexpectedly");
+                self.buffer.extend_from_slice(&chunk[..read]);
+            }
+        }
+
+        async fn read_reply(&mut self) -> (u16, String) {
+            let mut lines = Vec::new();
+            loop {
+                let line = self.read_line().await;
+                let code: u16 = line
+                    .get(..3)
+                    .and_then(|prefix| prefix.parse().ok())
+                    .unwrap_or_else(|| panic!("reply line without a code: {line:?}"));
+                let last = line.len() == 3 || line.as_bytes().get(3) == Some(&b' ');
+                lines.push(line.get(4..).unwrap_or_default().to_string());
+                if last {
+                    return (code, lines.join(" | "));
+                }
+            }
+        }
+
+        async fn send(&mut self, line: &str) -> (u16, String) {
+            use tokio::io::AsyncWriteExt;
+            self.stream
+                .write_all(format!("{line}\r\n").as_bytes())
+                .await
+                .expect("write");
+            self.stream.flush().await.expect("flush");
+            self.read_reply().await
+        }
+
+        async fn send_raw(&mut self, bytes: &[u8]) {
+            use tokio::io::AsyncWriteExt;
+            self.stream.write_all(bytes).await.expect("write");
+            self.stream.flush().await.expect("flush");
+        }
+    }
+
+    #[tokio::test]
+    async fn refused_rcpt_persists_one_rejection_row_with_envelope_and_policy() {
+        let env = TestEnv::new();
+        env.account("carol@example.com");
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        let (code, text) = client.send("RCPT TO:<ghost@example.com>").await;
+        assert_eq!(code, 550, "{text}");
+        assert!(text.contains("5.1.1"), "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "one refused RCPT writes exactly one row");
+        let row = &rows[0];
+        assert_eq!(row.peer_ip, "127.0.0.1");
+        assert_eq!(row.helo.as_deref(), Some("sender.example"));
+        assert_eq!(row.mail_from.as_deref(), Some("dana@example.org"));
+        assert_eq!(row.rcpt_to.as_deref(), Some("ghost@example.com"));
+        assert_eq!(row.code, 550);
+        assert_eq!(row.reason, "5.1.1 no such mailbox here");
+        assert_eq!(row.policy, "local_resolution");
+        assert!(!row.created_at.is_empty());
+
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn dmarc_reject_persists_one_rejection_row_with_the_dmarc_policy() {
+        let env = TestEnv::new();
+        env.account("carol@example.com");
+        let (address, stop) =
+            start_test_server(&env, ServerConfig::default().with_auth_enforce(true), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<probe@example.com>").await.0, 250);
+        assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+        assert_eq!(client.send("DATA").await.0, 354);
+        client
+            .send_raw(
+                b"From: probe@example.com\r\nTo: carol@example.com\r\nSubject: dmarc rejection\r\n\r\nbody\r\n.\r\n",
+            )
+            .await;
+        let (code, text) = client.read_reply().await;
+        assert_eq!(code, 550, "{text}");
+        assert!(text.contains("5.7.1"), "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "one DMARC refusal writes exactly one row");
+        let row = &rows[0];
+        assert_eq!(row.peer_ip, "127.0.0.1");
+        assert_eq!(row.helo.as_deref(), Some("sender.example"));
+        assert_eq!(row.mail_from.as_deref(), Some("probe@example.com"));
+        assert_eq!(row.rcpt_to.as_deref(), Some("carol@example.com"));
+        assert_eq!(row.code, 550);
+        assert!(row.reason.contains("5.7.1"), "{}", row.reason);
+        assert!(row.reason.contains("DMARC"), "{}", row.reason);
+        assert_eq!(row.policy, "dmarc_reject");
+        assert!(!row.created_at.is_empty());
+
+        let _ = stop.send(());
+    }
+
+    /// A sink that blocks until the test releases it, so a test can prove the
+    /// protocol path does not wait for the store (Gitea #198 review, R1-001).
+    struct StallingRejections {
+        store: Arc<SqliteStorage>,
+        gate: Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>,
+        /// How long one write may block before it gives up: a failing test must
+        /// still tear down instead of hanging on an unreleased gate.
+        stall: Duration,
+    }
+
+    impl std::fmt::Debug for StallingRejections {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            f.debug_struct("StallingRejections").finish_non_exhaustive()
+        }
+    }
+
+    impl StallingRejections {
+        fn new(store: Arc<SqliteStorage>) -> Self {
+            Self {
+                store,
+                gate: Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new())),
+                stall: Duration::from_secs(5),
+            }
+        }
+
+        fn release(&self) {
+            let (released, condvar) = &*self.gate;
+            *released.lock().expect("gate lock") = true;
+            condvar.notify_all();
+        }
+    }
+
+    impl RejectionSink for StallingRejections {
+        fn record(&self, rejection: &NewSmtpRejection) -> Result<()> {
+            let (released, condvar) = &*self.gate;
+            let guard = released.lock().expect("gate lock");
+            let _ = condvar
+                .wait_timeout_while(guard, self.stall, |released| !*released)
+                .expect("gate wait");
+            self.store
+                .record_smtp_rejection(rejection)
+                .map(|_| ())
+                .map_err(SmtpError::from)
+        }
+    }
+
+    #[tokio::test]
+    async fn a_refusal_is_answered_before_the_rejection_is_persisted() {
+        // R1-001: the reply must never wait on the store. A sink that blocks
+        // stands in for a store held by another writer; the 550 still has to
+        // reach the client, and the row is written by the background writer once
+        // the store answers.
+        let env = TestEnv::new();
+        let stalling = Arc::new(StallingRejections::new(Arc::clone(&env.store)));
+        let sink: Arc<dyn RejectionSink> = Arc::clone(&stalling) as Arc<dyn RejectionSink>;
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), Some(sink)).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        let (code, text) = tokio::time::timeout(
+            Duration::from_secs(1),
+            client.send("RCPT TO:<ghost@example.com>"),
+        )
+        .await
+        .expect("the refusal must be answered before its rejection row is stored");
+        assert_eq!(code, 550, "{text}");
+
+        // The write is still blocked, so the row cannot be there yet: what the
+        // client saw was answered from memory, not from SQLite.
+        assert!(
+            rejection_rows(&rusqlite::Connection::open(&env.path).expect("open db")).is_empty(),
+            "the row is written by the background writer, not on the reply path"
+        );
+
+        stalling.release();
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "the queued refusal is still persisted");
+        assert_eq!(rows[0].policy, "local_resolution");
+
+        assert_eq!(client.send("QUIT").await.0, 221);
+        let _ = stop.send(());
+    }
+
+    /// Captures the `message` field of every event dispatched to it, so a
+    /// degradation the server can only report through `tracing` is assertable
+    /// (Gitea #198 review, R3-002).
+    ///
+    /// Hand-rolled instead of `tracing-subscriber`: this crate's dev-dependencies
+    /// carry no subscriber, and a test needs nothing beyond the message text.
+    #[derive(Clone, Default)]
+    struct CapturedWarnings {
+        messages: Arc<std::sync::Mutex<Vec<String>>>,
+    }
+
+    impl CapturedWarnings {
+        fn messages(&self) -> Vec<String> {
+            self.messages.lock().expect("warnings lock").clone()
+        }
+    }
+
+    #[derive(Default)]
+    struct MessageField(Option<String>);
+
+    impl tracing::field::Visit for MessageField {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            if field.name() == "message" {
+                self.0 = Some(value.to_string());
+            }
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            if field.name() == "message" {
+                self.0 = Some(format!("{value:?}"));
+            }
+        }
+    }
+
+    impl tracing::Subscriber for CapturedWarnings {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut field = MessageField::default();
+            event.record(&mut field);
+            if let Some(message) = field.0 {
+                self.messages.lock().expect("warnings lock").push(message);
+            }
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    /// One refusal for the writer tests, identifiable by its recipient.
+    fn queued_rejection(index: usize) -> NewSmtpRejection {
+        NewSmtpRejection {
+            peer_ip: "127.0.0.1".to_string(),
+            helo: Some("sender.example".to_string()),
+            mail_from: Some("dana@example.org".to_string()),
+            rcpt_to: Some(format!("ghost{index}@example.com")),
+            code: 550,
+            reason: "5.1.1 no such mailbox here".to_string(),
+            policy: "local_resolution".to_string(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_rejection_queue_drops_rows_past_its_bound_with_a_warning() {
+        // R3-002: a stalled writer must never become unbounded memory. The queue
+        // is bounded at REJECTION_QUEUE_CAPACITY; the refusal after that is
+        // dropped with a warning, and the rows that fitted are still persisted
+        // once the writer moves again.
+        let env = TestEnv::new();
+        let stalling = Arc::new(StallingRejections::new(Arc::clone(&env.store)));
+        let sink: Arc<dyn RejectionSink> = Arc::clone(&stalling) as Arc<dyn RejectionSink>;
+        let writer = RejectionWriter::new(sink);
+        let capture = CapturedWarnings::default();
+
+        // The published bound, spelled out: this test is about the number
+        // operators were told. An unbounded queue never overflows, and a larger
+        // one keeps rows this test expects to see dropped.
+        const BOUND: usize = 1024;
+        assert_eq!(REJECTION_QUEUE_CAPACITY, BOUND, "the published queue bound");
+
+        tracing::subscriber::with_default(capture.clone(), || {
+            // No await in the loop: on a current-thread runtime the writer task
+            // cannot run, so the queue fills to its bound and the row after it is
+            // the one that overflows.
+            for index in 0..=BOUND {
+                writer.enqueue(queued_rejection(index));
+            }
+        });
+
+        let warnings = capture.messages();
+        assert_eq!(
+            warnings.len(),
+            1,
+            "exactly one row overflowed: {warnings:?}"
+        );
+        assert!(
+            warnings[0].contains("queue is full"),
+            "the drop is logged as an overflow: {}",
+            warnings[0]
+        );
+
+        stalling.release();
+        let rows = persisted_rejections(&env.path, BOUND).await;
+        assert_eq!(
+            rows.len(),
+            BOUND,
+            "the dropped row is never persisted; the queued rows are"
+        );
+        let expected_last = format!("ghost{}@example.com", BOUND - 1);
+        assert_eq!(
+            rows.last().and_then(|row| row.rcpt_to.as_deref()),
+            Some(expected_last.as_str()),
+            "the persisted rows are exactly the accepted ones, in order"
+        );
+    }
+
+    #[test]
+    fn a_closed_rejection_writer_drops_the_row_with_a_warning() {
+        // R3-002: the writer task is gone (the runtime is shutting down, or the
+        // task ended). The protocol path must drop the row and log, never block
+        // or panic: the reply it belongs to already reached the client.
+        let (sender, receiver) = mpsc::channel::<NewSmtpRejection>(REJECTION_QUEUE_CAPACITY);
+        drop(receiver);
+        let capture = CapturedWarnings::default();
+
+        tracing::subscriber::with_default(capture.clone(), || {
+            queue_or_drop(&sender, queued_rejection(0));
+        });
+
+        let warnings = capture.messages();
+        assert_eq!(warnings.len(), 1, "the drop is logged: {warnings:?}");
+        assert!(
+            warnings[0].contains("writer is gone"),
+            "the drop names the degradation: {}",
+            warnings[0]
+        );
+    }
+
+    #[tokio::test]
+    async fn declared_oversize_mail_persists_the_refusal_row() {
+        // R3-002: the MAIL-phase size cap is a refusal too, and has no recipient.
+        let env = TestEnv::new();
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        let (code, text) = client
+            .send("MAIL FROM:<dana@example.org> SIZE=999999999")
+            .await;
+        assert_eq!(code, 552, "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "a declared oversize writes one row");
+        let row = &rows[0];
+        assert_eq!(row.peer_ip, "127.0.0.1");
+        assert_eq!(row.helo.as_deref(), Some("sender.example"));
+        assert_eq!(row.mail_from.as_deref(), Some("dana@example.org"));
+        assert_eq!(
+            row.rcpt_to, None,
+            "no recipient was accepted, so the row has none"
+        );
+        assert_eq!(row.code, 552);
+        assert!(row.reason.contains("5.3.4"), "{}", row.reason);
+        assert_eq!(row.policy, "size_cap");
+
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn declared_oversize_mail_from_the_null_path_stores_the_empty_path() {
+        // R3-004: one spelling for a reverse-path, from the MAIL, RCPT and DATA
+        // rows alike: the null path is `<>`, never an address-shaped stand-in.
+        let env = TestEnv::new();
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<> SIZE=999999999").await.0, 552);
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "a declared oversize writes one row");
+        assert_eq!(rows[0].mail_from.as_deref(), Some("<>"));
+        assert_eq!(rows[0].policy, "size_cap");
+
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn rcpt_before_mail_persists_the_sequence_row() {
+        // R3-001: the `503` sequence refusal at `RCPT` is a row too. It is one of
+        // the three refusal policies `RCPT` produces, and it carries the parsed
+        // recipient with no sender (no `MAIL` was issued yet).
+        let env = TestEnv::new();
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        let (code, text) = client.send("RCPT TO:<ghost@example.com>").await;
+        assert_eq!(code, 503, "{text}");
+        assert!(text.contains("5.5.1"), "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "one 503 at RCPT writes exactly one row");
+        let row = &rows[0];
+        assert_eq!(row.peer_ip, "127.0.0.1");
+        assert_eq!(row.helo.as_deref(), Some("sender.example"));
+        assert_eq!(row.mail_from, None, "no MAIL was issued");
+        assert_eq!(
+            row.rcpt_to.as_deref(),
+            Some("ghost@example.com"),
+            "the parsed recipient, not the command spelling"
+        );
+        assert_eq!(row.code, 503);
+        assert_eq!(row.reason, "5.5.1 need MAIL before RCPT");
+        assert_eq!(row.policy, "sequence");
+
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn malformed_rcpt_persists_the_parse_row_with_the_sanitized_argument() {
+        // R3-001: the `501` parse refusal is a row too, and its `rcpt_to` is the
+        // sanitized raw argument — the address it could not parse is not a
+        // candidate, and the control byte must not reach the table.
+        let env = TestEnv::new();
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        let (code, text) = client.send("RCPT TO:<bad\u{1}>").await;
+        assert_eq!(code, 501, "{text}");
+        assert!(text.contains("5.1.3"), "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 1).await;
+        assert_eq!(rows.len(), 1, "one 501 at RCPT writes exactly one row");
+        let row = &rows[0];
+        assert_eq!(row.helo.as_deref(), Some("sender.example"));
+        assert_eq!(row.mail_from.as_deref(), Some("dana@example.org"));
+        assert_eq!(
+            row.rcpt_to.as_deref(),
+            Some("TO:<bad>"),
+            "the raw argument with the control byte removed"
+        );
+        assert_eq!(row.code, 501);
+        assert!(
+            !row.reason.contains('\u{1}'),
+            "the reply text is not stored with a control byte: {}",
+            row.reason
+        );
+        assert!(
+            row.reason.starts_with("5.1.3 invalid recipient address"),
+            "{}",
+            row.reason
+        );
+        assert_eq!(row.policy, "parse");
+
+        let _ = stop.send(());
+    }
+
+    #[test]
+    fn rcpt_to_label_keeps_a_parsed_address_and_sanitizes_the_raw_argument() {
+        // R3-001: the label is the parsed address when the argument parses, so a
+        // refused `RCPT` is looked up by the address the client meant, not by the
+        // command spelling.
+        assert_eq!(
+            rcpt_to_label("TO:<Dana@Example.org> NOTIFY=SUCCESS").as_deref(),
+            Some("Dana@example.org")
+        );
+        // A malformed command stays diagnosable: the raw argument, with the
+        // control bytes a log parser must never see removed.
+        assert_eq!(
+            rcpt_to_label("TO:<bad\u{1}>\u{7f}").as_deref(),
+            Some("TO:<bad>")
+        );
+        // Removing a trailing control byte can expose a space, so the label is
+        // trimmed after the filter, not before it.
+        assert_eq!(rcpt_to_label("TO:<bad> \u{7}").as_deref(), Some("TO:<bad>"));
+        // Nothing printable is nothing to store.
+        assert_eq!(rcpt_to_label(" \u{1}\u{2} "), None);
+        assert_eq!(rcpt_to_label(""), None);
+    }
+
+    #[test]
+    fn rcpt_to_label_caps_the_raw_argument_at_320_characters() {
+        // R3-001: the fallback is bounded, so one hostile `RCPT` cannot write a
+        // kilobyte-long label. The cap counts characters, not bytes: a multi-byte
+        // argument still ends at 320 characters.
+        let long = format!("TO:<{}", "é".repeat(400));
+        let label = rcpt_to_label(&long).expect("a label");
+        assert_eq!(label.chars().count(), 320);
+        assert_eq!(label, long.chars().take(320).collect::<String>());
+        assert!(
+            label.len() > 320,
+            "320 characters of a two-byte character are more than 320 bytes: {}",
+            label.len()
+        );
+    }
+
+    #[tokio::test]
+    async fn data_line_too_long_persists_one_parse_row_per_recipient() {
+        // R3-002: the DATA-phase parse refusal (an over-long line) is one row per
+        // accepted recipient, so a per-recipient lookup finds it.
+        let env = TestEnv::new();
+        env.account("carol@example.com");
+        env.account("dave@example.com");
+        let (address, stop) = start_test_server(&env, ServerConfig::default(), None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+        assert_eq!(client.send("RCPT TO:<dave@example.com>").await.0, 250);
+        assert_eq!(client.send("DATA").await.0, 354);
+        client.send_raw(&[b'y'; MAX_LINE_LEN + 200]).await;
+        client.send_raw(b"\r\n.\r\n").await;
+        let (code, text) = client.read_reply().await;
+        assert_eq!(code, 500, "{text}");
+        assert!(text.contains("5.5.2"), "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 2).await;
+        assert_eq!(rows.len(), 2, "one row per accepted recipient");
+        for (row, recipient) in rows.iter().zip(["carol@example.com", "dave@example.com"]) {
+            assert_eq!(row.helo.as_deref(), Some("sender.example"));
+            assert_eq!(row.mail_from.as_deref(), Some("dana@example.org"));
+            assert_eq!(row.rcpt_to.as_deref(), Some(recipient));
+            assert_eq!(row.code, 500);
+            assert!(row.reason.contains("5.5.2"), "{}", row.reason);
+            assert_eq!(row.policy, "parse");
+        }
+
+        let _ = stop.send(());
+    }
+
+    #[tokio::test]
+    async fn data_size_cap_persists_one_row_per_recipient() {
+        // R3-002: the DATA-phase size cap, one row per accepted recipient.
+        let env = TestEnv::new();
+        env.account("carol@example.com");
+        env.account("dave@example.com");
+        let config = ServerConfig {
+            max_message_size: 256,
+            ..ServerConfig::default()
+        };
+        let (address, stop) = start_test_server(&env, config, None).await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        assert_eq!(client.send("RCPT TO:<carol@example.com>").await.0, 250);
+        assert_eq!(client.send("RCPT TO:<dave@example.com>").await.0, 250);
+        assert_eq!(client.send("DATA").await.0, 354);
+        client.send_raw(&[b'x'; 300]).await;
+        client.send_raw(b"\r\n.\r\n").await;
+        let (code, text) = client.read_reply().await;
+        assert_eq!(code, 552, "{text}");
+        assert!(text.contains("5.3.4"), "{text}");
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let rows = persisted_rejections(&env.path, 2).await;
+        assert_eq!(rows.len(), 2, "one row per accepted recipient");
+        for (row, recipient) in rows.iter().zip(["carol@example.com", "dave@example.com"]) {
+            assert_eq!(row.peer_ip, "127.0.0.1");
+            assert_eq!(row.helo.as_deref(), Some("sender.example"));
+            assert_eq!(row.mail_from.as_deref(), Some("dana@example.org"));
+            assert_eq!(row.rcpt_to.as_deref(), Some(recipient));
+            assert_eq!(row.code, 552);
+            assert!(row.reason.contains("5.3.4"), "{}", row.reason);
+            assert_eq!(row.policy, "size_cap");
+        }
+
+        let _ = stop.send(());
+    }
+
+    #[derive(Debug)]
+    struct FailingRejections;
+
+    impl RejectionSink for FailingRejections {
+        fn record(&self, _rejection: &NewSmtpRejection) -> Result<()> {
+            Err(SmtpError::Config(
+                "the rejection store is unavailable".to_string(),
+            ))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_rejection_store_failure_still_sends_the_original_refusal() {
+        let env = TestEnv::new();
+        let (address, stop) = start_test_server(
+            &env,
+            ServerConfig::default(),
+            Some(Arc::new(FailingRejections)),
+        )
+        .await;
+
+        let mut client = TestClient::connect(address).await;
+        assert_eq!(client.read_reply().await.0, 220);
+        assert_eq!(client.send("EHLO sender.example").await.0, 250);
+        assert_eq!(client.send("MAIL FROM:<dana@example.org>").await.0, 250);
+        let (code, text) = client.send("RCPT TO:<ghost@example.com>").await;
+        assert_eq!(
+            code, 550,
+            "a failed rejection write must not turn the refusal into 451: {text}"
+        );
+        assert!(text.contains("5.1.1"), "{text}");
+        assert_eq!(client.send("NOOP").await.0, 250);
+        assert_eq!(client.send("QUIT").await.0, 221);
+
+        let _ = stop.send(());
     }
 }

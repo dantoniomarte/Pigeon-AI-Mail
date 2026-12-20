@@ -20,11 +20,12 @@ use tempfile::TempDir;
 
 use crate::storage::{
     invitation_kdf, invitation_token_prefix, list_folder_after_sql, list_folder_sql,
-    INVITATION_PREFIX_LEN, QUEUE_CLAIM_SQL,
+    INVITATION_PREFIX_LEN, PRUNE_SMTP_REJECTIONS_SQL, QUEUE_CLAIM_SQL,
 };
 use crate::{
-    DeadJob, FolderCursor, NewDraft, NewMessage, SqliteStorage, Storage, StoreError,
-    MAX_PAGE_LIMIT, MIGRATIONS,
+    DeadJob, FolderCursor, NewDraft, NewMessage, NewSmtpRejection, SqliteStorage, Storage,
+    StoreError, MAX_PAGE_LIMIT, MAX_SMTP_REJECTION_PRUNE, MIGRATIONS,
+    SMTP_REJECTION_RETENTION_DAYS,
 };
 
 /// One content key for the whole suite: the store never handles keys, so the
@@ -5636,4 +5637,343 @@ fn a_young_unverified_claim_survives_the_sweep() {
     let listed = fixture.storage.list_org_domains(acme).expect("list");
     assert_eq!(listed.len(), 1, "a young claim must survive the sweep");
     assert!(!listed[0].verified);
+}
+
+// ------------------------------------------------------ inbound SMTP rejections
+
+fn smtp_rejection(rcpt_to: &str, peer_ip: &str) -> NewSmtpRejection {
+    NewSmtpRejection {
+        peer_ip: peer_ip.to_string(),
+        helo: Some("sender.example".to_string()),
+        mail_from: Some("dana@example.org".to_string()),
+        rcpt_to: Some(rcpt_to.to_string()),
+        code: 550,
+        reason: "5.1.1 no such mailbox here".to_string(),
+        policy: "local_resolution".to_string(),
+    }
+}
+
+#[test]
+fn migration_0024_adds_the_smtp_rejections_table_to_an_existing_database() {
+    // A database created by an earlier build: migrations `0001`-`0023` applied.
+    // The upgrade must add the durable rejection table without disturbing
+    // existing mail (Gitea #198).
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("legacy.db");
+    let conn = rusqlite::Connection::open(&path).expect("open legacy db");
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS _migrations (
+            id   INTEGER PRIMARY KEY,
+            name TEXT UNIQUE NOT NULL
+        )",
+    )
+    .expect("_migrations");
+    // `MIGRATIONS[23]` is `0024`; everything before it is the pre-upgrade shape.
+    for (index, sql) in MIGRATIONS.iter().enumerate().take(23) {
+        conn.execute_batch(sql).expect("apply pre-0024 migration");
+        conn.execute(
+            "INSERT INTO _migrations (id, name) VALUES (?1, ?2)",
+            params![(index + 1) as i64, format!("m{:04}", index + 1)],
+        )
+        .expect("record pre-0024 migration");
+    }
+    conn.execute_batch(
+        "INSERT INTO accounts (id, email, email_norm)
+              VALUES (1, 'owner@example.com', 'owner@example.com');",
+    )
+    .expect("legacy account");
+    assert_eq!(
+        count_raw(
+            &conn,
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'table' AND name = 'smtp_rejections'"
+        ),
+        0,
+        "the pre-0024 shape has no rejection table"
+    );
+
+    // The upgrade itself: exactly the `0024` batch, recorded the way the runner
+    // records it.
+    let migration_0024 = MIGRATIONS.get(23).expect("0024 is the next migration");
+    conn.execute_batch(migration_0024).expect("apply 0024");
+    conn.execute(
+        "INSERT INTO _migrations (id, name) VALUES (24, 'm0024')",
+        [],
+    )
+    .expect("record 0024");
+    drop(conn);
+
+    let storage = SqliteStorage::open(&path).expect("open upgraded db");
+    assert_eq!(
+        count(
+            &storage,
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'table' AND name = 'smtp_rejections'"
+        ),
+        1,
+        "`0024` creates the smtp_rejections table"
+    );
+    for column in [
+        "created_at",
+        "peer_ip",
+        "helo",
+        "mail_from",
+        "rcpt_to",
+        "code",
+        "reason",
+        "policy",
+    ] {
+        assert_eq!(
+            count(
+                &storage,
+                &format!(
+                    "SELECT COUNT(*) FROM pragma_table_info('smtp_rejections') WHERE name = '{column}'"
+                )
+            ),
+            1,
+            "smtp_rejections must carry `{column}`"
+        );
+    }
+    let (id, email) = storage.get_account(1).expect("legacy account survives");
+    assert_eq!(id, 1);
+    assert_eq!(email, addr("owner@example.com"));
+    assert_eq!(count(&storage, "SELECT COUNT(*) FROM smtp_rejections"), 0);
+}
+
+#[test]
+fn smtp_rejections_retention_prunes_rows_older_than_the_window_on_insert() {
+    let fixture = fixture();
+    let old = fixture
+        .storage
+        .record_smtp_rejection(&smtp_rejection("ghost@example.com", "203.0.113.7"))
+        .expect("record old rejection");
+    let fresh = fixture
+        .storage
+        .record_smtp_rejection(&smtp_rejection("ghost@example.com", "203.0.113.8"))
+        .expect("record fresh rejection");
+
+    // Age the first row past the retention window, straight in SQLite: the
+    // store has no "backdate" seam and the sweep compares created_at.
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE smtp_rejections SET created_at = datetime('now', ?1) WHERE id = ?2",
+            params![format!("-{} days", SMTP_REJECTION_RETENTION_DAYS + 1), old],
+        )
+        .expect("age old row");
+
+    // The next insert prunes expired rows as part of the bounded write path.
+    let newest = fixture
+        .storage
+        .record_smtp_rejection(&smtp_rejection("ghost@example.com", "203.0.113.9"))
+        .expect("record newest rejection");
+    assert_eq!(
+        count(
+            &fixture.storage,
+            &format!("SELECT COUNT(*) FROM smtp_rejections WHERE id = {old}")
+        ),
+        0,
+        "rows older than the retention window are pruned on insert"
+    );
+    assert_eq!(
+        count(
+            &fixture.storage,
+            &format!("SELECT COUNT(*) FROM smtp_rejections WHERE id = {fresh}")
+        ),
+        1,
+        "rows inside the window survive"
+    );
+    assert_eq!(
+        count(
+            &fixture.storage,
+            &format!("SELECT COUNT(*) FROM smtp_rejections WHERE id = {newest}")
+        ),
+        1,
+        "the new row is stored"
+    );
+}
+
+#[test]
+fn smtp_rejection_prune_deletes_at_most_the_cap_per_call() {
+    let fixture = fixture();
+    for index in 0..3 {
+        fixture
+            .storage
+            .record_smtp_rejection(&smtp_rejection(
+                "ghost@example.com",
+                &format!("203.0.113.{index}"),
+            ))
+            .expect("record rejection");
+    }
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE smtp_rejections SET created_at = datetime('now', ?1)",
+            params![format!("-{} days", SMTP_REJECTION_RETENTION_DAYS + 1)],
+        )
+        .expect("age rows");
+
+    let first = fixture
+        .storage
+        .prune_smtp_rejections(SMTP_REJECTION_RETENTION_DAYS, 2)
+        .expect("prune");
+    assert_eq!(first, 2, "one prune pass stops at max_rows");
+    assert_eq!(
+        count(&fixture.storage, "SELECT COUNT(*) FROM smtp_rejections"),
+        1
+    );
+    let second = fixture
+        .storage
+        .prune_smtp_rejections(SMTP_REJECTION_RETENTION_DAYS, MAX_SMTP_REJECTION_PRUNE)
+        .expect("prune");
+    assert_eq!(second, 1);
+    assert_eq!(
+        count(&fixture.storage, "SELECT COUNT(*) FROM smtp_rejections"),
+        0
+    );
+}
+
+#[test]
+fn a_prune_failure_does_not_lose_the_new_rejection_row() {
+    // R1-002: the retention sweep is housekeeping, the row is the product. A
+    // transient failure to delete an expired row must never cost the refusal
+    // the operator came for.
+    let fixture = fixture();
+    let expired = fixture
+        .storage
+        .record_smtp_rejection(&smtp_rejection("ghost@example.com", "203.0.113.7"))
+        .expect("record expired rejection");
+    fixture
+        .storage
+        .raw_conn()
+        .execute(
+            "UPDATE smtp_rejections SET created_at = datetime('now', ?1) WHERE id = ?2",
+            params![
+                format!("-{} days", SMTP_REJECTION_RETENTION_DAYS + 1),
+                expired
+            ],
+        )
+        .expect("age the row");
+
+    // Make the sweep fail while the insert keeps working: a trigger aborts every
+    // delete on the table, which is exactly the injected fault this test needs.
+    fixture
+        .storage
+        .raw_conn()
+        .execute_batch(
+            "CREATE TRIGGER reject_the_prune BEFORE DELETE ON smtp_rejections
+             BEGIN SELECT RAISE(ABORT, 'the prune is blocked'); END;",
+        )
+        .expect("install the failing sweep");
+
+    let fresh = fixture
+        .storage
+        .record_smtp_rejection(&smtp_rejection("ghost@example.com", "203.0.113.9"))
+        .expect("a prune failure must not fail the insert");
+
+    assert_eq!(
+        count(
+            &fixture.storage,
+            &format!("SELECT COUNT(*) FROM smtp_rejections WHERE id = {fresh}")
+        ),
+        1,
+        "the new row is stored even though the sweep failed"
+    );
+    assert_eq!(
+        count(
+            &fixture.storage,
+            &format!("SELECT COUNT(*) FROM smtp_rejections WHERE id = {expired}")
+        ),
+        1,
+        "the expired row survives when the sweep cannot delete it"
+    );
+}
+
+#[test]
+fn smtp_rejection_prune_is_bounded_in_work_not_only_in_rows() {
+    // R1-002: the row cap bounds what one pass deletes, not what it scans. The
+    // sweep must therefore be an ordered range scan over `created_at` (at most
+    // `max_rows` index entries), never a scan of the expired backlog followed by
+    // a sort of it: that cost grows with every refusal the table has accumulated.
+    let fixture = fixture();
+    let plan: Vec<String> = {
+        let conn = fixture.storage.raw_conn();
+        let mut stmt = conn
+            .prepare(&format!("EXPLAIN QUERY PLAN {PRUNE_SMTP_REJECTIONS_SQL}"))
+            .expect("prepare the plan query");
+        stmt.query_map(
+            params![
+                format!("-{} days", SMTP_REJECTION_RETENTION_DAYS),
+                MAX_SMTP_REJECTION_PRUNE
+            ],
+            |row| row.get::<_, String>(3),
+        )
+        .expect("query the plan")
+        .collect::<rusqlite::Result<Vec<_>>>()
+        .expect("read the plan")
+    };
+
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_smtp_rejections_created_at")),
+        "the sweep must be served by the created_at index: {plan:?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+        "the sweep must not sort the expired backlog: {plan:?}"
+    );
+}
+
+#[test]
+fn smtp_rejections_lookup_returns_the_row_for_a_recipient() {
+    let fixture = fixture();
+    let id = fixture
+        .storage
+        .record_smtp_rejection(&NewSmtpRejection {
+            peer_ip: "203.0.113.7".to_string(),
+            helo: Some("sender.example".to_string()),
+            mail_from: Some("dana@example.org".to_string()),
+            rcpt_to: Some("Ghost@example.com".to_string()),
+            code: 550,
+            reason: "5.1.1 no such mailbox here".to_string(),
+            policy: "local_resolution".to_string(),
+        })
+        .expect("record rejection");
+    fixture
+        .storage
+        .record_smtp_rejection(&smtp_rejection("other@example.com", "203.0.113.8"))
+        .expect("record other rejection");
+
+    let rows = fixture
+        .storage
+        .list_smtp_rejections("ghost@example.com", 10)
+        .expect("lookup");
+    assert_eq!(rows.len(), 1, "only the matching recipient is returned");
+    let row = &rows[0];
+    assert_eq!(row.id, id);
+    assert_eq!(row.peer_ip, "203.0.113.7");
+    assert_eq!(row.helo.as_deref(), Some("sender.example"));
+    assert_eq!(row.mail_from.as_deref(), Some("dana@example.org"));
+    assert_eq!(row.rcpt_to.as_deref(), Some("Ghost@example.com"));
+    assert_eq!(row.code, 550);
+    assert_eq!(row.reason, "5.1.1 no such mailbox here");
+    assert_eq!(row.policy, "local_resolution");
+    assert!(!row.created_at.is_empty());
+
+    // The lookup folds ASCII case on the local part, like every address lookup.
+    assert_eq!(
+        fixture
+            .storage
+            .list_smtp_rejections("GHOST@EXAMPLE.COM", 10)
+            .expect("lookup")
+            .len(),
+        1
+    );
+    assert!(fixture
+        .storage
+        .list_smtp_rejections("nobody@example.com", 10)
+        .expect("lookup")
+        .is_empty());
 }

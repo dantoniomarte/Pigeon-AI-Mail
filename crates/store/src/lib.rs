@@ -17,10 +17,11 @@ pub use migrations::MIGRATIONS;
 pub use storage::{
     sanitize_lang_tag, AliasAssignmentRow, CatchallAssignmentRow, CatchallRuleRow, ClaimedJob,
     DeadJob, DraftRow, FolderCursor, InvitationRow, MessageRow, NewDraft, NewMessage,
-    OrgAccountRow, OrgDomainRow, OrgRow, PgpKeyRow, PgpPeerKeyRow, SenderAliasRow, SessionRow,
-    SqliteStorage, Storage, TemplateRow, TotpEnrollmentRow, INVITATION_TTL_SECS,
-    MAX_INVITATION_SCAN, MAX_LEASE_SECS, MAX_PAGE_LIMIT, MAX_SESSION_TTL_SECS,
-    MAX_TRASH_RETENTION_DAYS,
+    NewSmtpRejection, OrgAccountRow, OrgDomainRow, OrgRow, PgpKeyRow, PgpPeerKeyRow,
+    SenderAliasRow, SessionRow, SmtpRejectionRow, SqliteStorage, Storage, TemplateRow,
+    TotpEnrollmentRow, INVITATION_TTL_SECS, MAX_INVITATION_SCAN, MAX_LEASE_SECS, MAX_PAGE_LIMIT,
+    MAX_SESSION_TTL_SECS, MAX_SMTP_REJECTION_PRUNE, MAX_TRASH_RETENTION_DAYS,
+    SMTP_REJECTION_RETENTION_DAYS,
 };
 
 #[cfg(test)]
